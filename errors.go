@@ -26,6 +26,12 @@ var ErrDeviceUnavailable = errors.New("vulki: cannot submit while earlier queue 
 // Recording timestamp spans on such a device is a harmless no-op.
 var ErrTimestampsUnsupported = errors.New("vulki: device timestamps are unsupported")
 
+// ErrFullSubgroupsUnsupported matches, via errors.Is, a kernel that requested
+// full subgroups from a device that cannot guarantee them. It separates the
+// unsupported device from a shader or pipeline failure, so a caller can fall
+// back to a kernel that does not depend on full subgroups.
+var ErrFullSubgroupsUnsupported = errors.New("vulki: device cannot guarantee full subgroups")
+
 // classifiedError attaches a sentinel to an underlying error for errors.Is
 // without changing the error message.
 type classifiedError struct {

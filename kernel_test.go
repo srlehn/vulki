@@ -139,8 +139,14 @@ func TestKernelFullSubgroupsDirectVulkan(t *testing.T) {
 		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
 		RequireFullSubgroups: true,
 	})
+	// Only a device that cannot guarantee full subgroups is a reason to skip.
+	// Any other failure is a defect in the shader, the feature chain, or
+	// pipeline creation and must fail the test.
+	if errors.Is(err, ErrFullSubgroupsUnsupported) {
+		t.Skipf("device %q cannot guarantee full subgroups", device.Info().AdapterName)
+	}
 	if err != nil {
-		t.Skipf("full-subgroup kernel unavailable on %q: %v", device.Info().AdapterName, err)
+		t.Fatalf("NewKernel: %v", err)
 	}
 	defer kernel.Close()
 
@@ -264,8 +270,8 @@ func TestNewKernelRequiresFullSubgroupSupport(t *testing.T) {
 		RequireFullSubgroups: true,
 	}
 
-	if _, err := device.NewKernel(options); err == nil {
-		t.Fatal("full-subgroup kernel succeeded on a device without support")
+	if _, err := device.NewKernel(options); !errors.Is(err, ErrFullSubgroupsUnsupported) {
+		t.Fatalf("unsupported full-subgroup kernel error = %v, want ErrFullSubgroupsUnsupported", err)
 	}
 	if pipelineCalls != 0 || len(cleanup) != 0 {
 		t.Fatalf("unsupported request created resources: pipelines=%d cleanup=%v", pipelineCalls, cleanup)

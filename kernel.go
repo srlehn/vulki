@@ -35,8 +35,9 @@ type KernelOptions struct {
 	// fully populated subgroups, which makes deriving a subgroup index from the
 	// local invocation index valid. Vulkan requires the workgroup size in x to
 	// be a multiple of Limits.SubgroupSize under this option, and the size
-	// lives in the WGSL rather than in host code. NewKernel fails when the
-	// device cannot guarantee full subgroups.
+	// lives in the WGSL rather than in host code. NewKernel fails with an error
+	// matching ErrFullSubgroupsUnsupported when the device cannot guarantee
+	// full subgroups.
 	RequireFullSubgroups bool
 }
 
@@ -206,7 +207,7 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 	var stageFlags vk.PipelineShaderStageCreateFlags
 	if options.RequireFullSubgroups {
 		if !state.fullSubgroups {
-			return nil, fmt.Errorf("vulki: device cannot guarantee full subgroups")
+			return nil, ErrFullSubgroupsUnsupported
 		}
 		stageFlags |= vk.PipelineShaderStageCreateRequireFullSubgroupsBit
 	}

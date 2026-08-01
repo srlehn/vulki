@@ -307,6 +307,119 @@ func TestReadSubgroupInfoIgnoresUnusableReports(t *testing.T) {
 	}
 }
 
+func TestOpenChainsFullSubgroupFeatureWhenSupported(t *testing.T) {
+	tests := []struct {
+		name            string
+		instanceVersion uint32
+		deviceVersion   uint32
+		queryReports    bool
+		featureSet      bool
+		wantQueries     int
+		wantChained     bool
+	}{
+		{
+			name: "supported", instanceVersion: vk.MakeAPIVersion(1, 3, 0),
+			deviceVersion: vk.MakeAPIVersion(1, 3, 277), queryReports: true, featureSet: true,
+			wantQueries: 1, wantChained: true,
+		},
+		{
+			name: "feature absent", instanceVersion: vk.MakeAPIVersion(1, 3, 0),
+			deviceVersion: vk.MakeAPIVersion(1, 3, 0), queryReports: true,
+			wantQueries: 1,
+		},
+		{
+			name: "query unavailable", instanceVersion: vk.MakeAPIVersion(1, 3, 0),
+			deviceVersion: vk.MakeAPIVersion(1, 3, 0), featureSet: true,
+			wantQueries: 1,
+		},
+		{
+			name: "device below Vulkan 1.3", instanceVersion: vk.MakeAPIVersion(1, 3, 0),
+			deviceVersion: vk.MakeAPIVersion(1, 1, 0), queryReports: true, featureSet: true,
+		},
+		{
+			name: "instance below Vulkan 1.3", instanceVersion: vk.MakeAPIVersion(1, 1, 0),
+			deviceVersion: vk.MakeAPIVersion(1, 3, 0), queryReports: true, featureSet: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var cleanup []string
+			hooks := fakeOpenHooks("", nil, &cleanup)
+			queries := 0
+			var requestedVersion uint32
+			var chained *vk.PhysicalDeviceSubgroupSizeControlFeatures
+			hooks.instanceVersion = func(*vk.GlobalFuncs) uint32 { return test.instanceVersion }
+			hooks.createInstance = func(_ *vk.GlobalFuncs, info *vk.InstanceCreateInfo) (vk.Instance, error) {
+				requestedVersion = info.PApplicationInfo.APIVersion
+				return vk.Instance(11), nil
+			}
+			properties := hooks.deviceProperties
+			hooks.deviceProperties = func(
+				functions *vk.InstanceFuncs, physical vk.PhysicalDevice,
+			) vk.PhysicalDeviceProperties {
+				reported := properties(functions, physical)
+				reported.APIVersion = test.deviceVersion
+				return reported
+			}
+			hooks.subgroupSizeControlFeatures = func(
+				*vk.InstanceFuncs, vk.PhysicalDevice,
+			) (vk.PhysicalDeviceSubgroupSizeControlFeatures, bool) {
+				queries++
+				features := vk.PhysicalDeviceSubgroupSizeControlFeatures{}
+				if test.featureSet {
+					features.SubgroupSizeControl = 1
+					features.ComputeFullSubgroups = 1
+				}
+				return features, test.queryReports
+			}
+			hooks.createDevice = func(
+				_ *vk.InstanceFuncs, _ vk.PhysicalDevice, info *vk.DeviceCreateInfo,
+			) (vk.Device, error) {
+				if info.PNext != nil {
+					chained = (*vk.PhysicalDeviceSubgroupSizeControlFeatures)(info.PNext)
+				}
+				return vk.Device(31), nil
+			}
+
+			device, err := openWithHooks(hooks)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer device.Close()
+			if requestedVersion != test.instanceVersion {
+				t.Fatalf("requested instance version = %#x, want %#x", requestedVersion, test.instanceVersion)
+			}
+			if queries != test.wantQueries {
+				t.Fatalf("feature queries = %d, want %d", queries, test.wantQueries)
+			}
+			if !test.wantChained {
+				if chained != nil {
+					t.Fatalf("device creation chained %+v, want no feature structure", *chained)
+				}
+				if device.state.fullSubgroups {
+					t.Fatal("device reported full subgroups without enabling the feature")
+				}
+				return
+			}
+			if chained == nil {
+				t.Fatal("device creation chained no feature structure")
+			}
+			if chained.SType != vk.StructureTypePhysicalDeviceSubgroupSizeControlFeatures {
+				t.Fatalf("chained sType = %d", chained.SType)
+			}
+			if chained.ComputeFullSubgroups == 0 {
+				t.Fatal("chained structure did not request computeFullSubgroups")
+			}
+			if chained.SubgroupSizeControl != 0 {
+				t.Fatal("chained structure requested the unrelated subgroupSizeControl feature")
+			}
+			if !device.state.fullSubgroups {
+				t.Fatal("device did not report full subgroup support")
+			}
+		})
+	}
+}
+
 func TestDeviceReportsSubgroupLimitsDirectVulkan(t *testing.T) {
 	device, err := Open()
 	if err != nil {
