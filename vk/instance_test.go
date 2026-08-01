@@ -102,6 +102,80 @@ func TestQueueFamilyEnumerationClampsInvalidDriverCount(t *testing.T) {
 	}
 }
 
+func TestSubgroupPropertyQueriesChainThroughProperties2(t *testing.T) {
+	missing := &InstanceFuncs{}
+	if _, ok := missing.GetPhysicalDeviceSubgroupProperties(PhysicalDevice(1)); ok {
+		t.Fatal("subgroup query without vkGetPhysicalDeviceProperties2 reported success")
+	}
+	if _, ok := missing.GetPhysicalDeviceSubgroupSizeControlProperties(PhysicalDevice(1)); ok {
+		t.Fatal("size control query without vkGetPhysicalDeviceProperties2 reported success")
+	}
+
+	functions := &InstanceFuncs{getPhysicalDeviceProperties2: func(device PhysicalDevice, properties *PhysicalDeviceProperties2) {
+		if device != PhysicalDevice(1) {
+			t.Fatalf("physical device = %d, want 1", device)
+		}
+		if properties.SType != StructureTypePhysicalDeviceProperties2 {
+			t.Fatalf("properties sType = %d", properties.SType)
+		}
+		if properties.PNext == nil {
+			t.Fatal("properties chain is empty")
+		}
+		switch header := (*PhysicalDeviceSubgroupProperties)(properties.PNext); header.SType {
+		case StructureTypePhysicalDeviceSubgroupProperties:
+			header.SubgroupSize = 32
+			header.SupportedStages = ShaderStageComputeBit
+			header.SupportedOperations = SubgroupFeatureBasicBit | SubgroupFeatureBallotBit
+		case StructureTypePhysicalDeviceSubgroupSizeControlProperties:
+			sizeControl := (*PhysicalDeviceSubgroupSizeControlProperties)(properties.PNext)
+			sizeControl.MinSubgroupSize = 8
+			sizeControl.MaxSubgroupSize = 64
+		default:
+			t.Fatalf("chained sType = %d", header.SType)
+		}
+	}}
+
+	subgroup, ok := functions.GetPhysicalDeviceSubgroupProperties(PhysicalDevice(1))
+	if !ok {
+		t.Fatal("subgroup query failed")
+	}
+	if subgroup.SubgroupSize != 32 || subgroup.SupportedStages != ShaderStageComputeBit {
+		t.Fatalf("subgroup properties = size %d stages %#x", subgroup.SubgroupSize, subgroup.SupportedStages)
+	}
+	if subgroup.SupportedOperations&SubgroupFeatureBallotBit == 0 {
+		t.Fatalf("supported operations = %#x, want the ballot bit", subgroup.SupportedOperations)
+	}
+	sizeControl, ok := functions.GetPhysicalDeviceSubgroupSizeControlProperties(PhysicalDevice(1))
+	if !ok {
+		t.Fatal("size control query failed")
+	}
+	if sizeControl.MinSubgroupSize != 8 || sizeControl.MaxSubgroupSize != 64 {
+		t.Fatalf("size control = min %d max %d", sizeControl.MinSubgroupSize, sizeControl.MaxSubgroupSize)
+	}
+}
+
+func TestInstanceVersionFallsBackToVulkan10(t *testing.T) {
+	var missing *GlobalFuncs
+	if got, want := missing.InstanceVersion(), MakeAPIVersion(1, 0, 0); got != want {
+		t.Fatalf("nil table version = %#x, want %#x", got, want)
+	}
+	failing := &GlobalFuncs{enumerateInstanceVersion: func(version *uint32) Result {
+		*version = MakeAPIVersion(1, 3, 0)
+		return ErrorOutOfHostMemory
+	}}
+	if got, want := failing.InstanceVersion(), MakeAPIVersion(1, 0, 0); got != want {
+		t.Fatalf("failed query version = %#x, want %#x", got, want)
+	}
+	reporting := &GlobalFuncs{enumerateInstanceVersion: func(version *uint32) Result {
+		*version = MakeAPIVersion(1, 3, 277)
+		return Success
+	}}
+	version := reporting.InstanceVersion()
+	if APIVersionMajor(version) != 1 || APIVersionMinor(version) != 3 {
+		t.Fatalf("reported version = %d.%d, want 1.3", APIVersionMajor(version), APIVersionMinor(version))
+	}
+}
+
 func TestLoadInstanceFuncsFailureOwnershipMatrix(t *testing.T) {
 	for failureIndex := 0; ; failureIndex++ {
 		lookupIndex := 0
@@ -130,7 +204,7 @@ func TestLoadInstanceFuncsFailureOwnershipMatrix(t *testing.T) {
 			if functions == nil {
 				t.Fatal("successful load returned nil functions")
 			}
-			if failureIndex != lookupIndex {
+			if lookupIndex != failureIndex+optionalInstanceFunctions {
 				t.Fatalf("resolved %d functions after %d failure cases", lookupIndex, failureIndex)
 			}
 			break

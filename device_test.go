@@ -195,7 +195,11 @@ func TestDeviceInfoPreservesPhysicalDeviceType(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			info := deviceInfoSnapshot(vk.PhysicalDeviceProperties{DeviceType: test.native}, vk.PhysicalDeviceMemoryProperties{})
+			info := deviceInfoSnapshot(
+				vk.PhysicalDeviceProperties{DeviceType: test.native},
+				vk.PhysicalDeviceMemoryProperties{},
+				subgroupInfo{},
+			)
 			if info.DeviceType != test.want {
 				t.Fatalf("DeviceType = %d, want %d", info.DeviceType, test.want)
 			}
@@ -213,16 +217,122 @@ func TestDeviceInfoSumsDeviceLocalHeaps(t *testing.T) {
 			{Size: 1 << 30, Flags: vk.MemoryHeapDeviceLocalBit},
 		},
 	}
-	info := deviceInfoSnapshot(vk.PhysicalDeviceProperties{}, memory)
+	info := deviceInfoSnapshot(vk.PhysicalDeviceProperties{}, memory, subgroupInfo{})
 	if want := uint64(12 << 30); info.DeviceLocalMemoryBytes != want {
 		t.Fatalf("DeviceLocalMemoryBytes = %d, want %d", info.DeviceLocalMemoryBytes, want)
 	}
 
 	memory.MemoryHeapCount = vk.MaxMemoryHeaps + 5
-	info = deviceInfoSnapshot(vk.PhysicalDeviceProperties{}, memory)
+	info = deviceInfoSnapshot(vk.PhysicalDeviceProperties{}, memory, subgroupInfo{})
 	if want := uint64(13 << 30); info.DeviceLocalMemoryBytes != want {
 		t.Fatalf("clamped DeviceLocalMemoryBytes = %d, want %d", info.DeviceLocalMemoryBytes, want)
 	}
+}
+
+func TestReadSubgroupInfoGatesOnVulkanVersion(t *testing.T) {
+	subgroupCalls := 0
+	sizeControlCalls := 0
+	hooks := openHooks{
+		subgroupProperties: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupProperties, bool) {
+			subgroupCalls++
+			return vk.PhysicalDeviceSubgroupProperties{
+				SubgroupSize:        32,
+				SupportedStages:     vk.ShaderStageComputeBit,
+				SupportedOperations: vk.SubgroupFeatureBasicBit | vk.SubgroupFeatureBallotBit,
+			}, true
+		},
+		subgroupSizeControl: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool) {
+			sizeControlCalls++
+			return vk.PhysicalDeviceSubgroupSizeControlProperties{MinSubgroupSize: 8, MaxSubgroupSize: 64}, true
+		},
+	}
+
+	if got := readSubgroupInfo(openHooks{}, nil, 1, vk.MakeAPIVersion(1, 3, 0)); got != (subgroupInfo{}) {
+		t.Fatalf("info without query hooks = %+v, want zero", got)
+	}
+	if got := readSubgroupInfo(hooks, nil, 1, vk.MakeAPIVersion(1, 0, 0)); got != (subgroupInfo{}) {
+		t.Fatalf("Vulkan 1.0 info = %+v, want zero", got)
+	}
+	if subgroupCalls != 0 || sizeControlCalls != 0 {
+		t.Fatalf("queries below Vulkan 1.1 = subgroup %d size control %d", subgroupCalls, sizeControlCalls)
+	}
+
+	want := subgroupInfo{size: 32, minSize: 32, maxSize: 32, operations: SubgroupBasic | SubgroupBallot}
+	if got := readSubgroupInfo(hooks, nil, 1, vk.MakeAPIVersion(1, 1, 0)); got != want {
+		t.Fatalf("Vulkan 1.1 info = %+v, want %+v", got, want)
+	}
+	if sizeControlCalls != 0 {
+		t.Fatalf("size control queried %d times below Vulkan 1.3", sizeControlCalls)
+	}
+
+	want = subgroupInfo{size: 32, minSize: 8, maxSize: 64, operations: SubgroupBasic | SubgroupBallot}
+	if got := readSubgroupInfo(hooks, nil, 1, vk.MakeAPIVersion(1, 3, 0)); got != want {
+		t.Fatalf("Vulkan 1.3 info = %+v, want %+v", got, want)
+	}
+	if sizeControlCalls != 1 {
+		t.Fatalf("size control queries = %d, want 1", sizeControlCalls)
+	}
+}
+
+func TestReadSubgroupInfoIgnoresUnusableReports(t *testing.T) {
+	unreported := openHooks{
+		subgroupProperties: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupProperties, bool) {
+			return vk.PhysicalDeviceSubgroupProperties{}, false
+		},
+	}
+	if got := readSubgroupInfo(unreported, nil, 1, vk.MakeAPIVersion(1, 3, 0)); got != (subgroupInfo{}) {
+		t.Fatalf("unreported info = %+v, want zero", got)
+	}
+
+	sizeless := openHooks{
+		subgroupProperties: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupProperties, bool) {
+			return vk.PhysicalDeviceSubgroupProperties{SubgroupSize: 0}, true
+		},
+	}
+	if got := readSubgroupInfo(sizeless, nil, 1, vk.MakeAPIVersion(1, 3, 0)); got != (subgroupInfo{}) {
+		t.Fatalf("zero-size info = %+v, want zero", got)
+	}
+
+	inconsistent := openHooks{
+		subgroupProperties: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupProperties, bool) {
+			return vk.PhysicalDeviceSubgroupProperties{SubgroupSize: 16}, true
+		},
+		subgroupSizeControl: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool) {
+			return vk.PhysicalDeviceSubgroupSizeControlProperties{MinSubgroupSize: 32, MaxSubgroupSize: 16}, true
+		},
+	}
+	want := subgroupInfo{size: 16, minSize: 16, maxSize: 16}
+	if got := readSubgroupInfo(inconsistent, nil, 1, vk.MakeAPIVersion(1, 3, 0)); got != want {
+		t.Fatalf("inconsistent size control info = %+v, want %+v", got, want)
+	}
+}
+
+func TestDeviceReportsSubgroupLimitsDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	limits := device.Info().Limits
+	if limits.SubgroupSize == 0 {
+		t.Fatalf("device %q reported no subgroup size", device.Info().AdapterName)
+	}
+	if limits.SubgroupSize&(limits.SubgroupSize-1) != 0 {
+		t.Fatalf("subgroup size = %d, want a power of two", limits.SubgroupSize)
+	}
+	if limits.MinSubgroupSize == 0 || limits.MinSubgroupSize > limits.SubgroupSize ||
+		limits.MaxSubgroupSize < limits.SubgroupSize {
+		t.Fatalf("subgroup sizes = min %d default %d max %d",
+			limits.MinSubgroupSize, limits.SubgroupSize, limits.MaxSubgroupSize)
+	}
+	if limits.SubgroupOperations&SubgroupBasic == 0 {
+		t.Fatalf("subgroup operations = %#x, want at least basic support", limits.SubgroupOperations)
+	}
+	t.Logf("adapter %q Vulkan %d.%d subgroup size %d (%d to %d) operations %#x",
+		device.Info().AdapterName,
+		vk.APIVersionMajor(device.Info().APIVersion), vk.APIVersionMinor(device.Info().APIVersion),
+		limits.SubgroupSize, limits.MinSubgroupSize, limits.MaxSubgroupSize, limits.SubgroupOperations)
 }
 
 func TestZeroDeviceIsClosedAndSafe(t *testing.T) {

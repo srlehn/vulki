@@ -87,7 +87,44 @@ type Limits struct {
 	MaxComputeWorkGroupInvocations uint32
 	// MaxComputeWorkGroupSize is the maximum workgroup size per dimension.
 	MaxComputeWorkGroupSize [3]uint32
+	// SubgroupSize is the number of invocations in one subgroup. It is zero
+	// when the implementation does not report subgroup properties, which means
+	// unknown rather than unsupported.
+	SubgroupSize uint32
+	// MinSubgroupSize and MaxSubgroupSize bound the subgroup sizes a compute
+	// pipeline may run with. Implementations without subgroup size control
+	// report SubgroupSize for both. They are zero exactly when SubgroupSize is.
+	MinSubgroupSize uint32
+	MaxSubgroupSize uint32
+	// SubgroupOperations reports the subgroup operation classes the device
+	// supports. It is zero when subgroup properties are unknown.
+	SubgroupOperations SubgroupFeatures
 }
+
+// SubgroupFeatures is a set of subgroup operation classes. Its values match
+// Vulkan's VkSubgroupFeatureFlagBits, so a device may also report bits for
+// extension classes that have no constant here.
+type SubgroupFeatures uint32
+
+const (
+	// SubgroupBasic covers subgroup barriers, elect, and the built-in subgroup
+	// size and invocation identifiers.
+	SubgroupBasic SubgroupFeatures = 0x00000001
+	// SubgroupVote covers all, any, and all-equal.
+	SubgroupVote SubgroupFeatures = 0x00000002
+	// SubgroupArithmetic covers reductions and inclusive or exclusive scans.
+	SubgroupArithmetic SubgroupFeatures = 0x00000004
+	// SubgroupBallot covers ballots and broadcasts.
+	SubgroupBallot SubgroupFeatures = 0x00000008
+	// SubgroupShuffle covers shuffle and shuffle-xor.
+	SubgroupShuffle SubgroupFeatures = 0x00000010
+	// SubgroupShuffleRelative covers shuffle-up and shuffle-down.
+	SubgroupShuffleRelative SubgroupFeatures = 0x00000020
+	// SubgroupClustered covers clustered reductions.
+	SubgroupClustered SubgroupFeatures = 0x00000040
+	// SubgroupQuad covers quad broadcast and swap.
+	SubgroupQuad SubgroupFeatures = 0x00000080
+)
 
 type deviceState struct {
 	hooks               openHooks
@@ -124,21 +161,28 @@ type childRecord struct {
 }
 
 type openHooks struct {
-	openLoader       func() (*vk.Loader, error)
-	closeLoader      func(*vk.Loader)
-	loadGlobal       func(*vk.Loader) (*vk.GlobalFuncs, error)
-	createInstance   func(*vk.GlobalFuncs, *vk.InstanceCreateInfo) (vk.Instance, error)
-	loadInstance     func(*vk.Loader, vk.Instance) (*vk.InstanceFuncs, error)
-	destroyInstance  func(*vk.InstanceFuncs, vk.Instance)
-	enumerateDevices func(*vk.InstanceFuncs, vk.Instance) ([]vk.PhysicalDevice, error)
-	queueFamilies    func(*vk.InstanceFuncs, vk.PhysicalDevice) []vk.QueueFamilyProperties
-	deviceProperties func(*vk.InstanceFuncs, vk.PhysicalDevice) vk.PhysicalDeviceProperties
-	memoryProperties func(*vk.InstanceFuncs, vk.PhysicalDevice) vk.PhysicalDeviceMemoryProperties
-	createDevice     func(*vk.InstanceFuncs, vk.PhysicalDevice, *vk.DeviceCreateInfo) (vk.Device, error)
-	loadDevice       func(*vk.InstanceFuncs, vk.Device) (*vk.DeviceFuncs, error)
-	destroyDevice    func(*vk.DeviceFuncs, vk.Device)
-	deviceWaitIdle   func(*vk.DeviceFuncs, vk.Device) error
-	getDeviceQueue   func(*vk.DeviceFuncs, vk.Device, uint32, uint32) vk.Queue
+	openLoader         func() (*vk.Loader, error)
+	closeLoader        func(*vk.Loader)
+	loadGlobal         func(*vk.Loader) (*vk.GlobalFuncs, error)
+	instanceVersion    func(*vk.GlobalFuncs) uint32
+	createInstance     func(*vk.GlobalFuncs, *vk.InstanceCreateInfo) (vk.Instance, error)
+	loadInstance       func(*vk.Loader, vk.Instance) (*vk.InstanceFuncs, error)
+	destroyInstance    func(*vk.InstanceFuncs, vk.Instance)
+	enumerateDevices   func(*vk.InstanceFuncs, vk.Instance) ([]vk.PhysicalDevice, error)
+	queueFamilies      func(*vk.InstanceFuncs, vk.PhysicalDevice) []vk.QueueFamilyProperties
+	deviceProperties   func(*vk.InstanceFuncs, vk.PhysicalDevice) vk.PhysicalDeviceProperties
+	memoryProperties   func(*vk.InstanceFuncs, vk.PhysicalDevice) vk.PhysicalDeviceMemoryProperties
+	subgroupProperties func(
+		*vk.InstanceFuncs, vk.PhysicalDevice,
+	) (vk.PhysicalDeviceSubgroupProperties, bool)
+	subgroupSizeControl func(
+		*vk.InstanceFuncs, vk.PhysicalDevice,
+	) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool)
+	createDevice   func(*vk.InstanceFuncs, vk.PhysicalDevice, *vk.DeviceCreateInfo) (vk.Device, error)
+	loadDevice     func(*vk.InstanceFuncs, vk.Device) (*vk.DeviceFuncs, error)
+	destroyDevice  func(*vk.DeviceFuncs, vk.Device)
+	deviceWaitIdle func(*vk.DeviceFuncs, vk.Device) error
+	getDeviceQueue func(*vk.DeviceFuncs, vk.Device, uint32, uint32) vk.Queue
 }
 
 var directVulkanHooks = openHooks{
@@ -165,6 +209,19 @@ var directVulkanHooks = openHooks{
 	},
 	memoryProperties: func(functions *vk.InstanceFuncs, device vk.PhysicalDevice) vk.PhysicalDeviceMemoryProperties {
 		return functions.GetPhysicalDeviceMemoryProperties(device)
+	},
+	instanceVersion: func(functions *vk.GlobalFuncs) uint32 {
+		return functions.InstanceVersion()
+	},
+	subgroupProperties: func(
+		functions *vk.InstanceFuncs, device vk.PhysicalDevice,
+	) (vk.PhysicalDeviceSubgroupProperties, bool) {
+		return functions.GetPhysicalDeviceSubgroupProperties(device)
+	},
+	subgroupSizeControl: func(
+		functions *vk.InstanceFuncs, device vk.PhysicalDevice,
+	) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool) {
+		return functions.GetPhysicalDeviceSubgroupSizeControlProperties(device)
 	},
 	createDevice: func(functions *vk.InstanceFuncs, physical vk.PhysicalDevice, info *vk.DeviceCreateInfo) (vk.Device, error) {
 		return functions.CreateDevice(physical, info)
@@ -224,13 +281,20 @@ func openWithHooksAndPipelineCache(
 	if err != nil {
 		return nil, fmt.Errorf("vulki: encode engine name: %w", err)
 	}
+	// Physical-device-level queries are gated by the instance API version as
+	// well as the device one, so request the highest version the loader
+	// supports up to the newest one Vulki uses.
+	instanceVersion := vk.MakeAPIVersion(1, 3, 0)
+	if hooks.instanceVersion != nil {
+		instanceVersion = min(instanceVersion, hooks.instanceVersion(global))
+	}
 	appInfo := vk.ApplicationInfo{
 		SType:              vk.StructureTypeApplicationInfo,
 		PApplicationName:   appName,
 		ApplicationVersion: 1,
 		PEngineName:        engineName,
 		EngineVersion:      1,
-		APIVersion:         (1 << 22) | (1 << 12),
+		APIVersion:         instanceVersion,
 	}
 	instanceInfo := vk.InstanceCreateInfo{
 		SType:            vk.StructureTypeInstanceCreateInfo,
@@ -308,9 +372,11 @@ func openWithHooksAndPipelineCache(
 		state.pipelineCache = cacheFactory(state.deviceFns, state.device, properties)
 	}
 
+	subgroups := readSubgroupInfo(hooks, state.instanceFns, state.physical, min(instanceVersion, properties.APIVersion))
+
 	device := &Device{
 		state:     state,
-		info:      deviceInfoSnapshot(properties, state.memory),
+		info:      deviceInfoSnapshot(properties, state.memory, subgroups),
 		closeDone: make(chan struct{}),
 	}
 	device.cond = sync.NewCond(&device.mu)
@@ -516,9 +582,52 @@ func (state *deviceState) release() {
 	}
 }
 
+// subgroupInfo holds the subgroup capabilities reported for a physical device.
+// A zero size means the implementation did not report them.
+type subgroupInfo struct {
+	size       uint32
+	minSize    uint32
+	maxSize    uint32
+	operations SubgroupFeatures
+}
+
+// readSubgroupInfo queries subgroup capabilities for physical. The version
+// argument is the lower of the instance and physical-device Vulkan versions,
+// because a physical-device-level query needs both. Subgroup properties are
+// core in Vulkan 1.1 and subgroup size control in Vulkan 1.3; anything older
+// reports nothing rather than failing.
+func readSubgroupInfo(
+	hooks openHooks,
+	functions *vk.InstanceFuncs,
+	physical vk.PhysicalDevice,
+	version uint32,
+) subgroupInfo {
+	var info subgroupInfo
+	if hooks.subgroupProperties == nil || version < vk.MakeAPIVersion(1, 1, 0) {
+		return info
+	}
+	properties, ok := hooks.subgroupProperties(functions, physical)
+	if !ok || properties.SubgroupSize == 0 {
+		return info
+	}
+	info.size = properties.SubgroupSize
+	info.minSize, info.maxSize = info.size, info.size
+	info.operations = SubgroupFeatures(properties.SupportedOperations)
+	if hooks.subgroupSizeControl == nil || version < vk.MakeAPIVersion(1, 3, 0) {
+		return info
+	}
+	sizeControl, ok := hooks.subgroupSizeControl(functions, physical)
+	if !ok || sizeControl.MinSubgroupSize == 0 || sizeControl.MaxSubgroupSize < sizeControl.MinSubgroupSize {
+		return info
+	}
+	info.minSize, info.maxSize = sizeControl.MinSubgroupSize, sizeControl.MaxSubgroupSize
+	return info
+}
+
 func deviceInfoSnapshot(
 	properties vk.PhysicalDeviceProperties,
 	memory vk.PhysicalDeviceMemoryProperties,
+	subgroups subgroupInfo,
 ) DeviceInfo {
 	name := properties.DeviceName[:]
 	if end := bytes.IndexByte(name, 0); end >= 0 {
@@ -538,6 +647,10 @@ func deviceInfoSnapshot(
 			MaxComputeWorkGroupCount:       properties.Limits.MaxComputeWorkGroupCount,
 			MaxComputeWorkGroupInvocations: properties.Limits.MaxComputeWorkGroupInvocations,
 			MaxComputeWorkGroupSize:        properties.Limits.MaxComputeWorkGroupSize,
+			SubgroupSize:                   subgroups.size,
+			MinSubgroupSize:                subgroups.minSize,
+			MaxSubgroupSize:                subgroups.maxSize,
+			SubgroupOperations:             subgroups.operations,
 		},
 	}
 }

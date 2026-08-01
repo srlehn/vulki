@@ -158,6 +158,36 @@ const (
 	StructureTypeCommandBufferBeginInfo        StructureType = 42
 	StructureTypeBufferMemoryBarrier           StructureType = 44
 	StructureTypeMemoryBarrier                 StructureType = 46
+
+	StructureTypePhysicalDeviceSubgroupProperties            StructureType = 1000094000
+	StructureTypePhysicalDeviceProperties2                   StructureType = 1000059001
+	StructureTypePhysicalDeviceSubgroupSizeControlProperties StructureType = 1000225000
+)
+
+// MakeAPIVersion encodes a Vulkan API version with variant zero.
+func MakeAPIVersion(major, minor, patch uint32) uint32 {
+	return major<<22 | minor<<12 | patch
+}
+
+// APIVersionMajor returns the major number of an encoded Vulkan API version.
+func APIVersionMajor(version uint32) uint32 { return version >> 22 & 0x7f }
+
+// APIVersionMinor returns the minor number of an encoded Vulkan API version.
+func APIVersionMinor(version uint32) uint32 { return version >> 12 & 0x3ff }
+
+// SubgroupFeatureFlags selects classes of subgroup operations.
+type SubgroupFeatureFlags uint32
+
+// Subgroup feature flags.
+const (
+	SubgroupFeatureBasicBit           SubgroupFeatureFlags = 0x00000001
+	SubgroupFeatureVoteBit            SubgroupFeatureFlags = 0x00000002
+	SubgroupFeatureArithmeticBit      SubgroupFeatureFlags = 0x00000004
+	SubgroupFeatureBallotBit          SubgroupFeatureFlags = 0x00000008
+	SubgroupFeatureShuffleBit         SubgroupFeatureFlags = 0x00000010
+	SubgroupFeatureShuffleRelativeBit SubgroupFeatureFlags = 0x00000020
+	SubgroupFeatureClusteredBit       SubgroupFeatureFlags = 0x00000040
+	SubgroupFeatureQuadBit            SubgroupFeatureFlags = 0x00000080
 )
 
 // BufferUsageFlags controls how a buffer may be used.
@@ -758,4 +788,35 @@ type PhysicalDeviceProperties struct {
 	PipelineCacheUUID [16]byte
 	Limits            PhysicalDeviceLimits
 	SparseProperties  PhysicalDeviceSparseProperties
+}
+
+// PhysicalDeviceProperties2 mirrors VkPhysicalDeviceProperties2. Its PNext
+// chain is typed as unsafe.Pointer, which has the same layout as the Vulkan
+// pointer and keeps a chained Go structure alive for the duration of the query.
+type PhysicalDeviceProperties2 struct {
+	SType      StructureType
+	PNext      unsafe.Pointer
+	Properties PhysicalDeviceProperties
+}
+
+// PhysicalDeviceSubgroupProperties mirrors VkPhysicalDeviceSubgroupProperties,
+// the Vulkan 1.1 subgroup report.
+type PhysicalDeviceSubgroupProperties struct {
+	SType                     StructureType
+	PNext                     unsafe.Pointer
+	SubgroupSize              uint32
+	SupportedStages           ShaderStageFlags
+	SupportedOperations       SubgroupFeatureFlags
+	QuadOperationsInAllStages Bool32
+}
+
+// PhysicalDeviceSubgroupSizeControlProperties mirrors
+// VkPhysicalDeviceSubgroupSizeControlProperties, promoted to core in Vulkan 1.3.
+type PhysicalDeviceSubgroupSizeControlProperties struct {
+	SType                        StructureType
+	PNext                        unsafe.Pointer
+	MinSubgroupSize              uint32
+	MaxSubgroupSize              uint32
+	MaxComputeWorkgroupSubgroups uint32
+	RequiredSubgroupSizeStages   ShaderStageFlags
 }

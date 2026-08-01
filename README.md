@@ -131,6 +131,13 @@ Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
 overlapping write remains ordered.
 
+`Device.Info` reports the selected adapter and its compute limits, including
+device-local memory capacity and the subgroup size, its supported range, and
+the supported subgroup operation classes, so a kernel can pick a workgroup size
+or choose between a subgroup path and a fallback. Subgroup values are zero when
+the implementation does not report them, which means unknown rather than
+unsupported.
+
 Failures keep their Vulkan cause inspectable with `errors.Is`:
 `ErrOutOfDeviceMemory` marks recoverable device memory exhaustion,
 `ErrDeviceLost` marks a lost device, and `ErrDeviceUnavailable` marks a device

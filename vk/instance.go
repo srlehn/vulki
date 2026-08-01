@@ -3,13 +3,15 @@ package vk
 import (
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
 
 // GlobalFuncs holds Vulkan functions available without an instance.
 type GlobalFuncs struct {
-	createInstance func(pCreateInfo *InstanceCreateInfo, pAllocator uintptr, pInstance *Instance) Result
+	createInstance           func(pCreateInfo *InstanceCreateInfo, pAllocator uintptr, pInstance *Instance) Result
+	enumerateInstanceVersion func(pAPIVersion *uint32) Result
 }
 
 // InstanceFuncs holds instance-level Vulkan function pointers.
@@ -19,6 +21,7 @@ type InstanceFuncs struct {
 	getPhysicalDeviceProperties       func(device PhysicalDevice, pProperties *PhysicalDeviceProperties)
 	getPhysicalDeviceQueueFamilyProps func(device PhysicalDevice, pCount *uint32, pProps *QueueFamilyProperties)
 	getPhysicalDeviceMemoryProperties func(device PhysicalDevice, pProps *PhysicalDeviceMemoryProperties)
+	getPhysicalDeviceProperties2      func(device PhysicalDevice, pProperties *PhysicalDeviceProperties2)
 	createDevice                      func(physicalDevice PhysicalDevice, pCreateInfo *DeviceCreateInfo, pAllocator uintptr, pDevice *Device) Result
 	getDeviceProcAddr                 func(device Device, pName *byte) uintptr
 }
@@ -34,7 +37,26 @@ func LoadGlobalFuncs(l *Loader) (*GlobalFuncs, error) {
 		return nil, fmt.Errorf("vk: vkCreateInstance not found")
 	}
 	purego.RegisterFunc(&f.createInstance, addr)
+	// vkEnumerateInstanceVersion exists only from Vulkan 1.1 onward. A loader
+	// without it reports version 1.0.
+	if addr := l.GetInstanceProcAddr(0, "vkEnumerateInstanceVersion"); addr != 0 {
+		purego.RegisterFunc(&f.enumerateInstanceVersion, addr)
+	}
 	return f, nil
+}
+
+// InstanceVersion returns the highest Vulkan version the loader supports. It
+// returns version 1.0 when the loader predates vkEnumerateInstanceVersion or
+// the query fails.
+func (f *GlobalFuncs) InstanceVersion() uint32 {
+	if f == nil || f.enumerateInstanceVersion == nil {
+		return MakeAPIVersion(1, 0, 0)
+	}
+	var version uint32
+	if res := f.enumerateInstanceVersion(&version); res != Success || version == 0 {
+		return MakeAPIVersion(1, 0, 0)
+	}
+	return version
 }
 
 // LoadInstanceFuncs resolves instance-level functions. If resolution fails
@@ -86,8 +108,20 @@ func loadInstanceFuncs(l *Loader, instance Instance, register func(any, uintptr)
 		}
 	}
 
+	// vkGetPhysicalDeviceProperties2 is core from Vulkan 1.1 onward. An
+	// instance created with a lower API version keeps working without it, so
+	// its absence must not fail the load. Keep optional resolutions last and
+	// count them in optionalInstanceFunctions.
+	if addr := l.GetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"); addr != 0 {
+		register(&f.getPhysicalDeviceProperties2, addr)
+	}
+
 	return f, nil
 }
+
+// optionalInstanceFunctions is the number of instance functions whose absence
+// loadInstanceFuncs tolerates.
+const optionalInstanceFunctions = 1
 
 // CreateInstance creates a Vulkan instance with nil allocation callbacks.
 func (f *GlobalFuncs) CreateInstance(info *InstanceCreateInfo) (Instance, error) {
@@ -188,6 +222,41 @@ func (f *InstanceFuncs) GetPhysicalDeviceMemoryProperties(device PhysicalDevice)
 	}
 	f.getPhysicalDeviceMemoryProperties(device, &props)
 	return props
+}
+
+// GetPhysicalDeviceSubgroupProperties returns the Vulkan 1.1 subgroup
+// properties of device. It reports false when the instance did not resolve
+// vkGetPhysicalDeviceProperties2, which requires instance version 1.1.
+func (f *InstanceFuncs) GetPhysicalDeviceSubgroupProperties(device PhysicalDevice) (PhysicalDeviceSubgroupProperties, bool) {
+	subgroup := PhysicalDeviceSubgroupProperties{SType: StructureTypePhysicalDeviceSubgroupProperties}
+	if f == nil || f.getPhysicalDeviceProperties2 == nil || device == 0 {
+		return PhysicalDeviceSubgroupProperties{}, false
+	}
+	properties := PhysicalDeviceProperties2{
+		SType: StructureTypePhysicalDeviceProperties2,
+		PNext: unsafe.Pointer(&subgroup),
+	}
+	f.getPhysicalDeviceProperties2(device, &properties)
+	return subgroup, true
+}
+
+// GetPhysicalDeviceSubgroupSizeControlProperties returns the subgroup size
+// control properties of device, promoted to core in Vulkan 1.3. The caller must
+// only use it on a device reporting Vulkan 1.3 or newer. It reports false when
+// the instance did not resolve vkGetPhysicalDeviceProperties2.
+func (f *InstanceFuncs) GetPhysicalDeviceSubgroupSizeControlProperties(device PhysicalDevice) (PhysicalDeviceSubgroupSizeControlProperties, bool) {
+	sizeControl := PhysicalDeviceSubgroupSizeControlProperties{
+		SType: StructureTypePhysicalDeviceSubgroupSizeControlProperties,
+	}
+	if f == nil || f.getPhysicalDeviceProperties2 == nil || device == 0 {
+		return PhysicalDeviceSubgroupSizeControlProperties{}, false
+	}
+	properties := PhysicalDeviceProperties2{
+		SType: StructureTypePhysicalDeviceProperties2,
+		PNext: unsafe.Pointer(&sizeControl),
+	}
+	f.getPhysicalDeviceProperties2(device, &properties)
+	return sizeControl, true
 }
 
 // CreateDevice creates a logical device with nil allocation callbacks. The
