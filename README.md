@@ -110,9 +110,10 @@ defer kernel.Close()
 ```
 
 Bind concrete buffers with `Kernel.NewBindings`, upload raw bytes through the
-buffer, and call `Device.DispatchAndWait`. Use a `Recorder` to batch arbitrary
-recorded uploads and downloads, aligned inline updates, explicit compute
-barriers, and multiple dispatches into one queue submission.
+buffer, and call `Device.DispatchAndWait`. `cmd/demo` is the complete checked
+example of that blocking upload, dispatch, and download flow. Use a `Recorder`
+to batch arbitrary recorded uploads and downloads, aligned inline updates,
+explicit compute barriers, and multiple dispatches into one queue submission.
 `Recorder.SubmitAndWait` blocks until completion. `Recorder.Submit` instead
 returns a `Submission` handle with non-blocking `Poll` and blocking `Wait`, so
 the next batch can be recorded and submitted while an earlier one executes,
@@ -128,8 +129,8 @@ kernel in the same submission can size the next stage without a readback; the
 counts are three `uint32` values at a four-byte-aligned offset and are not
 validated on the host. `Recorder.Fill` clears or sets a four-byte-aligned range
 to a repeated 32-bit value and `Recorder.Copy` copies between two device
-buffers, both without a host round trip. The complete checked example is in
-`cmd/demo`.
+buffers, both without a host round trip. The recorder features are exercised
+end to end by the direct-device tests in `recorder_test.go`.
 Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
 overlapping write remains ordered.

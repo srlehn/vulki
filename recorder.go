@@ -397,8 +397,8 @@ func (r *Recorder) Fill(buffer *Buffer, offset, size uint64, value uint32) error
 
 // Copy records a device-side copy of size bytes between two buffers owned by
 // this device, without a host round trip. Source and destination may be the
-// same buffer when the ranges do not overlap, which Vulkan forbids. A zero size
-// records nothing.
+// same buffer, but Vulkan forbids overlapping source and destination ranges
+// within one buffer, so Copy rejects them. A zero size records nothing.
 func (r *Recorder) Copy(
 	destination *Buffer, destinationOffset uint64,
 	source *Buffer, sourceOffset uint64,
