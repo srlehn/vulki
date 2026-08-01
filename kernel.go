@@ -96,6 +96,7 @@ type kernelOps struct {
 	bindPipeline            func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline)
 	bindDescriptorSets      func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet)
 	dispatch                func(*vk.DeviceFuncs, vk.CommandBuffer, uint32, uint32, uint32)
+	dispatchIndirect        func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64) error
 }
 
 var directKernelOps = kernelOps{
@@ -143,6 +144,9 @@ var directKernelOps = kernelOps{
 	},
 	dispatch: func(functions *vk.DeviceFuncs, command vk.CommandBuffer, x, y, z uint32) {
 		functions.CmdDispatch(command, x, y, z)
+	},
+	dispatchIndirect: func(functions *vk.DeviceFuncs, command vk.CommandBuffer, arguments vk.Buffer, offset uint64) error {
+		return functions.CmdDispatchIndirect(command, arguments, offset)
 	},
 }
 

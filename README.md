@@ -122,8 +122,11 @@ once completion is observed. `Recorder.TimestampBegin` and
 `Recorder.TimestampEnd` record up to 16 flat labeled GPU timing spans, and
 `Recorder.Timestamps` reports nanoseconds per label once completion is
 observed; devices without usable compute-queue timestamps record nothing and
-report `ErrTimestampsUnsupported`. The complete checked example is in
-`cmd/demo`.
+report `ErrTimestampsUnsupported`. `Recorder.DispatchIndirect` takes its
+workgroup counts from a device buffer instead of the host, so a producing
+kernel in the same submission can size the next stage without a readback; the
+counts are three `uint32` values at a four-byte-aligned offset and are not
+validated on the host. The complete checked example is in `cmd/demo`.
 Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
 overlapping write remains ordered.

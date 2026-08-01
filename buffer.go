@@ -150,9 +150,10 @@ func (d *Device) NewBuffer(size uint64) (*Buffer, error) {
 
 	buffer := &Buffer{device: d, size: size}
 	info := vk.BufferCreateInfo{
-		SType:       vk.StructureTypeBufferCreateInfo,
-		Size:        size,
-		Usage:       vk.BufferUsageStorageBufferBit | vk.BufferUsageTransferSrcBit | vk.BufferUsageTransferDstBit,
+		SType: vk.StructureTypeBufferCreateInfo,
+		Size:  size,
+		Usage: vk.BufferUsageStorageBufferBit | vk.BufferUsageTransferSrcBit |
+			vk.BufferUsageTransferDstBit | vk.BufferUsageIndirectBufferBit,
 		SharingMode: vk.SharingModeExclusive,
 	}
 	buffer.buffer, err = state.ops.createBuffer(state.deviceFns, state.device, &info)

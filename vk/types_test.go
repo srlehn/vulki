@@ -18,6 +18,18 @@ func TestMemoryHeapDeviceLocalBitValue(t *testing.T) {
 	}
 }
 
+func TestIndirectDispatchFlagValues(t *testing.T) {
+	if got, want := BufferUsageIndirectBufferBit, BufferUsageFlags(0x00000100); got != want {
+		t.Fatalf("BufferUsageIndirectBufferBit = %#x, want %#x", uint32(got), uint32(want))
+	}
+	if got, want := AccessIndirectCommandReadBit, AccessFlags(0x00000001); got != want {
+		t.Fatalf("AccessIndirectCommandReadBit = %#x, want %#x", uint32(got), uint32(want))
+	}
+	if got, want := PipelineStageDrawIndirectBit, PipelineStageFlags(0x00000002); got != want {
+		t.Fatalf("PipelineStageDrawIndirectBit = %#x, want %#x", uint32(got), uint32(want))
+	}
+}
+
 func TestResultString(t *testing.T) {
 	if got, want := ErrorDeviceLost.String(), "VK_ERROR_DEVICE_LOST"; got != want {
 		t.Fatalf("ErrorDeviceLost.String() = %q, want %q", got, want)

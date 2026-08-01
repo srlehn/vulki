@@ -2,6 +2,7 @@ package vulki
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"reflect"
 	"testing"
@@ -20,6 +21,43 @@ struct Values {
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x < 64u {
+        values.data[id.x] = values.data[id.x] * 2.0;
+    }
+}
+`
+
+const indirectArgumentsWGSL = `
+struct Control {
+    data: array<u32, 4>,
+}
+
+struct DispatchArguments {
+    x: u32,
+    y: u32,
+    z: u32,
+}
+
+@group(0) @binding(0) var<storage, read> control: Control;
+@group(0) @binding(1) var<storage, read_write> arguments: DispatchArguments;
+
+@compute @workgroup_size(1)
+fn main() {
+    arguments.x = (control.data[0] + 63u) / 64u;
+    arguments.y = 1u;
+    arguments.z = 1u;
+}
+`
+
+const indirectDoubleWGSL = `
+struct Values {
+    data: array<f32, 128>,
+}
+
+@group(0) @binding(0) var<storage, read_write> values: Values;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < 128u {
         values.data[id.x] = values.data[id.x] * 2.0;
     }
 }
@@ -136,6 +174,114 @@ func TestRecorderArbitraryUploadAndDownloadDirectVulkan(t *testing.T) {
 	}
 	if !bytes.Equal(output, want) {
 		t.Fatal("recorded arbitrary-size round trip differs")
+	}
+}
+
+func TestRecorderDispatchIndirectDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	const elements = 128
+	control, err := device.NewBuffer(4 * 4)
+	if err != nil {
+		t.Fatalf("control NewBuffer: %v", err)
+	}
+	defer control.Close()
+	arguments, err := device.NewBuffer(DispatchIndirectCommandSize)
+	if err != nil {
+		t.Fatalf("arguments NewBuffer: %v", err)
+	}
+	defer arguments.Close()
+	values, err := device.NewBuffer(elements * 4)
+	if err != nil {
+		t.Fatalf("values NewBuffer: %v", err)
+	}
+	defer values.Close()
+
+	writer, err := device.NewKernel(KernelOptions{
+		WGSL: indirectArgumentsWGSL,
+		Bindings: []BindingLayout{
+			{Binding: 0, Access: BufferReadOnly},
+			{Binding: 1, Access: BufferReadWrite},
+		},
+	})
+	if err != nil {
+		t.Fatalf("writer NewKernel: %v", err)
+	}
+	defer writer.Close()
+	consumer, err := device.NewKernel(KernelOptions{
+		WGSL:     indirectDoubleWGSL,
+		Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
+	})
+	if err != nil {
+		t.Fatalf("consumer NewKernel: %v", err)
+	}
+	defer consumer.Close()
+	writerBindings, err := writer.NewBindings(BindBuffer(0, control), BindBuffer(1, arguments))
+	if err != nil {
+		t.Fatalf("writer NewBindings: %v", err)
+	}
+	defer writerBindings.Close()
+	consumerBindings, err := consumer.NewBindings(BindBuffer(0, values))
+	if err != nil {
+		t.Fatalf("consumer NewBindings: %v", err)
+	}
+	defer consumerBindings.Close()
+
+	// The producing kernel sizes the dispatch from a device-side count of 64
+	// elements, so exactly the first workgroup of 64 values must be doubled.
+	initial := make([]float32, elements)
+	for index := range initial {
+		initial[index] = float32(index + 1)
+	}
+	recorder, err := device.NewRecorder()
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	defer recorder.Close()
+	count := make([]byte, 16)
+	binary.LittleEndian.PutUint32(count, 64)
+	if err := recorder.Update(control, 0, count); err != nil {
+		t.Fatalf("control Update: %v", err)
+	}
+	if err := recorder.Upload(values, 0, encodeFloat32s(initial)); err != nil {
+		t.Fatalf("values Upload: %v", err)
+	}
+	if err := recorder.Dispatch(writer, writerBindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("writer Dispatch: %v", err)
+	}
+	if err := recorder.DispatchIndirect(consumer, consumerBindings, arguments, 0); err != nil {
+		t.Fatalf("DispatchIndirect: %v", err)
+	}
+	results := make([]byte, elements*4)
+	if err := recorder.Download(values, 0, results); err != nil {
+		t.Fatalf("values Download: %v", err)
+	}
+	recordedArguments := make([]byte, DispatchIndirectCommandSize)
+	if err := recorder.Download(arguments, 0, recordedArguments); err != nil {
+		t.Fatalf("arguments Download: %v", err)
+	}
+	if err := recorder.SubmitAndWait(); err != nil {
+		t.Fatalf("SubmitAndWait: %v", err)
+	}
+
+	for index, want := range []uint32{1, 1, 1} {
+		if got := binary.LittleEndian.Uint32(recordedArguments[index*4:]); got != want {
+			t.Fatalf("device-written group count %d = %d, want %d", index, got, want)
+		}
+	}
+	decoded := decodeFloat32s(results)
+	for index, got := range decoded {
+		want := initial[index]
+		if index < 64 {
+			want *= 2
+		}
+		if got != want {
+			t.Fatalf("value[%d] = %v, want %v", index, got, want)
+		}
 	}
 }
 
@@ -591,6 +737,141 @@ func TestRecorderWaitFailureRetainsResourcesUntilDeviceCleanup(t *testing.T) {
 	}
 	if err := buffer.Close(); err != nil {
 		t.Fatalf("buffer Close after device cleanup: %v", err)
+	}
+}
+
+func TestRecorderDispatchIndirectRecordsBarrierAndRetainsArguments(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	arguments, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	var barriers []vk.BufferMemoryBarrier
+	var sourceStage, destinationStage vk.PipelineStageFlags
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer,
+		source, destination vk.PipelineStageFlags, recorded []vk.BufferMemoryBarrier,
+	) {
+		sourceStage, destinationStage = source, destination
+		barriers = append(barriers, recorded...)
+	}
+	var order []string
+	var dispatchedBuffer vk.Buffer
+	var dispatchedOffset uint64
+	device.state.kernelOps = kernelOps{
+		bindPipeline: func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {
+			order = append(order, "bind-pipeline")
+		},
+		bindDescriptorSets: func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet) {
+			order = append(order, "bind-sets")
+		},
+		dispatchIndirect: func(_ *vk.DeviceFuncs, _ vk.CommandBuffer, buffer vk.Buffer, offset uint64) error {
+			order = append(order, "dispatch-indirect")
+			dispatchedBuffer, dispatchedOffset = buffer, offset
+			return nil
+		},
+	}
+	kernel := &Kernel{device: device, layouts: map[uint32]BufferAccess{0: BufferReadWrite}, pipeline: 4, pipelineLayout: 3}
+	bindings := &BindingSet{device: device, kernel: kernel, set: 6}
+	recorder := &Recorder{device: device, state: recorderRecording}
+
+	if err := recorder.DispatchIndirect(kernel, bindings, arguments, 4); err != nil {
+		t.Fatalf("DispatchIndirect: %v", err)
+	}
+	if !reflect.DeepEqual(order, []string{"bind-pipeline", "bind-sets", "dispatch-indirect"}) {
+		t.Fatalf("recorded order = %v", order)
+	}
+	if dispatchedBuffer != arguments.buffer || dispatchedOffset != 4 {
+		t.Fatalf("dispatch arguments = buffer %d offset %d", dispatchedBuffer, dispatchedOffset)
+	}
+	if len(barriers) != 1 {
+		t.Fatalf("recorded barriers = %d, want 1", len(barriers))
+	}
+	barrier := barriers[0]
+	if barrier.DstAccessMask&vk.AccessIndirectCommandReadBit == 0 ||
+		barrier.SrcAccessMask&vk.AccessShaderWriteBit == 0 {
+		t.Fatalf("barrier access = src %#x dst %#x", barrier.SrcAccessMask, barrier.DstAccessMask)
+	}
+	if barrier.Buffer != arguments.buffer || barrier.Offset != 4 || barrier.Size != DispatchIndirectCommandSize {
+		t.Fatalf("barrier range = buffer %d offset %d size %d",
+			barrier.Buffer, barrier.Offset, barrier.Size)
+	}
+	if destinationStage&vk.PipelineStageDrawIndirectBit == 0 || sourceStage&vk.PipelineStageComputeShaderBit == 0 {
+		t.Fatalf("barrier stages = src %#x dst %#x", sourceStage, destinationStage)
+	}
+	if len(recorder.resources) != 1 || recorder.resources[0].buffer != arguments ||
+		recorder.resources[0].access != submissionRead {
+		t.Fatalf("submission resources = %v, want one read of the argument buffer", recorder.resources)
+	}
+	if err := arguments.Close(); err == nil {
+		t.Fatal("argument buffer closed while retained by the recorder")
+	}
+	if err := recorder.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if err := arguments.Close(); err != nil {
+		t.Fatalf("argument buffer Close after Abort: %v", err)
+	}
+}
+
+func TestRecorderDispatchIndirectRejectsInvalidArguments(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	other, _, _ := fakeBufferDevice("")
+	arguments, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	foreign, err := other.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("foreign NewBuffer: %v", err)
+	}
+	device.state.kernelOps = kernelOps{
+		dispatchIndirect: func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64) error {
+			t.Fatal("invalid indirect dispatch reached the driver")
+			return nil
+		},
+	}
+	kernel := &Kernel{device: device, layouts: map[uint32]BufferAccess{0: BufferReadWrite}}
+	foreignKernel := &Kernel{device: other, layouts: map[uint32]BufferAccess{0: BufferReadWrite}}
+	bindings := &BindingSet{device: device, kernel: kernel}
+	recorder := &Recorder{device: device, state: recorderRecording}
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{name: "nil kernel", call: func() error {
+			return recorder.DispatchIndirect(nil, bindings, arguments, 0)
+		}},
+		{name: "foreign kernel", call: func() error {
+			return recorder.DispatchIndirect(foreignKernel, bindings, arguments, 0)
+		}},
+		{name: "nil arguments", call: func() error {
+			return recorder.DispatchIndirect(kernel, bindings, nil, 0)
+		}},
+		{name: "foreign arguments", call: func() error {
+			return recorder.DispatchIndirect(kernel, bindings, foreign, 0)
+		}},
+		{name: "unaligned offset", call: func() error {
+			return recorder.DispatchIndirect(kernel, bindings, arguments, 2)
+		}},
+		{name: "command past the end", call: func() error {
+			return recorder.DispatchIndirect(kernel, bindings, arguments, 8)
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.call(); err == nil {
+				t.Fatal("invalid indirect dispatch succeeded")
+			}
+		})
+	}
+	if arguments.references != 0 {
+		t.Fatalf("argument buffer references = %d, want 0", arguments.references)
+	}
+
+	bindings.closed = true
+	if err := recorder.DispatchIndirect(kernel, bindings, arguments, 0); err == nil {
+		t.Fatal("indirect dispatch with a closed binding set succeeded")
 	}
 }
 

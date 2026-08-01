@@ -413,6 +413,86 @@ func (r *Recorder) Dispatch(kernel *Kernel, bindings *BindingSet, groups Workgro
 	return nil
 }
 
+// DispatchIndirectCommandSize is the byte size of the dispatch arguments read
+// by DispatchIndirect: three consecutive uint32 workgroup counts for the x, y,
+// and z dimensions.
+const DispatchIndirectCommandSize uint64 = uint64(unsafe.Sizeof(vk.DispatchIndirectCommand{}))
+
+// DispatchIndirect records one dispatch whose workgroup counts are read from
+// arguments at byte offset instead of from the host. The offset must be
+// divisible by four and the DispatchIndirectCommandSize bytes at that offset
+// must lie inside the buffer. An earlier dispatch or recorded write in the same
+// recording may produce the counts; DispatchIndirect orders that write before
+// the indirect read. Vulkan reads the counts after this call returns, so they
+// are not validated here and the producing kernel must keep them within
+// Limits.MaxComputeWorkGroupCount.
+func (r *Recorder) DispatchIndirect(kernel *Kernel, bindings *BindingSet, arguments *Buffer, offset uint64) error {
+	if r == nil {
+		return fmt.Errorf("vulki: recorder is closed")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.requireRecording(); err != nil {
+		return err
+	}
+	if kernel == nil || bindings == nil || kernel.device != r.device || bindings.device != r.device || bindings.kernel != kernel {
+		return fmt.Errorf("vulki: dispatch resources do not belong to this recorder and kernel")
+	}
+	if arguments == nil || arguments.device != r.device {
+		return fmt.Errorf("vulki: dispatch argument buffer belongs to another device")
+	}
+	if offset%4 != 0 {
+		return fmt.Errorf("vulki: dispatch argument offset %d must be divisible by four", offset)
+	}
+	bindings.mu.Lock()
+	if bindings.closed {
+		bindings.mu.Unlock()
+		return fmt.Errorf("vulki: binding set is closed")
+	}
+	arguments.mu.Lock()
+	if err := arguments.validateRange(offset, int(DispatchIndirectCommandSize)); err != nil {
+		arguments.mu.Unlock()
+		bindings.mu.Unlock()
+		return err
+	}
+	handle := arguments.buffer
+	r.retainBufferLocked(arguments)
+	r.resources.add(arguments, submissionRead)
+	arguments.mu.Unlock()
+	state, err := r.device.beginOperation()
+	if err != nil {
+		bindings.mu.Unlock()
+		return err
+	}
+	defer r.device.endOperation()
+	defer bindings.mu.Unlock()
+
+	r.retainBindingSet(bindings)
+	r.resources.merge(bindings.resources)
+	barrier := vk.BufferMemoryBarrier{
+		SType:               vk.StructureTypeBufferMemoryBarrier,
+		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+		DstAccessMask:       vk.AccessIndirectCommandReadBit,
+		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		Buffer: handle, Offset: offset, Size: DispatchIndirectCommandSize,
+	}
+	state.ops.bufferBarriers(
+		state.deviceFns, r.command,
+		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
+		vk.PipelineStageDrawIndirectBit,
+		[]vk.BufferMemoryBarrier{barrier},
+	)
+	state.kernelOps.bindPipeline(state.deviceFns, r.command, vk.PipelineBindPointCompute, kernel.pipeline)
+	state.kernelOps.bindDescriptorSets(
+		state.deviceFns, r.command, vk.PipelineBindPointCompute,
+		kernel.pipelineLayout, 0, []vk.DescriptorSet{bindings.set},
+	)
+	if err := state.kernelOps.dispatchIndirect(state.deviceFns, r.command, handle, offset); err != nil {
+		return fmt.Errorf("vulki: record indirect dispatch: %w", err)
+	}
+	return nil
+}
+
 // Submit ends recording, submits once without waiting, and hands completion
 // tracking to the returned Submission. It may be called only while recording.
 // After Submit succeeds the Recorder accepts no further commands; the caller

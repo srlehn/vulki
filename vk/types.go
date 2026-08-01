@@ -165,10 +165,11 @@ type BufferUsageFlags uint32
 
 // Buffer usage flags.
 const (
-	BufferUsageTransferSrcBit   BufferUsageFlags = 0x00000001
-	BufferUsageTransferDstBit   BufferUsageFlags = 0x00000002
-	BufferUsageUniformBufferBit BufferUsageFlags = 0x00000010
-	BufferUsageStorageBufferBit BufferUsageFlags = 0x00000020
+	BufferUsageTransferSrcBit    BufferUsageFlags = 0x00000001
+	BufferUsageTransferDstBit    BufferUsageFlags = 0x00000002
+	BufferUsageUniformBufferBit  BufferUsageFlags = 0x00000010
+	BufferUsageStorageBufferBit  BufferUsageFlags = 0x00000020
+	BufferUsageIndirectBufferBit BufferUsageFlags = 0x00000100
 )
 
 // MemoryPropertyFlags selects physical-memory properties.
@@ -245,6 +246,8 @@ type AccessFlags uint32
 
 // Access flags.
 const (
+	AccessIndirectCommandReadBit AccessFlags = 0x00000001
+
 	AccessShaderReadBit    AccessFlags = 0x00000020
 	AccessShaderWriteBit   AccessFlags = 0x00000040
 	AccessTransferReadBit  AccessFlags = 0x00000800
@@ -260,6 +263,7 @@ type PipelineStageFlags uint32
 // Pipeline stage flags.
 const (
 	PipelineStageTopOfPipeBit     PipelineStageFlags = 0x00000001
+	PipelineStageDrawIndirectBit  PipelineStageFlags = 0x00000002
 	PipelineStageComputeShaderBit PipelineStageFlags = 0x00000800
 	PipelineStageTransferBit      PipelineStageFlags = 0x00001000
 	PipelineStageBottomOfPipeBit  PipelineStageFlags = 0x00002000
@@ -606,6 +610,14 @@ type BufferCopy struct {
 	SrcOffset uint64
 	DstOffset uint64
 	Size      uint64
+}
+
+// DispatchIndirectCommand mirrors VkDispatchIndirectCommand, the buffer
+// contents read by vkCmdDispatchIndirect.
+type DispatchIndirectCommand struct {
+	X uint32
+	Y uint32
+	Z uint32
 }
 
 // QueueFamilyProperties mirrors VkQueueFamilyProperties.

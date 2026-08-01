@@ -41,6 +41,7 @@ type DeviceFuncs struct {
 	cmdBindPipeline              func(cb CommandBuffer, bindPoint PipelineBindPoint, pipeline Pipeline)
 	cmdBindDescriptorSets        func(cb CommandBuffer, bindPoint PipelineBindPoint, layout PipelineLayout, firstSet, setCount uint32, pSets *DescriptorSet, dynOffsetCount uint32, pDynOffsets uintptr)
 	cmdDispatch                  func(cb CommandBuffer, groupCountX, groupCountY, groupCountZ uint32)
+	cmdDispatchIndirect          func(cb CommandBuffer, buffer Buffer, offset uint64)
 	cmdCopyBuffer                func(cb CommandBuffer, src, dst Buffer, regionCount uint32, pRegions *BufferCopy)
 	cmdPipelineBarrier           func(cb CommandBuffer, srcStage, dstStage PipelineStageFlags, dependencyFlags uint32, memBarrierCount uint32, pMemBarriers *MemoryBarrier, bufBarrierCount uint32, pBufBarriers *BufferMemoryBarrier, imgBarrierCount uint32, pImgBarriers uintptr)
 	createFence                  func(device Device, pCreateInfo *FenceCreateInfo, pAllocator uintptr, pFence *Fence) Result
@@ -129,6 +130,7 @@ func loadDeviceFuncs(instFuncs *InstanceFuncs, device Device, register func(any,
 		{&f.cmdBindPipeline, "vkCmdBindPipeline"},
 		{&f.cmdBindDescriptorSets, "vkCmdBindDescriptorSets"},
 		{&f.cmdDispatch, "vkCmdDispatch"},
+		{&f.cmdDispatchIndirect, "vkCmdDispatchIndirect"},
 		{&f.cmdCopyBuffer, "vkCmdCopyBuffer"},
 		{&f.cmdPipelineBarrier, "vkCmdPipelineBarrier"},
 		{&f.createFence, "vkCreateFence"},
@@ -489,6 +491,23 @@ func (f *DeviceFuncs) CmdBindDescriptorSets(cb CommandBuffer, bindPoint Pipeline
 // CmdDispatch records a compute dispatch.
 func (f *DeviceFuncs) CmdDispatch(cb CommandBuffer, groupCountX, groupCountY, groupCountZ uint32) {
 	f.cmdDispatch(cb, groupCountX, groupCountY, groupCountZ)
+}
+
+// CmdDispatchIndirect records a compute dispatch whose group counts are read
+// from buffer at offset as a DispatchIndirectCommand. Vulkan requires a
+// four-byte-aligned offset and a buffer created with indirect usage.
+func (f *DeviceFuncs) CmdDispatchIndirect(cb CommandBuffer, buffer Buffer, offset uint64) error {
+	if f == nil || f.cmdDispatchIndirect == nil {
+		return fmt.Errorf("vk: device functions are not loaded")
+	}
+	if cb == 0 || buffer == 0 {
+		return fmt.Errorf("vk: vkCmdDispatchIndirect requires a command buffer and argument buffer")
+	}
+	if offset%4 != 0 {
+		return fmt.Errorf("vk: vkCmdDispatchIndirect offset %d is not divisible by 4", offset)
+	}
+	f.cmdDispatchIndirect(cb, buffer, offset)
+	return nil
 }
 
 // CmdCopyBuffer records buffer copy regions. An empty region slice records no

@@ -299,6 +299,47 @@ func TestCmdUpdateBufferValidation(t *testing.T) {
 	}
 }
 
+func TestCmdDispatchIndirectValidation(t *testing.T) {
+	var gotBuffer Buffer
+	var gotOffset uint64
+	calls := 0
+	functions := &DeviceFuncs{cmdDispatchIndirect: func(_ CommandBuffer, buffer Buffer, offset uint64) {
+		calls++
+		gotBuffer, gotOffset = buffer, offset
+	}}
+
+	if err := (&DeviceFuncs{}).CmdDispatchIndirect(CommandBuffer(1), Buffer(2), 0); err == nil {
+		t.Fatal("unloaded CmdDispatchIndirect succeeded")
+	}
+	tests := []struct {
+		name   string
+		cb     CommandBuffer
+		buffer Buffer
+		offset uint64
+	}{
+		{name: "null command buffer", buffer: Buffer(2)},
+		{name: "null argument buffer", cb: CommandBuffer(1)},
+		{name: "unaligned offset", cb: CommandBuffer(1), buffer: Buffer(2), offset: 6},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := functions.CmdDispatchIndirect(test.cb, test.buffer, test.offset); err == nil {
+				t.Fatal("CmdDispatchIndirect succeeded")
+			}
+		})
+	}
+	if calls != 0 {
+		t.Fatalf("driver calls after invalid input = %d, want 0", calls)
+	}
+
+	if err := functions.CmdDispatchIndirect(CommandBuffer(1), Buffer(2), 8); err != nil {
+		t.Fatalf("valid CmdDispatchIndirect: %v", err)
+	}
+	if calls != 1 || gotBuffer != Buffer(2) || gotOffset != 8 {
+		t.Fatalf("driver call = %d buffer %d offset %d, want 1 buffer 2 offset 8", calls, gotBuffer, gotOffset)
+	}
+}
+
 func TestGetQueryPoolResultsWrapper(t *testing.T) {
 	functions := &DeviceFuncs{}
 	if err := functions.GetQueryPoolResults(Device(1), QueryPool(2), 0, nil, 0); err == nil {

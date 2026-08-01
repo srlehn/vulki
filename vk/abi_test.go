@@ -19,6 +19,7 @@ func TestCoreStructABI64(t *testing.T) {
 	testStructSize(t, "ComputePipelineCreateInfo", unsafe.Sizeof(ComputePipelineCreateInfo{}), 96)
 	testStructSize(t, "WriteDescriptorSet", unsafe.Sizeof(WriteDescriptorSet{}), 64)
 	testStructSize(t, "BufferMemoryBarrier", unsafe.Sizeof(BufferMemoryBarrier{}), 56)
+	testStructSize(t, "DispatchIndirectCommand", unsafe.Sizeof(DispatchIndirectCommand{}), 12)
 	testStructSize(t, "PhysicalDeviceLimits", unsafe.Sizeof(PhysicalDeviceLimits{}), 504)
 	testStructSize(t, "PhysicalDeviceSparseProperties", unsafe.Sizeof(PhysicalDeviceSparseProperties{}), 20)
 	testStructSize(t, "PhysicalDeviceProperties", unsafe.Sizeof(PhysicalDeviceProperties{}), 824)
