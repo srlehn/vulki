@@ -30,6 +30,33 @@ func TestIndirectDispatchFlagValues(t *testing.T) {
 	}
 }
 
+func TestSubgroupStructureTypeValues(t *testing.T) {
+	// A wrong sType is silently ignored by the driver, which then leaves the
+	// chained structure zeroed, so pin the values from the Vulkan headers.
+	tests := []struct {
+		name string
+		got  StructureType
+		want StructureType
+	}{
+		{name: "PhysicalDeviceFeatures2", got: StructureTypePhysicalDeviceFeatures2, want: 1000059000},
+		{name: "PhysicalDeviceProperties2", got: StructureTypePhysicalDeviceProperties2, want: 1000059001},
+		{name: "PhysicalDeviceSubgroupProperties", got: StructureTypePhysicalDeviceSubgroupProperties, want: 1000094000},
+		{
+			name: "PhysicalDeviceSubgroupSizeControlProperties",
+			got:  StructureTypePhysicalDeviceSubgroupSizeControlProperties, want: 1000225000,
+		},
+		{
+			name: "PhysicalDeviceSubgroupSizeControlFeatures",
+			got:  StructureTypePhysicalDeviceSubgroupSizeControlFeatures, want: 1000225002,
+		},
+	}
+	for _, test := range tests {
+		if test.got != test.want {
+			t.Errorf("StructureType%s = %d, want %d", test.name, test.got, test.want)
+		}
+	}
+}
+
 func TestResultString(t *testing.T) {
 	if got, want := ErrorDeviceLost.String(), "VK_ERROR_DEVICE_LOST"; got != want {
 		t.Fatalf("ErrorDeviceLost.String() = %q, want %q", got, want)

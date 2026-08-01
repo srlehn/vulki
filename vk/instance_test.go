@@ -154,6 +154,38 @@ func TestSubgroupPropertyQueriesChainThroughProperties2(t *testing.T) {
 	}
 }
 
+func TestSubgroupSizeControlFeatureQueryChainsThroughFeatures2(t *testing.T) {
+	if _, ok := (&InstanceFuncs{}).GetPhysicalDeviceSubgroupSizeControlFeatures(PhysicalDevice(1)); ok {
+		t.Fatal("feature query without vkGetPhysicalDeviceFeatures2 reported success")
+	}
+	functions := &InstanceFuncs{getPhysicalDeviceFeatures2: func(_ PhysicalDevice, features *PhysicalDeviceFeatures2) {
+		if features.SType != StructureTypePhysicalDeviceFeatures2 || features.PNext == nil {
+			t.Fatalf("features2 = sType %d chained %v", features.SType, features.PNext != nil)
+		}
+		sizeControl := (*PhysicalDeviceSubgroupSizeControlFeatures)(features.PNext)
+		if sizeControl.SType != StructureTypePhysicalDeviceSubgroupSizeControlFeatures {
+			t.Fatalf("chained sType = %d", sizeControl.SType)
+		}
+		sizeControl.SubgroupSizeControl = 1
+		sizeControl.ComputeFullSubgroups = 1
+	}}
+	features, ok := functions.GetPhysicalDeviceSubgroupSizeControlFeatures(PhysicalDevice(1))
+	if !ok {
+		t.Fatal("feature query failed")
+	}
+	if features.SubgroupSizeControl == 0 || features.ComputeFullSubgroups == 0 {
+		t.Fatalf("features = size control %d full subgroups %d",
+			features.SubgroupSizeControl, features.ComputeFullSubgroups)
+	}
+}
+
+func TestPipelineShaderStageFullSubgroupsFlagValue(t *testing.T) {
+	if got, want := PipelineShaderStageCreateRequireFullSubgroupsBit,
+		PipelineShaderStageCreateFlags(0x00000002); got != want {
+		t.Fatalf("PipelineShaderStageCreateRequireFullSubgroupsBit = %#x, want %#x", uint32(got), uint32(want))
+	}
+}
+
 func TestInstanceVersionFallsBackToVulkan10(t *testing.T) {
 	var missing *GlobalFuncs
 	if got, want := missing.InstanceVersion(), MakeAPIVersion(1, 0, 0); got != want {

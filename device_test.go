@@ -316,7 +316,13 @@ func TestDeviceReportsSubgroupLimitsDirectVulkan(t *testing.T) {
 
 	limits := device.Info().Limits
 	if limits.SubgroupSize == 0 {
-		t.Fatalf("device %q reported no subgroup size", device.Info().AdapterName)
+		// Zero means unknown, the documented fallback for an implementation
+		// below Vulkan 1.1 or without vkGetPhysicalDeviceProperties2.
+		if limits.MinSubgroupSize != 0 || limits.MaxSubgroupSize != 0 || limits.SubgroupOperations != 0 {
+			t.Fatalf("unknown subgroup size reported sizes %d to %d and operations %#x",
+				limits.MinSubgroupSize, limits.MaxSubgroupSize, limits.SubgroupOperations)
+		}
+		t.Skipf("device %q reports no subgroup properties", device.Info().AdapterName)
 	}
 	if limits.SubgroupSize&(limits.SubgroupSize-1) != 0 {
 		t.Fatalf("subgroup size = %d, want a power of two", limits.SubgroupSize)

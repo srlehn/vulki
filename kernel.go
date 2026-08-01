@@ -31,6 +31,13 @@ type KernelOptions struct {
 	WGSL       string
 	EntryPoint string
 	Bindings   []BindingLayout
+	// RequireFullSubgroups asks the implementation to launch the kernel with
+	// fully populated subgroups, which makes deriving a subgroup index from the
+	// local invocation index valid. Vulkan requires the workgroup size in x to
+	// be a multiple of Limits.SubgroupSize under this option, and the size
+	// lives in the WGSL rather than in host code. NewKernel fails when the
+	// device cannot guarantee full subgroups.
+	RequireFullSubgroups bool
 }
 
 // Workgroups is a three-dimensional compute dispatch size.
@@ -196,6 +203,14 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 	}
 	defer d.endOperation()
 
+	var stageFlags vk.PipelineShaderStageCreateFlags
+	if options.RequireFullSubgroups {
+		if !state.fullSubgroups {
+			return nil, fmt.Errorf("vulki: device cannot guarantee full subgroups")
+		}
+		stageFlags |= vk.PipelineShaderStageCreateRequireFullSubgroupsBit
+	}
+
 	kernel := &Kernel{device: d, layouts: layouts}
 	moduleInfo := vk.ShaderModuleCreateInfo{
 		SType:    vk.StructureTypeShaderModuleCreateInfo,
@@ -229,6 +244,7 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 	}
 	stage := vk.PipelineShaderStageCreateInfo{
 		SType:  vk.StructureTypePipelineShaderStageCreateInfo,
+		Flags:  stageFlags,
 		Stage:  vk.ShaderStageComputeBit,
 		Module: kernel.shaderModule,
 		PName:  entryName,

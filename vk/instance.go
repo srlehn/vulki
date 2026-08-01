@@ -22,6 +22,7 @@ type InstanceFuncs struct {
 	getPhysicalDeviceQueueFamilyProps func(device PhysicalDevice, pCount *uint32, pProps *QueueFamilyProperties)
 	getPhysicalDeviceMemoryProperties func(device PhysicalDevice, pProps *PhysicalDeviceMemoryProperties)
 	getPhysicalDeviceProperties2      func(device PhysicalDevice, pProperties *PhysicalDeviceProperties2)
+	getPhysicalDeviceFeatures2        func(device PhysicalDevice, pFeatures *PhysicalDeviceFeatures2)
 	createDevice                      func(physicalDevice PhysicalDevice, pCreateInfo *DeviceCreateInfo, pAllocator uintptr, pDevice *Device) Result
 	getDeviceProcAddr                 func(device Device, pName *byte) uintptr
 }
@@ -108,12 +109,15 @@ func loadInstanceFuncs(l *Loader, instance Instance, register func(any, uintptr)
 		}
 	}
 
-	// vkGetPhysicalDeviceProperties2 is core from Vulkan 1.1 onward. An
-	// instance created with a lower API version keeps working without it, so
-	// its absence must not fail the load. Keep optional resolutions last and
+	// The properties2 and features2 queries are core from Vulkan 1.1 onward. An
+	// instance created with a lower API version keeps working without them, so
+	// their absence must not fail the load. Keep optional resolutions last and
 	// count them in optionalInstanceFunctions.
 	if addr := l.GetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"); addr != 0 {
 		register(&f.getPhysicalDeviceProperties2, addr)
+	}
+	if addr := l.GetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"); addr != 0 {
+		register(&f.getPhysicalDeviceFeatures2, addr)
 	}
 
 	return f, nil
@@ -121,7 +125,7 @@ func loadInstanceFuncs(l *Loader, instance Instance, register func(any, uintptr)
 
 // optionalInstanceFunctions is the number of instance functions whose absence
 // loadInstanceFuncs tolerates.
-const optionalInstanceFunctions = 1
+const optionalInstanceFunctions = 2
 
 // CreateInstance creates a Vulkan instance with nil allocation callbacks.
 func (f *GlobalFuncs) CreateInstance(info *InstanceCreateInfo) (Instance, error) {
@@ -256,6 +260,25 @@ func (f *InstanceFuncs) GetPhysicalDeviceSubgroupSizeControlProperties(device Ph
 		PNext: unsafe.Pointer(&sizeControl),
 	}
 	f.getPhysicalDeviceProperties2(device, &properties)
+	return sizeControl, true
+}
+
+// GetPhysicalDeviceSubgroupSizeControlFeatures reports whether device supports
+// the subgroup size control features promoted to core in Vulkan 1.3. The caller
+// must only use it on a device reporting Vulkan 1.3 or newer. It reports false
+// when the instance did not resolve vkGetPhysicalDeviceFeatures2.
+func (f *InstanceFuncs) GetPhysicalDeviceSubgroupSizeControlFeatures(device PhysicalDevice) (PhysicalDeviceSubgroupSizeControlFeatures, bool) {
+	sizeControl := PhysicalDeviceSubgroupSizeControlFeatures{
+		SType: StructureTypePhysicalDeviceSubgroupSizeControlFeatures,
+	}
+	if f == nil || f.getPhysicalDeviceFeatures2 == nil || device == 0 {
+		return PhysicalDeviceSubgroupSizeControlFeatures{}, false
+	}
+	features := PhysicalDeviceFeatures2{
+		SType: StructureTypePhysicalDeviceFeatures2,
+		PNext: unsafe.Pointer(&sizeControl),
+	}
+	f.getPhysicalDeviceFeatures2(device, &features)
 	return sizeControl, true
 }
 

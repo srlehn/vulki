@@ -131,6 +131,12 @@ Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
 overlapping write remains ordered.
 
+`KernelOptions.RequireFullSubgroups` asks for fully populated subgroups, which
+makes deriving a subgroup index from the local invocation index valid. It needs
+a Vulkan 1.3 device supporting `computeFullSubgroups`, fails clearly when the
+device cannot guarantee them, and requires the kernel's x workgroup size to be
+a multiple of `Limits.SubgroupSize`.
+
 `Device.Info` reports the selected adapter and its compute limits, including
 device-local memory capacity and the subgroup size, its supported range, and
 the supported subgroup operation classes, so a kernel can pick a workgroup size

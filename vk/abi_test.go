@@ -20,6 +20,14 @@ func TestCoreStructABI64(t *testing.T) {
 	testStructSize(t, "WriteDescriptorSet", unsafe.Sizeof(WriteDescriptorSet{}), 64)
 	testStructSize(t, "BufferMemoryBarrier", unsafe.Sizeof(BufferMemoryBarrier{}), 56)
 	testStructSize(t, "DispatchIndirectCommand", unsafe.Sizeof(DispatchIndirectCommand{}), 12)
+	testStructSize(t, "PhysicalDeviceProperties2", unsafe.Sizeof(PhysicalDeviceProperties2{}), 840)
+	testStructSize(t, "PhysicalDeviceSubgroupProperties", unsafe.Sizeof(PhysicalDeviceSubgroupProperties{}), 32)
+	testStructSize(t, "PhysicalDeviceSubgroupSizeControlProperties",
+		unsafe.Sizeof(PhysicalDeviceSubgroupSizeControlProperties{}), 32)
+	testStructSize(t, "PhysicalDeviceFeatures", unsafe.Sizeof(PhysicalDeviceFeatures{}), 220)
+	testStructSize(t, "PhysicalDeviceFeatures2", unsafe.Sizeof(PhysicalDeviceFeatures2{}), 240)
+	testStructSize(t, "PhysicalDeviceSubgroupSizeControlFeatures",
+		unsafe.Sizeof(PhysicalDeviceSubgroupSizeControlFeatures{}), 24)
 	testStructSize(t, "PhysicalDeviceLimits", unsafe.Sizeof(PhysicalDeviceLimits{}), 504)
 	testStructSize(t, "PhysicalDeviceSparseProperties", unsafe.Sizeof(PhysicalDeviceSparseProperties{}), 20)
 	testStructSize(t, "PhysicalDeviceProperties", unsafe.Sizeof(PhysicalDeviceProperties{}), 824)

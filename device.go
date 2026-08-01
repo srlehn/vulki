@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"syscall"
+	"unsafe"
 
 	"github.com/srlehn/vulki/vk"
 )
@@ -140,6 +141,7 @@ type deviceState struct {
 	nonCoherentAtomSize uint64
 	timestampPeriod     float32
 	timestampValidBits  uint32
+	fullSubgroups       bool
 	pipelineCache       *pipelineCacheState
 	ops                 deviceOps
 	kernelOps           kernelOps
@@ -178,6 +180,9 @@ type openHooks struct {
 	subgroupSizeControl func(
 		*vk.InstanceFuncs, vk.PhysicalDevice,
 	) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool)
+	subgroupSizeControlFeatures func(
+		*vk.InstanceFuncs, vk.PhysicalDevice,
+	) (vk.PhysicalDeviceSubgroupSizeControlFeatures, bool)
 	createDevice   func(*vk.InstanceFuncs, vk.PhysicalDevice, *vk.DeviceCreateInfo) (vk.Device, error)
 	loadDevice     func(*vk.InstanceFuncs, vk.Device) (*vk.DeviceFuncs, error)
 	destroyDevice  func(*vk.DeviceFuncs, vk.Device)
@@ -222,6 +227,11 @@ var directVulkanHooks = openHooks{
 		functions *vk.InstanceFuncs, device vk.PhysicalDevice,
 	) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool) {
 		return functions.GetPhysicalDeviceSubgroupSizeControlProperties(device)
+	},
+	subgroupSizeControlFeatures: func(
+		functions *vk.InstanceFuncs, device vk.PhysicalDevice,
+	) (vk.PhysicalDeviceSubgroupSizeControlFeatures, bool) {
+		return functions.GetPhysicalDeviceSubgroupSizeControlFeatures(device)
 	},
 	createDevice: func(functions *vk.InstanceFuncs, physical vk.PhysicalDevice, info *vk.DeviceCreateInfo) (vk.Device, error) {
 		return functions.CreateDevice(physical, info)
@@ -339,6 +349,11 @@ func openWithHooksAndPipelineCache(
 		return nil, fmt.Errorf("vulki: no physical device with a compute queue found")
 	}
 
+	properties := hooks.deviceProperties(state.instanceFns, state.physical)
+	// A physical-device-level query needs the feature in both the instance and
+	// the device version, so gate on the lower of the two.
+	version := min(instanceVersion, properties.APIVersion)
+
 	priority := float32(1)
 	queueInfo := vk.DeviceQueueCreateInfo{
 		SType:            vk.StructureTypeDeviceQueueCreateInfo,
@@ -350,6 +365,20 @@ func openWithHooksAndPipelineCache(
 		SType:                vk.StructureTypeDeviceCreateInfo,
 		QueueCreateInfoCount: 1,
 		PQueueCreateInfos:    &queueInfo,
+	}
+	// computeFullSubgroups is a Vulkan 1.3 feature that must be enabled at
+	// device creation before a pipeline may require full subgroups. The chained
+	// structure stays alive through the create call by way of deviceInfo.
+	requestedFeatures := vk.PhysicalDeviceSubgroupSizeControlFeatures{
+		SType: vk.StructureTypePhysicalDeviceSubgroupSizeControlFeatures,
+	}
+	if hooks.subgroupSizeControlFeatures != nil && version >= vk.MakeAPIVersion(1, 3, 0) {
+		if features, ok := hooks.subgroupSizeControlFeatures(state.instanceFns, state.physical); ok &&
+			features.ComputeFullSubgroups != 0 {
+			requestedFeatures.ComputeFullSubgroups = 1
+			deviceInfo.PNext = unsafe.Pointer(&requestedFeatures)
+			state.fullSubgroups = true
+		}
 	}
 	state.device, err = hooks.createDevice(state.instanceFns, state.physical, &deviceInfo)
 	if err != nil {
@@ -365,14 +394,13 @@ func openWithHooksAndPipelineCache(
 		return nil, fmt.Errorf("vulki: Vulkan returned a null compute queue")
 	}
 	state.memory = hooks.memoryProperties(state.instanceFns, state.physical)
-	properties := hooks.deviceProperties(state.instanceFns, state.physical)
 	state.nonCoherentAtomSize = properties.Limits.NonCoherentAtomSize
 	state.timestampPeriod = properties.Limits.TimestampPeriod
 	if cacheFactory != nil {
 		state.pipelineCache = cacheFactory(state.deviceFns, state.device, properties)
 	}
 
-	subgroups := readSubgroupInfo(hooks, state.instanceFns, state.physical, min(instanceVersion, properties.APIVersion))
+	subgroups := readSubgroupInfo(hooks, state.instanceFns, state.physical, version)
 
 	device := &Device{
 		state:     state,

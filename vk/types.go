@@ -160,8 +160,10 @@ const (
 	StructureTypeMemoryBarrier                 StructureType = 46
 
 	StructureTypePhysicalDeviceSubgroupProperties            StructureType = 1000094000
+	StructureTypePhysicalDeviceFeatures2                     StructureType = 1000059000
 	StructureTypePhysicalDeviceProperties2                   StructureType = 1000059001
 	StructureTypePhysicalDeviceSubgroupSizeControlProperties StructureType = 1000225000
+	StructureTypePhysicalDeviceSubgroupSizeControlFeatures   StructureType = 1000225002
 )
 
 // MakeAPIVersion encodes a Vulkan API version with variant zero.
@@ -336,10 +338,12 @@ type DeviceQueueCreateInfo struct {
 	PQueuePriorities *float32
 }
 
-// DeviceCreateInfo mirrors VkDeviceCreateInfo.
+// DeviceCreateInfo mirrors VkDeviceCreateInfo. Feature structures are chained
+// through PNext, which is typed as unsafe.Pointer so a chained Go structure
+// stays alive for the duration of vkCreateDevice.
 type DeviceCreateInfo struct {
 	SType                   StructureType
-	PNext                   uintptr
+	PNext                   unsafe.Pointer
 	Flags                   uint32
 	QueueCreateInfoCount    uint32
 	PQueueCreateInfos       *DeviceQueueCreateInfo
@@ -425,11 +429,20 @@ type SpecializationInfo struct {
 	PData         uintptr
 }
 
+// PipelineShaderStageCreateFlags controls how a pipeline stage is created.
+type PipelineShaderStageCreateFlags uint32
+
+// Pipeline shader stage create flags. Requiring full subgroups needs the
+// computeFullSubgroups feature enabled on the device.
+const (
+	PipelineShaderStageCreateRequireFullSubgroupsBit PipelineShaderStageCreateFlags = 0x00000002
+)
+
 // PipelineShaderStageCreateInfo mirrors VkPipelineShaderStageCreateInfo.
 type PipelineShaderStageCreateInfo struct {
 	SType               StructureType
 	PNext               uintptr
-	Flags               uint32
+	Flags               PipelineShaderStageCreateFlags
 	Stage               ShaderStageFlags
 	Module              ShaderModule
 	PName               *byte
@@ -819,4 +832,30 @@ type PhysicalDeviceSubgroupSizeControlProperties struct {
 	MaxSubgroupSize              uint32
 	MaxComputeWorkgroupSubgroups uint32
 	RequiredSubgroupSizeStages   ShaderStageFlags
+}
+
+// PhysicalDeviceFeatureCount is the number of VkBool32 members in
+// VkPhysicalDeviceFeatures.
+const PhysicalDeviceFeatureCount = 55
+
+// PhysicalDeviceFeatures mirrors VkPhysicalDeviceFeatures as the array of core
+// Vulkan 1.0 feature flags it is. Vulki enables no core 1.0 feature, so the
+// members are not named individually.
+type PhysicalDeviceFeatures [PhysicalDeviceFeatureCount]Bool32
+
+// PhysicalDeviceFeatures2 mirrors VkPhysicalDeviceFeatures2. It is the chain
+// head for feature queries and for feature structures passed to vkCreateDevice.
+type PhysicalDeviceFeatures2 struct {
+	SType    StructureType
+	PNext    unsafe.Pointer
+	Features PhysicalDeviceFeatures
+}
+
+// PhysicalDeviceSubgroupSizeControlFeatures mirrors
+// VkPhysicalDeviceSubgroupSizeControlFeatures, promoted to core in Vulkan 1.3.
+type PhysicalDeviceSubgroupSizeControlFeatures struct {
+	SType                StructureType
+	PNext                unsafe.Pointer
+	SubgroupSizeControl  Bool32
+	ComputeFullSubgroups Bool32
 }

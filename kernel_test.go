@@ -104,6 +104,75 @@ func TestKernelReusesTwoBindingSetsDirectVulkan(t *testing.T) {
 	}
 }
 
+const fullSubgroupLaneWGSL = `
+struct Values {
+    data: array<u32, 64>,
+}
+
+@group(0) @binding(0) var<storage, read_write> values: Values;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(local_invocation_index) local: u32,
+    @builtin(subgroup_size) size: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+) {
+    values.data[local] = (local / size) * 1000u + lane;
+}
+`
+
+func TestKernelFullSubgroupsDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	const invocations = 64
+	limits := device.Info().Limits
+	if limits.SubgroupSize == 0 || invocations%limits.SubgroupSize != 0 {
+		t.Skipf("subgroup size %d does not divide the %d-invocation workgroup",
+			limits.SubgroupSize, invocations)
+	}
+	kernel, err := device.NewKernel(KernelOptions{
+		WGSL:                 fullSubgroupLaneWGSL,
+		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
+		RequireFullSubgroups: true,
+	})
+	if err != nil {
+		t.Skipf("full-subgroup kernel unavailable on %q: %v", device.Info().AdapterName, err)
+	}
+	defer kernel.Close()
+
+	buffer, err := device.NewBuffer(invocations * 4)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer buffer.Close()
+	bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	defer bindings.Close()
+	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("DispatchAndWait: %v", err)
+	}
+
+	results, err := buffer.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	// Full subgroups make both the derived subgroup index and the lane
+	// identifier follow from the local invocation index.
+	for index := range uint32(invocations) {
+		want := index/limits.SubgroupSize*1000 + index%limits.SubgroupSize
+		if got := binary.LittleEndian.Uint32(results[index*4:]); got != want {
+			t.Fatalf("invocation %d reported %d, want %d at subgroup size %d",
+				index, got, want, limits.SubgroupSize)
+		}
+	}
+}
+
 func TestKernelBindingValidationRejectsWrongOwner(t *testing.T) {
 	first, _, _ := fakeBufferDevice("")
 	second, _, _ := fakeBufferDevice("")
@@ -172,6 +241,54 @@ func TestNewKernelCleansPartialResources(t *testing.T) {
 				t.Fatalf("cleanup = %v, want %v", cleanup, test.want)
 			}
 		})
+	}
+}
+
+func TestNewKernelRequiresFullSubgroupSupport(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	var recordedFlags vk.PipelineShaderStageCreateFlags
+	pipelineCalls := 0
+	operations.createComputePipelines = func(
+		_ *vk.DeviceFuncs, _ vk.Device, _ vk.PipelineCache, infos []vk.ComputePipelineCreateInfo,
+	) ([]vk.Pipeline, error) {
+		pipelineCalls++
+		recordedFlags = infos[0].Stage.Flags
+		return []vk.Pipeline{4}, nil
+	}
+	device.state.kernelOps = operations
+	options := KernelOptions{
+		WGSL:                 doubleKernelWGSL,
+		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadOnly}},
+		RequireFullSubgroups: true,
+	}
+
+	if _, err := device.NewKernel(options); err == nil {
+		t.Fatal("full-subgroup kernel succeeded on a device without support")
+	}
+	if pipelineCalls != 0 || len(cleanup) != 0 {
+		t.Fatalf("unsupported request created resources: pipelines=%d cleanup=%v", pipelineCalls, cleanup)
+	}
+
+	device.state.fullSubgroups = true
+	kernel, err := device.NewKernel(options)
+	if err != nil {
+		t.Fatalf("NewKernel: %v", err)
+	}
+	defer kernel.Close()
+	if recordedFlags&vk.PipelineShaderStageCreateRequireFullSubgroupsBit == 0 {
+		t.Fatalf("stage flags = %#x, want the full-subgroups bit", recordedFlags)
+	}
+
+	options.RequireFullSubgroups = false
+	plain, err := device.NewKernel(options)
+	if err != nil {
+		t.Fatalf("plain NewKernel: %v", err)
+	}
+	defer plain.Close()
+	if recordedFlags != 0 {
+		t.Fatalf("stage flags without the option = %#x, want 0", recordedFlags)
 	}
 }
 
