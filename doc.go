@@ -12,8 +12,9 @@
 // queue submission in argument order. Recorder uploads copy their input
 // immediately, while recorded download destinations become valid only once
 // completion is observed. Recorder.DispatchIndirect reads its workgroup counts
-// from a device buffer, so a producing kernel in the same submission can size
-// the next stage without a host round trip. Recorder timestamp spans measure
+// from a device buffer, and Recorder.Fill and Recorder.Copy write and move
+// device memory as recorded commands, so a pipeline can stay on the device
+// without host round trips between stages. Recorder timestamp spans measure
 // labeled device-side time; Timestamps reports them once completion is
 // observed, or an error
 // matching ErrTimestampsUnsupported when the compute queue cannot write

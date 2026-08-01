@@ -126,7 +126,10 @@ report `ErrTimestampsUnsupported`. `Recorder.DispatchIndirect` takes its
 workgroup counts from a device buffer instead of the host, so a producing
 kernel in the same submission can size the next stage without a readback; the
 counts are three `uint32` values at a four-byte-aligned offset and are not
-validated on the host. The complete checked example is in `cmd/demo`.
+validated on the host. `Recorder.Fill` clears or sets a four-byte-aligned range
+to a repeated 32-bit value and `Recorder.Copy` copies between two device
+buffers, both without a host round trip. The complete checked example is in
+`cmd/demo`.
 Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
 overlapping write remains ordered.

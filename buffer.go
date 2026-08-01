@@ -38,6 +38,7 @@ type deviceOps struct {
 	beginCommandBuffer           func(*vk.DeviceFuncs, vk.CommandBuffer, *vk.CommandBufferBeginInfo) error
 	bufferBarriers               func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineStageFlags, vk.PipelineStageFlags, []vk.BufferMemoryBarrier)
 	copyBuffer                   func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, vk.Buffer, []vk.BufferCopy)
+	fillBuffer                   func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, uint64, uint32) error
 	endCommandBuffer             func(*vk.DeviceFuncs, vk.CommandBuffer) error
 	createFence                  func(*vk.DeviceFuncs, vk.Device, *vk.FenceCreateInfo) (vk.Fence, error)
 	destroyFence                 func(*vk.DeviceFuncs, vk.Device, vk.Fence)
@@ -96,6 +97,12 @@ var directDeviceOps = deviceOps{
 	},
 	copyBuffer: func(functions *vk.DeviceFuncs, command vk.CommandBuffer, source, destination vk.Buffer, regions []vk.BufferCopy) {
 		functions.CmdCopyBuffer(command, source, destination, regions)
+	},
+	fillBuffer: func(
+		functions *vk.DeviceFuncs, command vk.CommandBuffer, buffer vk.Buffer,
+		offset, size uint64, value uint32,
+	) error {
+		return functions.CmdFillBuffer(command, buffer, offset, size, value)
 	},
 	endCommandBuffer: func(functions *vk.DeviceFuncs, buffer vk.CommandBuffer) error {
 		return functions.EndCommandBuffer(buffer)

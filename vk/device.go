@@ -42,6 +42,7 @@ type DeviceFuncs struct {
 	cmdBindDescriptorSets        func(cb CommandBuffer, bindPoint PipelineBindPoint, layout PipelineLayout, firstSet, setCount uint32, pSets *DescriptorSet, dynOffsetCount uint32, pDynOffsets uintptr)
 	cmdDispatch                  func(cb CommandBuffer, groupCountX, groupCountY, groupCountZ uint32)
 	cmdDispatchIndirect          func(cb CommandBuffer, buffer Buffer, offset uint64)
+	cmdFillBuffer                func(cb CommandBuffer, dst Buffer, dstOffset, size uint64, data uint32)
 	cmdCopyBuffer                func(cb CommandBuffer, src, dst Buffer, regionCount uint32, pRegions *BufferCopy)
 	cmdPipelineBarrier           func(cb CommandBuffer, srcStage, dstStage PipelineStageFlags, dependencyFlags uint32, memBarrierCount uint32, pMemBarriers *MemoryBarrier, bufBarrierCount uint32, pBufBarriers *BufferMemoryBarrier, imgBarrierCount uint32, pImgBarriers uintptr)
 	createFence                  func(device Device, pCreateInfo *FenceCreateInfo, pAllocator uintptr, pFence *Fence) Result
@@ -131,6 +132,7 @@ func loadDeviceFuncs(instFuncs *InstanceFuncs, device Device, register func(any,
 		{&f.cmdBindDescriptorSets, "vkCmdBindDescriptorSets"},
 		{&f.cmdDispatch, "vkCmdDispatch"},
 		{&f.cmdDispatchIndirect, "vkCmdDispatchIndirect"},
+		{&f.cmdFillBuffer, "vkCmdFillBuffer"},
 		{&f.cmdCopyBuffer, "vkCmdCopyBuffer"},
 		{&f.cmdPipelineBarrier, "vkCmdPipelineBarrier"},
 		{&f.createFence, "vkCreateFence"},
@@ -517,6 +519,26 @@ func (f *DeviceFuncs) CmdCopyBuffer(cb CommandBuffer, src, dst Buffer, regions [
 		return
 	}
 	f.cmdCopyBuffer(cb, src, dst, uint32(len(regions)), &regions[0])
+}
+
+// CmdFillBuffer records a fill of a buffer range with a repeated 32-bit value.
+// Vulkan requires a four-byte-aligned offset and a size that is either
+// WholeSize or a non-zero multiple of four.
+func (f *DeviceFuncs) CmdFillBuffer(cb CommandBuffer, dst Buffer, dstOffset, size uint64, data uint32) error {
+	if f == nil || f.cmdFillBuffer == nil {
+		return fmt.Errorf("vk: device functions are not loaded")
+	}
+	if cb == 0 || dst == 0 {
+		return fmt.Errorf("vk: vkCmdFillBuffer requires a command buffer and destination buffer")
+	}
+	if dstOffset%4 != 0 {
+		return fmt.Errorf("vk: vkCmdFillBuffer offset %d is not divisible by 4", dstOffset)
+	}
+	if size != WholeSize && (size == 0 || size%4 != 0) {
+		return fmt.Errorf("vk: vkCmdFillBuffer size %d is not a non-zero multiple of 4", size)
+	}
+	f.cmdFillBuffer(cb, dst, dstOffset, size, data)
+	return nil
 }
 
 // CmdPipelineBarrierBuffers records buffer memory barriers with no dependency

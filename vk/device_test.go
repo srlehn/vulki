@@ -340,6 +340,53 @@ func TestCmdDispatchIndirectValidation(t *testing.T) {
 	}
 }
 
+func TestCmdFillBufferValidation(t *testing.T) {
+	calls := 0
+	var gotOffset, gotSize uint64
+	var gotValue uint32
+	functions := &DeviceFuncs{cmdFillBuffer: func(_ CommandBuffer, _ Buffer, offset, size uint64, data uint32) {
+		calls++
+		gotOffset, gotSize, gotValue = offset, size, data
+	}}
+
+	if err := (&DeviceFuncs{}).CmdFillBuffer(CommandBuffer(1), Buffer(2), 0, 4, 0); err == nil {
+		t.Fatal("unloaded CmdFillBuffer succeeded")
+	}
+	tests := []struct {
+		name   string
+		cb     CommandBuffer
+		dst    Buffer
+		offset uint64
+		size   uint64
+	}{
+		{name: "null command buffer", dst: Buffer(2), size: 4},
+		{name: "null destination", cb: CommandBuffer(1), size: 4},
+		{name: "unaligned offset", cb: CommandBuffer(1), dst: Buffer(2), offset: 2, size: 4},
+		{name: "unaligned size", cb: CommandBuffer(1), dst: Buffer(2), size: 6},
+		{name: "zero size", cb: CommandBuffer(1), dst: Buffer(2)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := functions.CmdFillBuffer(test.cb, test.dst, test.offset, test.size, 7); err == nil {
+				t.Fatal("CmdFillBuffer succeeded")
+			}
+		})
+	}
+	if calls != 0 {
+		t.Fatalf("driver calls after invalid input = %d, want 0", calls)
+	}
+
+	if err := functions.CmdFillBuffer(CommandBuffer(1), Buffer(2), 8, 12, 0x2a); err != nil {
+		t.Fatalf("valid CmdFillBuffer: %v", err)
+	}
+	if err := functions.CmdFillBuffer(CommandBuffer(1), Buffer(2), 0, WholeSize, 0); err != nil {
+		t.Fatalf("whole-size CmdFillBuffer: %v", err)
+	}
+	if calls != 2 || gotOffset != 0 || gotSize != WholeSize || gotValue != 0 {
+		t.Fatalf("driver calls = %d, last offset %d size %d value %d", calls, gotOffset, gotSize, gotValue)
+	}
+}
+
 func TestGetQueryPoolResultsWrapper(t *testing.T) {
 	functions := &DeviceFuncs{}
 	if err := functions.GetQueryPoolResults(Device(1), QueryPool(2), 0, nil, 0); err == nil {

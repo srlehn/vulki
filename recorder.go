@@ -325,6 +325,188 @@ func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) e
 	return nil
 }
 
+// Fill records a device-side fill of size bytes at byte offset with a repeated
+// 32-bit value, which clears a counter or a region without a host upload.
+// Offset and size must be divisible by four. A zero size records nothing.
+func (r *Recorder) Fill(buffer *Buffer, offset, size uint64, value uint32) error {
+	if r == nil {
+		return fmt.Errorf("vulki: recorder is closed")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.requireRecording(); err != nil {
+		return err
+	}
+	if buffer == nil || buffer.device != r.device {
+		return fmt.Errorf("vulki: fill buffer belongs to another device")
+	}
+	if size == 0 {
+		return nil
+	}
+	if offset%4 != 0 || size%4 != 0 {
+		return fmt.Errorf("vulki: fill offset and size must be divisible by four")
+	}
+	if size > uint64(^uint(0)>>1) {
+		return fmt.Errorf("vulki: fill size %d exceeds the platform range limit", size)
+	}
+	buffer.mu.Lock()
+	if err := buffer.validateRange(offset, int(size)); err != nil {
+		buffer.mu.Unlock()
+		return err
+	}
+	handle := buffer.buffer
+	r.retainBufferLocked(buffer)
+	r.resources.add(buffer, submissionWrite)
+	buffer.mu.Unlock()
+
+	state, err := r.device.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer r.device.endOperation()
+	pre := vk.BufferMemoryBarrier{
+		SType:               vk.StructureTypeBufferMemoryBarrier,
+		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+		DstAccessMask:       vk.AccessTransferWriteBit,
+		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		Buffer: handle, Offset: offset, Size: size,
+	}
+	state.ops.bufferBarriers(
+		state.deviceFns, r.command,
+		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
+		vk.PipelineStageTransferBit,
+		[]vk.BufferMemoryBarrier{pre},
+	)
+	if err := state.ops.fillBuffer(state.deviceFns, r.command, handle, offset, size, value); err != nil {
+		return fmt.Errorf("vulki: record buffer fill: %w", err)
+	}
+	post := vk.BufferMemoryBarrier{
+		SType:               vk.StructureTypeBufferMemoryBarrier,
+		SrcAccessMask:       vk.AccessTransferWriteBit,
+		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		Buffer: handle, Offset: offset, Size: size,
+	}
+	state.ops.bufferBarriers(
+		state.deviceFns, r.command,
+		vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit,
+		[]vk.BufferMemoryBarrier{post},
+	)
+	return nil
+}
+
+// Copy records a device-side copy of size bytes between two buffers owned by
+// this device, without a host round trip. Source and destination may be the
+// same buffer when the ranges do not overlap, which Vulkan forbids. A zero size
+// records nothing.
+func (r *Recorder) Copy(
+	destination *Buffer, destinationOffset uint64,
+	source *Buffer, sourceOffset uint64,
+	size uint64,
+) error {
+	if r == nil {
+		return fmt.Errorf("vulki: recorder is closed")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.requireRecording(); err != nil {
+		return err
+	}
+	if destination == nil || destination.device != r.device {
+		return fmt.Errorf("vulki: copy destination buffer belongs to another device")
+	}
+	if source == nil || source.device != r.device {
+		return fmt.Errorf("vulki: copy source buffer belongs to another device")
+	}
+	if size == 0 {
+		return nil
+	}
+	if size > uint64(^uint(0)>>1) {
+		return fmt.Errorf("vulki: copy size %d exceeds the platform range limit", size)
+	}
+	if source == destination &&
+		sourceOffset < destinationOffset+size && destinationOffset < sourceOffset+size {
+		return fmt.Errorf("vulki: copy ranges within one buffer must not overlap")
+	}
+
+	// Validate both ranges before retaining anything, so a rejected copy leaves
+	// no buffer reference behind.
+	sourceHandle, err := checkBufferRange(source, sourceOffset, size)
+	if err != nil {
+		return err
+	}
+	destinationHandle, err := checkBufferRange(destination, destinationOffset, size)
+	if err != nil {
+		return err
+	}
+	r.retainForAccess(source, submissionRead)
+	r.retainForAccess(destination, submissionWrite)
+
+	state, err := r.device.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer r.device.endOperation()
+	pre := []vk.BufferMemoryBarrier{{
+		SType:               vk.StructureTypeBufferMemoryBarrier,
+		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+		DstAccessMask:       vk.AccessTransferReadBit,
+		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		Buffer: sourceHandle, Offset: sourceOffset, Size: size,
+	}, {
+		SType:               vk.StructureTypeBufferMemoryBarrier,
+		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+		DstAccessMask:       vk.AccessTransferWriteBit,
+		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		Buffer: destinationHandle, Offset: destinationOffset, Size: size,
+	}}
+	state.ops.bufferBarriers(
+		state.deviceFns, r.command,
+		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
+		vk.PipelineStageTransferBit,
+		pre,
+	)
+	state.ops.copyBuffer(state.deviceFns, r.command, sourceHandle, destinationHandle, []vk.BufferCopy{{
+		SrcOffset: sourceOffset,
+		DstOffset: destinationOffset,
+		Size:      size,
+	}})
+	post := vk.BufferMemoryBarrier{
+		SType:               vk.StructureTypeBufferMemoryBarrier,
+		SrcAccessMask:       vk.AccessTransferWriteBit,
+		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		Buffer: destinationHandle, Offset: destinationOffset, Size: size,
+	}
+	state.ops.bufferBarriers(
+		state.deviceFns, r.command,
+		vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit,
+		[]vk.BufferMemoryBarrier{post},
+	)
+	return nil
+}
+
+// checkBufferRange validates a byte range and returns the native handle.
+func checkBufferRange(buffer *Buffer, offset, size uint64) (vk.Buffer, error) {
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	if err := buffer.validateRange(offset, int(size)); err != nil {
+		return 0, err
+	}
+	return buffer.buffer, nil
+}
+
+// retainForAccess retains buffer for this recording and records how the
+// submission accesses it. Buffers are locked one at a time, so a command using
+// two of them cannot order their mutexes inconsistently. Repeated calls for one
+// buffer keep a single reference and merge the access.
+func (r *Recorder) retainForAccess(buffer *Buffer, access submissionAccess) {
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	r.retainBufferLocked(buffer)
+	r.resources.add(buffer, access)
+}
+
 // Barrier records a compute-to-compute memory dependency for buffers.
 func (r *Recorder) Barrier(buffers ...*Buffer) error {
 	if r == nil {

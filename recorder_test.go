@@ -177,6 +177,72 @@ func TestRecorderArbitraryUploadAndDownloadDirectVulkan(t *testing.T) {
 	}
 }
 
+func TestRecorderFillAndCopyDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	const size = 256
+	source, err := device.NewBuffer(size)
+	if err != nil {
+		t.Fatalf("source NewBuffer: %v", err)
+	}
+	defer source.Close()
+	destination, err := device.NewBuffer(size)
+	if err != nil {
+		t.Fatalf("destination NewBuffer: %v", err)
+	}
+	defer destination.Close()
+
+	initial := make([]byte, size)
+	for index := range initial {
+		initial[index] = byte(index*7 + 3)
+	}
+	recorder, err := device.NewRecorder()
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	defer recorder.Close()
+	if err := recorder.Upload(source, 0, initial); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	// Clear a counter-sized window on the device, then copy the whole buffer.
+	if err := recorder.Fill(source, 64, 32, 0xa1b2c3d4); err != nil {
+		t.Fatalf("Fill: %v", err)
+	}
+	if err := recorder.Fill(destination, 0, size, 0xffffffff); err != nil {
+		t.Fatalf("destination Fill: %v", err)
+	}
+	if err := recorder.Copy(destination, 8, source, 0, size-8); err != nil {
+		t.Fatalf("Copy: %v", err)
+	}
+	filled := make([]byte, size)
+	copied := make([]byte, size)
+	if err := recorder.Download(source, 0, filled); err != nil {
+		t.Fatalf("source Download: %v", err)
+	}
+	if err := recorder.Download(destination, 0, copied); err != nil {
+		t.Fatalf("destination Download: %v", err)
+	}
+	if err := recorder.SubmitAndWait(); err != nil {
+		t.Fatalf("SubmitAndWait: %v", err)
+	}
+
+	want := append([]byte(nil), initial...)
+	for offset := 64; offset < 96; offset += 4 {
+		binary.LittleEndian.PutUint32(want[offset:], 0xa1b2c3d4)
+	}
+	if !bytes.Equal(filled, want) {
+		t.Fatal("recorded fill did not produce the expected buffer contents")
+	}
+	wantCopy := append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, want[:size-8]...)
+	if !bytes.Equal(copied, wantCopy) {
+		t.Fatal("recorded copy did not produce the expected buffer contents")
+	}
+}
+
 func TestRecorderDispatchIndirectDirectVulkan(t *testing.T) {
 	device, err := Open()
 	if err != nil {
@@ -737,6 +803,230 @@ func TestRecorderWaitFailureRetainsResourcesUntilDeviceCleanup(t *testing.T) {
 	}
 	if err := buffer.Close(); err != nil {
 		t.Fatalf("buffer Close after device cleanup: %v", err)
+	}
+}
+
+func TestRecorderFillRecordsValueBetweenBarriers(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	var order []string
+	var barriers []vk.BufferMemoryBarrier
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer,
+		_, _ vk.PipelineStageFlags, recorded []vk.BufferMemoryBarrier,
+	) {
+		order = append(order, "barrier")
+		barriers = append(barriers, recorded...)
+	}
+	var filledOffset, filledSize uint64
+	var filledValue uint32
+	device.state.ops.fillBuffer = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, handle vk.Buffer, offset, size uint64, value uint32,
+	) error {
+		order = append(order, "fill")
+		if handle != buffer.buffer {
+			t.Fatalf("filled buffer = %d, want %d", handle, buffer.buffer)
+		}
+		filledOffset, filledSize, filledValue = offset, size, value
+		return nil
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+
+	if err := recorder.Fill(buffer, 8, 0, 5); err != nil {
+		t.Fatalf("zero-size Fill: %v", err)
+	}
+	if len(order) != 0 {
+		t.Fatalf("zero-size Fill recorded %v", order)
+	}
+	if err := recorder.Fill(buffer, 8, 16, 0xabcd1234); err != nil {
+		t.Fatalf("Fill: %v", err)
+	}
+	if !reflect.DeepEqual(order, []string{"barrier", "fill", "barrier"}) {
+		t.Fatalf("recorded order = %v", order)
+	}
+	if filledOffset != 8 || filledSize != 16 || filledValue != 0xabcd1234 {
+		t.Fatalf("fill arguments = offset %d size %d value %#x", filledOffset, filledSize, filledValue)
+	}
+	if len(barriers) != 2 {
+		t.Fatalf("recorded barriers = %d, want 2", len(barriers))
+	}
+	if barriers[0].DstAccessMask&vk.AccessTransferWriteBit == 0 ||
+		barriers[1].SrcAccessMask&vk.AccessTransferWriteBit == 0 {
+		t.Fatalf("barrier access = pre dst %#x post src %#x", barriers[0].DstAccessMask, barriers[1].SrcAccessMask)
+	}
+	for index, barrier := range barriers {
+		if barrier.Buffer != buffer.buffer || barrier.Offset != 8 || barrier.Size != 16 {
+			t.Fatalf("barrier %d range = buffer %d offset %d size %d",
+				index, barrier.Buffer, barrier.Offset, barrier.Size)
+		}
+	}
+	if len(recorder.resources) != 1 || recorder.resources[0].access != submissionWrite {
+		t.Fatalf("submission resources = %v, want one write", recorder.resources)
+	}
+	if err := buffer.Close(); err == nil {
+		t.Fatal("filled buffer closed while retained by the recorder")
+	}
+	if err := recorder.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("Close after Abort: %v", err)
+	}
+}
+
+func TestRecorderCopyRecordsRegionBetweenBarriers(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	source, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("source NewBuffer: %v", err)
+	}
+	destination, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("destination NewBuffer: %v", err)
+	}
+	var order []string
+	var barriers [][]vk.BufferMemoryBarrier
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer,
+		_, _ vk.PipelineStageFlags, recorded []vk.BufferMemoryBarrier,
+	) {
+		order = append(order, "barrier")
+		barriers = append(barriers, recorded)
+	}
+	var regions []vk.BufferCopy
+	var copySource, copyDestination vk.Buffer
+	device.state.ops.copyBuffer = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, from, to vk.Buffer, recorded []vk.BufferCopy,
+	) {
+		order = append(order, "copy")
+		copySource, copyDestination = from, to
+		regions = append(regions, recorded...)
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+
+	if err := recorder.Copy(destination, 0, source, 0, 0); err != nil {
+		t.Fatalf("zero-size Copy: %v", err)
+	}
+	if len(order) != 0 {
+		t.Fatalf("zero-size Copy recorded %v", order)
+	}
+	if err := recorder.Copy(destination, 16, source, 4, 32); err != nil {
+		t.Fatalf("Copy: %v", err)
+	}
+	if !reflect.DeepEqual(order, []string{"barrier", "copy", "barrier"}) {
+		t.Fatalf("recorded order = %v", order)
+	}
+	if copySource != source.buffer || copyDestination != destination.buffer {
+		t.Fatalf("copy handles = source %d destination %d", copySource, copyDestination)
+	}
+	if len(regions) != 1 || regions[0] != (vk.BufferCopy{SrcOffset: 4, DstOffset: 16, Size: 32}) {
+		t.Fatalf("copy regions = %v", regions)
+	}
+	if len(barriers[0]) != 2 {
+		t.Fatalf("pre-copy barriers = %d, want one per buffer", len(barriers[0]))
+	}
+	if barriers[0][0].DstAccessMask&vk.AccessTransferReadBit == 0 ||
+		barriers[0][1].DstAccessMask&vk.AccessTransferWriteBit == 0 {
+		t.Fatalf("pre-copy access = source %#x destination %#x",
+			barriers[0][0].DstAccessMask, barriers[0][1].DstAccessMask)
+	}
+	if barriers[1][0].Buffer != destination.buffer {
+		t.Fatalf("post-copy barrier buffer = %d, want the destination", barriers[1][0].Buffer)
+	}
+	if len(recorder.resources) != 2 {
+		t.Fatalf("submission resources = %v, want two entries", recorder.resources)
+	}
+	for _, resource := range recorder.resources {
+		wantAccess := submissionRead
+		if resource.buffer == destination {
+			wantAccess = submissionWrite
+		}
+		if resource.access != wantAccess {
+			t.Fatalf("buffer access = %d, want %d", resource.access, wantAccess)
+		}
+	}
+	if err := source.Close(); err == nil {
+		t.Fatal("source closed while retained by the recorder")
+	}
+	if err := destination.Close(); err == nil {
+		t.Fatal("destination closed while retained by the recorder")
+	}
+	if err := recorder.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatalf("source Close after Abort: %v", err)
+	}
+	if err := destination.Close(); err != nil {
+		t.Fatalf("destination Close after Abort: %v", err)
+	}
+}
+
+func TestRecorderFillAndCopyRejectInvalidInput(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	other, _, _ := fakeBufferDevice("")
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	foreign, err := other.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("foreign NewBuffer: %v", err)
+	}
+	device.state.ops.fillBuffer = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, uint64, uint32,
+	) error {
+		t.Fatal("invalid fill reached the driver")
+		return nil
+	}
+	device.state.ops.copyBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, vk.Buffer, []vk.BufferCopy) {
+		t.Fatal("invalid copy reached the driver")
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{name: "nil fill buffer", call: func() error { return recorder.Fill(nil, 0, 4, 0) }},
+		{name: "foreign fill buffer", call: func() error { return recorder.Fill(foreign, 0, 4, 0) }},
+		{name: "unaligned fill offset", call: func() error { return recorder.Fill(buffer, 2, 4, 0) }},
+		{name: "unaligned fill size", call: func() error { return recorder.Fill(buffer, 0, 6, 0) }},
+		{name: "fill past the end", call: func() error { return recorder.Fill(buffer, 48, 32, 0) }},
+		{name: "nil copy destination", call: func() error { return recorder.Copy(nil, 0, buffer, 0, 4) }},
+		{name: "nil copy source", call: func() error { return recorder.Copy(buffer, 0, nil, 0, 4) }},
+		{name: "foreign copy source", call: func() error { return recorder.Copy(buffer, 0, foreign, 0, 4) }},
+		{name: "copy past the end", call: func() error { return recorder.Copy(buffer, 48, buffer, 0, 32) }},
+		{name: "overlapping copy", call: func() error { return recorder.Copy(buffer, 8, buffer, 0, 16) }},
+		{name: "identical copy range", call: func() error { return recorder.Copy(buffer, 0, buffer, 0, 16) }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.call(); err == nil {
+				t.Fatal("invalid command succeeded")
+			}
+		})
+	}
+	if buffer.references != 0 {
+		t.Fatalf("buffer references = %d, want 0", buffer.references)
+	}
+
+	// A disjoint copy inside one buffer is legal in Vulkan and must be accepted.
+	device.state.ops.bufferBarriers = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineStageFlags, vk.PipelineStageFlags, []vk.BufferMemoryBarrier,
+	) {
+	}
+	device.state.ops.copyBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, vk.Buffer, []vk.BufferCopy) {}
+	if err := recorder.Copy(buffer, 32, buffer, 0, 16); err != nil {
+		t.Fatalf("disjoint same-buffer Copy: %v", err)
+	}
+	if len(recorder.resources) != 1 || recorder.resources[0].access != submissionWrite {
+		t.Fatalf("same-buffer resources = %v, want one write", recorder.resources)
+	}
+	if err := recorder.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
 	}
 }
 
