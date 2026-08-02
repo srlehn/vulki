@@ -8,10 +8,11 @@ import (
 	"github.com/srlehn/vulki/vk"
 )
 
-const (
-	maxTimestampSpans   = 16
-	timestampQueryCount = 2 * maxTimestampSpans
-)
+// MaxTimestampSpans is the maximum number of flat timestamp spans one
+// Recorder submission can contain. Each span consumes two timestamp queries.
+const MaxTimestampSpans = 64
+
+const timestampQueryCount = 2 * MaxTimestampSpans
 
 // TimestampSpan reports one labeled GPU timing span measured by a Recorder.
 type TimestampSpan struct {
@@ -23,10 +24,10 @@ type TimestampSpan struct {
 }
 
 // TimestampBegin records the start of a labeled GPU timing span. Spans are
-// flat and sequential: the previous span must be ended first, and at most 16
-// spans may be recorded per submission. On a device without usable compute
-// timestamps the span records nothing and Timestamps later reports
-// ErrTimestampsUnsupported; recording never fails for that reason.
+// flat and sequential: the previous span must be ended first, and at most
+// MaxTimestampSpans spans may be recorded per submission. On a device without
+// usable compute timestamps the span records nothing and Timestamps later
+// reports ErrTimestampsUnsupported; recording never fails for that reason.
 func (r *Recorder) TimestampBegin(label string) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
@@ -39,8 +40,8 @@ func (r *Recorder) TimestampBegin(label string) error {
 	if r.tsOpen {
 		return fmt.Errorf("vulki: timestamp span %q is still open", r.tsLabels[len(r.tsLabels)-1])
 	}
-	if len(r.tsLabels) >= maxTimestampSpans {
-		return fmt.Errorf("vulki: at most %d timestamp spans per submission", maxTimestampSpans)
+	if len(r.tsLabels) >= MaxTimestampSpans {
+		return fmt.Errorf("vulki: at most %d timestamp spans per submission", MaxTimestampSpans)
 	}
 	state, err := r.device.beginOperation()
 	if err != nil {

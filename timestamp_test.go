@@ -2,6 +2,7 @@ package vulki
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -178,7 +179,10 @@ func TestRecorderTimestampPairingValidation(t *testing.T) {
 	if err := recorder.TimestampEnd("outer"); err != nil {
 		t.Fatalf("TimestampEnd: %v", err)
 	}
-	for index := 1; index < maxTimestampSpans; index++ {
+	if timestampQueryCount != 2*MaxTimestampSpans {
+		t.Fatalf("timestamp query count = %d, want twice MaxTimestampSpans", timestampQueryCount)
+	}
+	for index := 1; index < MaxTimestampSpans; index++ {
 		if err := recorder.TimestampBegin("span"); err != nil {
 			t.Fatalf("TimestampBegin %d: %v", index, err)
 		}
@@ -187,7 +191,9 @@ func TestRecorderTimestampPairingValidation(t *testing.T) {
 		}
 	}
 	if err := recorder.TimestampBegin("overflow"); err == nil {
-		t.Fatalf("TimestampBegin succeeded beyond %d spans", maxTimestampSpans)
+		t.Fatalf("TimestampBegin succeeded beyond %d spans", MaxTimestampSpans)
+	} else if want := fmt.Sprintf("vulki: at most %d timestamp spans per submission", MaxTimestampSpans); err.Error() != want {
+		t.Fatalf("overflow error = %q, want %q", err, want)
 	}
 	if err := recorder.SubmitAndWait(); err != nil {
 		t.Fatalf("SubmitAndWait: %v", err)
