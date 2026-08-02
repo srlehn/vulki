@@ -164,6 +164,8 @@ const (
 	StructureTypePhysicalDeviceProperties2                   StructureType = 1000059001
 	StructureTypePhysicalDeviceSubgroupSizeControlProperties StructureType = 1000225000
 	StructureTypePhysicalDeviceSubgroupSizeControlFeatures   StructureType = 1000225002
+
+	StructureTypePipelineShaderStageRequiredSubgroupSizeCreateInfo StructureType = 1000225001
 )
 
 // MakeAPIVersion encodes a Vulkan API version with variant zero.
@@ -438,10 +440,22 @@ const (
 	PipelineShaderStageCreateRequireFullSubgroupsBit PipelineShaderStageCreateFlags = 0x00000002
 )
 
-// PipelineShaderStageCreateInfo mirrors VkPipelineShaderStageCreateInfo.
+// PipelineShaderStageRequiredSubgroupSizeCreateInfo mirrors
+// VkPipelineShaderStageRequiredSubgroupSizeCreateInfo, promoted to core in
+// Vulkan 1.3. Chaining it pins the subgroup size of a compute stage and needs
+// the subgroupSizeControl feature enabled.
+type PipelineShaderStageRequiredSubgroupSizeCreateInfo struct {
+	SType                StructureType
+	PNext                unsafe.Pointer
+	RequiredSubgroupSize uint32
+}
+
+// PipelineShaderStageCreateInfo mirrors VkPipelineShaderStageCreateInfo. Its
+// PNext is typed as unsafe.Pointer so a chained Go structure stays alive for
+// the duration of pipeline creation.
 type PipelineShaderStageCreateInfo struct {
 	SType               StructureType
-	PNext               uintptr
+	PNext               unsafe.Pointer
 	Flags               PipelineShaderStageCreateFlags
 	Stage               ShaderStageFlags
 	Module              ShaderModule

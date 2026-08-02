@@ -37,8 +37,17 @@ type KernelOptions struct {
 	// be a multiple of Limits.SubgroupSize under this option, and the size
 	// lives in the WGSL rather than in host code. NewKernel fails with an error
 	// matching ErrFullSubgroupsUnsupported when the device cannot guarantee
-	// full subgroups.
+	// full subgroups. Limits.FullSubgroupsSupported reports that in advance.
 	RequireFullSubgroups bool
+	// RequiredSubgroupSize pins the subgroup size the kernel runs with, so a
+	// shader can divide its workgroup into a known number of subgroups instead
+	// of deriving one from the subgroup_size builtin and hoping it divides
+	// evenly. Zero leaves the choice to the implementation. A non-zero value
+	// must be a power of two within Limits.MinSubgroupSize and
+	// Limits.MaxSubgroupSize. NewKernel fails with an error matching
+	// ErrRequiredSubgroupSizeUnsupported when the device cannot pin a size,
+	// which Limits.RequiredSubgroupSizeSupported reports in advance.
+	RequiredSubgroupSize uint32
 }
 
 // Workgroups is a three-dimensional compute dispatch size.
@@ -211,6 +220,18 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 		}
 		stageFlags |= vk.PipelineShaderStageCreateRequireFullSubgroupsBit
 	}
+	requiredSize := vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo{
+		SType: vk.StructureTypePipelineShaderStageRequiredSubgroupSizeCreateInfo,
+	}
+	if options.RequiredSubgroupSize != 0 {
+		if !state.requiredSubgroupSizeSupported() {
+			return nil, ErrRequiredSubgroupSizeUnsupported
+		}
+		if err := d.validateSubgroupSize(options.RequiredSubgroupSize); err != nil {
+			return nil, err
+		}
+		requiredSize.RequiredSubgroupSize = options.RequiredSubgroupSize
+	}
 
 	kernel := &Kernel{device: d, layouts: layouts}
 	moduleInfo := vk.ShaderModuleCreateInfo{
@@ -249,6 +270,11 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 		Stage:  vk.ShaderStageComputeBit,
 		Module: kernel.shaderModule,
 		PName:  entryName,
+	}
+	// The chained structure stays alive through pipeline creation by way of
+	// the stage it is chained from.
+	if requiredSize.RequiredSubgroupSize != 0 {
+		stage.PNext = unsafe.Pointer(&requiredSize)
 	}
 	pipelines, err := state.kernelOps.createComputePipelines(state.deviceFns, state.device, state.pipelineCache.handle(), []vk.ComputePipelineCreateInfo{{
 		SType:  vk.StructureTypeComputePipelineCreateInfo,
@@ -621,6 +647,23 @@ func (k *Kernel) closeNative(state *deviceState) {
 		state.kernelOps.destroyShaderModule(state.deviceFns, state.device, k.shaderModule)
 		k.shaderModule = 0
 	}
+}
+
+// validateSubgroupSize checks a pinned subgroup size against the Vulkan rules:
+// a power of two within the size range the device reports.
+func (d *Device) validateSubgroupSize(size uint32) error {
+	if size&(size-1) != 0 {
+		return fmt.Errorf("vulki: required subgroup size %d is not a power of two", size)
+	}
+	limits := d.Info().Limits
+	if limits.MinSubgroupSize == 0 || limits.MaxSubgroupSize == 0 {
+		return fmt.Errorf("vulki: device does not report a subgroup size range")
+	}
+	if size < limits.MinSubgroupSize || size > limits.MaxSubgroupSize {
+		return fmt.Errorf("vulki: required subgroup size %d is outside the supported range %d to %d",
+			size, limits.MinSubgroupSize, limits.MaxSubgroupSize)
+	}
+	return nil
 }
 
 func (d *Device) validateWorkgroups(groups Workgroups) error {

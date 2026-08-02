@@ -140,7 +140,12 @@ makes deriving a subgroup index from the local invocation index valid. It needs
 a Vulkan 1.3 device supporting `computeFullSubgroups`, fails with an error
 matching `ErrFullSubgroupsUnsupported` when the device cannot guarantee them so
 a caller can fall back, and requires the kernel's x workgroup size to be a
-multiple of `Limits.SubgroupSize`.
+multiple of `Limits.SubgroupSize`. `KernelOptions.RequiredSubgroupSize` pins
+the subgroup size instead of deriving it in the shader, so a kernel can divide
+its workgroup into a known number of subgroups. It takes a power of two within
+`Limits.MinSubgroupSize` and `Limits.MaxSubgroupSize`, and reports
+`ErrRequiredSubgroupSizeUnsupported` on a device that cannot pin one, which
+`Limits.RequiredSubgroupSizeSupported` predicts.
 
 `Device.Info` reports the selected adapter and its compute limits, including
 device-local memory capacity, the subgroup size, its supported range, the

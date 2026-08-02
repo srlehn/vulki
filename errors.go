@@ -32,6 +32,12 @@ var ErrTimestampsUnsupported = errors.New("vulki: device timestamps are unsuppor
 // back to a kernel that does not depend on full subgroups.
 var ErrFullSubgroupsUnsupported = errors.New("vulki: device cannot guarantee full subgroups")
 
+// ErrRequiredSubgroupSizeUnsupported matches, via errors.Is, a kernel that
+// pinned its subgroup size on a device that cannot accept one for compute. It
+// separates the unsupported device from a size the device rejects as invalid,
+// which is reported as a plain validation error.
+var ErrRequiredSubgroupSizeUnsupported = errors.New("vulki: device cannot pin a compute subgroup size")
+
 // classifiedError attaches a sentinel to an underlying error for errors.Is
 // without changing the error message.
 type classifiedError struct {

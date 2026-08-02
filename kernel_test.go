@@ -186,6 +186,166 @@ func TestKernelFullSubgroupsDirectVulkan(t *testing.T) {
 	}
 }
 
+const subgroupSizeReportWGSL = `
+struct Values {
+    data: array<u32, 64>,
+}
+
+@group(0) @binding(0) var<storage, read_write> values: Values;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(local_invocation_index) local: u32,
+    @builtin(subgroup_size) size: u32,
+) {
+    values.data[local] = size;
+}
+`
+
+func TestKernelRequiredSubgroupSizeDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	const invocations = 64
+	limits := device.Info().Limits
+	// The device reports the range it accepts, so pin its minimum. A workgroup
+	// must divide into whole subgroups, which the minimum always satisfies here.
+	size := limits.MinSubgroupSize
+	if size == 0 || invocations%size != 0 {
+		t.Skipf("subgroup size %d does not divide the %d-invocation workgroup", size, invocations)
+	}
+	kernel, err := device.NewKernel(KernelOptions{
+		WGSL:                 subgroupSizeReportWGSL,
+		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
+		RequiredSubgroupSize: size,
+	})
+	if errors.Is(err, ErrRequiredSubgroupSizeUnsupported) {
+		if limits.RequiredSubgroupSizeSupported {
+			t.Fatal("Limits reported required subgroup size support but NewKernel refused it")
+		}
+		t.Skipf("device %q cannot pin a compute subgroup size", device.Info().AdapterName)
+	}
+	if err != nil {
+		t.Fatalf("NewKernel: %v", err)
+	}
+	defer kernel.Close()
+	if !limits.RequiredSubgroupSizeSupported {
+		t.Fatal("Limits reported no required subgroup size support but NewKernel succeeded")
+	}
+
+	buffer, err := device.NewBuffer(invocations * 4)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer buffer.Close()
+	bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	defer bindings.Close()
+	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("DispatchAndWait: %v", err)
+	}
+	results, err := buffer.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	for index := range uint32(invocations) {
+		if got := binary.LittleEndian.Uint32(results[index*4:]); got != size {
+			t.Fatalf("invocation %d observed subgroup size %d, want the pinned %d", index, got, size)
+		}
+	}
+}
+
+func TestNewKernelValidatesRequiredSubgroupSize(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	var chained *vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo
+	pipelineCalls := 0
+	operations.createComputePipelines = func(
+		_ *vk.DeviceFuncs, _ vk.Device, _ vk.PipelineCache, infos []vk.ComputePipelineCreateInfo,
+	) ([]vk.Pipeline, error) {
+		pipelineCalls++
+		chained = nil
+		if next := infos[0].Stage.PNext; next != nil {
+			chained = (*vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo)(next)
+		}
+		return []vk.Pipeline{4}, nil
+	}
+	device.state.kernelOps = operations
+	device.info.Limits.MinSubgroupSize = 8
+	device.info.Limits.MaxSubgroupSize = 32
+	options := KernelOptions{
+		WGSL:                 doubleKernelWGSL,
+		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadOnly}},
+		RequiredSubgroupSize: 16,
+	}
+
+	if _, err := device.NewKernel(options); !errors.Is(err, ErrRequiredSubgroupSizeUnsupported) {
+		t.Fatalf("unsupported device error = %v, want ErrRequiredSubgroupSizeUnsupported", err)
+	}
+	if pipelineCalls != 0 {
+		t.Fatalf("unsupported request created %d pipelines", pipelineCalls)
+	}
+
+	device.state.subgroupSizeControl = true
+	device.state.subgroupSizeStages = vk.ShaderStageComputeBit
+	invalid := []struct {
+		name string
+		size uint32
+	}{
+		{name: "not a power of two", size: 12},
+		{name: "below the minimum", size: 4},
+		{name: "above the maximum", size: 64},
+	}
+	for _, test := range invalid {
+		t.Run(test.name, func(t *testing.T) {
+			rejected := options
+			rejected.RequiredSubgroupSize = test.size
+			kernel, err := device.NewKernel(rejected)
+			if err == nil {
+				_ = kernel.Close()
+				t.Fatal("invalid required subgroup size succeeded")
+			}
+			if errors.Is(err, ErrRequiredSubgroupSizeUnsupported) {
+				t.Fatalf("validation error = %v, want a plain validation failure", err)
+			}
+		})
+	}
+	if pipelineCalls != 0 {
+		t.Fatalf("invalid sizes created %d pipelines", pipelineCalls)
+	}
+
+	kernel, err := device.NewKernel(options)
+	if err != nil {
+		t.Fatalf("NewKernel: %v", err)
+	}
+	defer kernel.Close()
+	if chained == nil {
+		t.Fatal("pipeline creation received no required subgroup size structure")
+	}
+	if chained.SType != vk.StructureTypePipelineShaderStageRequiredSubgroupSizeCreateInfo {
+		t.Fatalf("chained sType = %d", chained.SType)
+	}
+	if chained.RequiredSubgroupSize != 16 {
+		t.Fatalf("chained size = %d, want 16", chained.RequiredSubgroupSize)
+	}
+
+	options.RequiredSubgroupSize = 0
+	plain, err := device.NewKernel(options)
+	if err != nil {
+		t.Fatalf("unpinned NewKernel: %v", err)
+	}
+	defer plain.Close()
+	if chained != nil {
+		t.Fatalf("unpinned kernel chained %+v, want no structure", *chained)
+	}
+}
+
 func TestKernelBindingValidationRejectsWrongOwner(t *testing.T) {
 	first, _, _ := fakeBufferDevice("")
 	second, _, _ := fakeBufferDevice("")
