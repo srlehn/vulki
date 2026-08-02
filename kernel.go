@@ -10,7 +10,7 @@ import (
 	"github.com/srlehn/vulki/vk"
 )
 
-// BufferAccess describes how a kernel accesses a storage-buffer binding.
+// BufferAccess describes the descriptor and access class of a buffer binding.
 type BufferAccess uint8
 
 const (
@@ -18,9 +18,12 @@ const (
 	BufferReadOnly BufferAccess = iota + 1
 	// BufferReadWrite declares a read-write storage-buffer binding.
 	BufferReadWrite
+	// BufferUniform declares a read-only uniform-buffer binding for a fixed-size
+	// parameter block. WGSL runtime-sized arrays require a storage binding.
+	BufferUniform
 )
 
-// BindingLayout declares one storage-buffer binding in descriptor set zero.
+// BindingLayout declares one buffer binding in descriptor set zero.
 type BindingLayout struct {
 	Binding uint32
 	Access  BufferAccess
@@ -188,7 +191,8 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 	layouts := make(map[uint32]BufferAccess, len(options.Bindings))
 	nativeLayouts := make([]vk.DescriptorSetLayoutBinding, len(options.Bindings))
 	for index, binding := range options.Bindings {
-		if binding.Access != BufferReadOnly && binding.Access != BufferReadWrite {
+		descriptorType, ok := descriptorTypeForAccess(binding.Access)
+		if !ok {
 			return nil, fmt.Errorf("vulki: binding %d has invalid buffer access %d", binding.Binding, binding.Access)
 		}
 		if _, exists := layouts[binding.Binding]; exists {
@@ -197,7 +201,7 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 		layouts[binding.Binding] = binding.Access
 		nativeLayouts[index] = vk.DescriptorSetLayoutBinding{
 			Binding:         binding.Binding,
-			DescriptorType:  vk.DescriptorTypeStorageBuffer,
+			DescriptorType:  descriptorType,
 			DescriptorCount: 1,
 			StageFlags:      vk.ShaderStageComputeBit,
 		}
@@ -333,6 +337,8 @@ func (k *Kernel) NewBindings(bindings ...BufferBinding) (*BindingSet, error) {
 	set := &BindingSet{device: k.device, kernel: k}
 	nativeBuffers := make([]vk.DescriptorBufferInfo, len(bindings))
 	writes := make([]vk.WriteDescriptorSet, len(bindings))
+	uniformLimit := k.device.Info().Limits.MaxUniformBufferSize
+	var storageDescriptors, uniformDescriptors uint32
 	for index, binding := range bindings {
 		buffer := binding.buffer
 		buffer.mu.Lock()
@@ -341,33 +347,62 @@ func (k *Kernel) NewBindings(bindings ...BufferBinding) (*BindingSet, error) {
 			set.releaseReferences()
 			return nil, fmt.Errorf("vulki: binding %d uses a closed buffer", binding.binding)
 		}
-		buffer.references++
 		handle := buffer.buffer
 		size := buffer.size
+		access := k.layouts[binding.binding]
+		if access == BufferUniform && uniformLimit != 0 && size > uniformLimit {
+			buffer.mu.Unlock()
+			set.releaseReferences()
+			return nil, fmt.Errorf(
+				"vulki: binding %d uniform buffer size %d exceeds limit %d",
+				binding.binding, size, uniformLimit,
+			)
+		}
+		buffer.references++
 		buffer.mu.Unlock()
 		set.buffers = append(set.buffers, buffer)
 		set.handles = append(set.handles, handle)
-		access := submissionRead
-		if k.layouts[binding.binding] == BufferReadWrite {
-			access = submissionWrite
+		submission := submissionRead
+		if access == BufferReadWrite {
+			submission = submissionWrite
 		}
-		set.resources.add(buffer, access)
+		set.resources.add(buffer, submission)
+		descriptorType, ok := descriptorTypeForAccess(access)
+		if !ok {
+			set.releaseReferences()
+			return nil, fmt.Errorf("vulki: binding %d has invalid buffer access %d", binding.binding, access)
+		}
+		if descriptorType == vk.DescriptorTypeUniformBuffer {
+			uniformDescriptors++
+		} else {
+			storageDescriptors++
+		}
 		nativeBuffers[index] = vk.DescriptorBufferInfo{Buffer: handle, Range: size}
 		writes[index] = vk.WriteDescriptorSet{
 			SType:           vk.StructureTypeWriteDescriptorSet,
 			DstBinding:      binding.binding,
 			DescriptorCount: 1,
-			DescriptorType:  vk.DescriptorTypeStorageBuffer,
+			DescriptorType:  descriptorType,
 			PBufferInfo:     &nativeBuffers[index],
 		}
 	}
 
-	poolSize := vk.DescriptorPoolSize{Type: vk.DescriptorTypeStorageBuffer, DescriptorCount: uint32(len(bindings))}
+	poolSizes := make([]vk.DescriptorPoolSize, 0, 2)
+	if storageDescriptors != 0 {
+		poolSizes = append(poolSizes, vk.DescriptorPoolSize{
+			Type: vk.DescriptorTypeStorageBuffer, DescriptorCount: storageDescriptors,
+		})
+	}
+	if uniformDescriptors != 0 {
+		poolSizes = append(poolSizes, vk.DescriptorPoolSize{
+			Type: vk.DescriptorTypeUniformBuffer, DescriptorCount: uniformDescriptors,
+		})
+	}
 	poolInfo := vk.DescriptorPoolCreateInfo{
 		SType:         vk.StructureTypeDescriptorPoolCreateInfo,
 		MaxSets:       1,
-		PoolSizeCount: 1,
-		PPoolSizes:    &poolSize,
+		PoolSizeCount: uint32(len(poolSizes)),
+		PPoolSizes:    &poolSizes[0],
 	}
 	set.pool, err = state.kernelOps.createDescriptorPool(state.deviceFns, state.device, &poolInfo)
 	if err != nil {
@@ -398,6 +433,17 @@ func (k *Kernel) NewBindings(bindings ...BufferBinding) (*BindingSet, error) {
 		return nil, err
 	}
 	return set, nil
+}
+
+func descriptorTypeForAccess(access BufferAccess) (vk.DescriptorType, bool) {
+	switch access {
+	case BufferReadOnly, BufferReadWrite:
+		return vk.DescriptorTypeStorageBuffer, true
+	case BufferUniform:
+		return vk.DescriptorTypeUniformBuffer, true
+	default:
+		return 0, false
+	}
 }
 
 // DispatchAndWait records one compute dispatch and blocks until it completes.

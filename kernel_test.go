@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"testing"
+	"unsafe"
 
 	"github.com/srlehn/vulki/vk"
 )
@@ -24,6 +25,26 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x < 64u {
         output.data[id.x] = input.data[id.x] * 2.0;
     }
+}
+`
+
+const uniformParameterWGSL = `
+struct Parameters {
+    factor: u32,
+    bias: u32,
+    padding: vec2<u32>,
+}
+
+struct Values {
+    data: array<u32, 4>,
+}
+
+@group(0) @binding(0) var<uniform> parameters: Parameters;
+@group(0) @binding(1) var<storage, read_write> values: Values;
+
+@compute @workgroup_size(4)
+fn main(@builtin(local_invocation_index) local: u32) {
+    values.data[local] = local * parameters.factor + parameters.bias;
 }
 `
 
@@ -100,6 +121,61 @@ func TestKernelReusesTwoBindingSetsDirectVulkan(t *testing.T) {
 		}
 		if err := output.Close(); err != nil {
 			t.Fatalf("run %d output Close: %v", run, err)
+		}
+	}
+}
+
+func TestKernelUniformBindingDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	kernel, err := device.NewKernel(KernelOptions{
+		WGSL: uniformParameterWGSL,
+		Bindings: []BindingLayout{
+			{Binding: 0, Access: BufferUniform},
+			{Binding: 1, Access: BufferReadWrite},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewKernel: %v", err)
+	}
+	defer kernel.Close()
+
+	parameters, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("parameter NewBuffer: %v", err)
+	}
+	defer parameters.Close()
+	values, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("values NewBuffer: %v", err)
+	}
+	defer values.Close()
+	encoded := make([]byte, 16)
+	binary.LittleEndian.PutUint32(encoded[0:], 3)
+	binary.LittleEndian.PutUint32(encoded[4:], 7)
+	if err := parameters.Upload(encoded); err != nil {
+		t.Fatalf("parameter Upload: %v", err)
+	}
+
+	bindings, err := kernel.NewBindings(BindBuffer(0, parameters), BindBuffer(1, values))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	defer bindings.Close()
+	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("DispatchAndWait: %v", err)
+	}
+	result, err := values.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	for index, want := range []uint32{7, 10, 13, 16} {
+		if got := binary.LittleEndian.Uint32(result[index*4:]); got != want {
+			t.Fatalf("result %d = %d, want %d", index, got, want)
 		}
 	}
 }
@@ -554,6 +630,116 @@ func TestNewBindingsTracksSubmissionAccess(t *testing.T) {
 	}
 	if err := writeBuffer.Close(); err != nil {
 		t.Fatalf("write buffer Close: %v", err)
+	}
+}
+
+func TestUniformBindingsUseUniformDescriptorsAndReadHazards(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	device.info.Limits.MaxUniformBufferSize = 64
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	var layouts []vk.DescriptorSetLayoutBinding
+	operations.createDescriptorLayout = func(
+		_ *vk.DeviceFuncs, _ vk.Device, info *vk.DescriptorSetLayoutCreateInfo,
+	) (vk.DescriptorSetLayout, error) {
+		layouts = append(layouts, unsafe.Slice(info.PBindings, int(info.BindingCount))...)
+		return 2, nil
+	}
+	var poolSizes []vk.DescriptorPoolSize
+	operations.createDescriptorPool = func(
+		_ *vk.DeviceFuncs, _ vk.Device, info *vk.DescriptorPoolCreateInfo,
+	) (vk.DescriptorPool, error) {
+		poolSizes = append(poolSizes, unsafe.Slice(info.PPoolSizes, int(info.PoolSizeCount))...)
+		return 5, nil
+	}
+	var writes []vk.WriteDescriptorSet
+	operations.writeDescriptorSets = func(_ *vk.DeviceFuncs, _ vk.Device, recorded []vk.WriteDescriptorSet) {
+		writes = append(writes, recorded...)
+	}
+	device.state.kernelOps = operations
+
+	kernel, err := device.NewKernel(KernelOptions{
+		WGSL: uniformParameterWGSL,
+		Bindings: []BindingLayout{
+			{Binding: 0, Access: BufferUniform},
+			{Binding: 1, Access: BufferReadWrite},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewKernel: %v", err)
+	}
+	defer kernel.Close()
+	parameters, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("parameter NewBuffer: %v", err)
+	}
+	defer parameters.Close()
+	values, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("values NewBuffer: %v", err)
+	}
+	defer values.Close()
+	bindings, err := kernel.NewBindings(BindBuffer(1, values), BindBuffer(0, parameters))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	defer bindings.Close()
+
+	layoutTypes := make(map[uint32]vk.DescriptorType, len(layouts))
+	for _, layout := range layouts {
+		layoutTypes[layout.Binding] = layout.DescriptorType
+	}
+	if layoutTypes[0] != vk.DescriptorTypeUniformBuffer || layoutTypes[1] != vk.DescriptorTypeStorageBuffer {
+		t.Fatalf("layout descriptor types = %v", layoutTypes)
+	}
+	writeTypes := make(map[uint32]vk.DescriptorType, len(writes))
+	for _, write := range writes {
+		writeTypes[write.DstBinding] = write.DescriptorType
+	}
+	if writeTypes[0] != vk.DescriptorTypeUniformBuffer || writeTypes[1] != vk.DescriptorTypeStorageBuffer {
+		t.Fatalf("write descriptor types = %v", writeTypes)
+	}
+	poolCounts := make(map[vk.DescriptorType]uint32, len(poolSizes))
+	for _, size := range poolSizes {
+		poolCounts[size.Type] = size.DescriptorCount
+	}
+	if poolCounts[vk.DescriptorTypeUniformBuffer] != 1 || poolCounts[vk.DescriptorTypeStorageBuffer] != 1 {
+		t.Fatalf("descriptor pool counts = %v", poolCounts)
+	}
+	wantAccess := map[*Buffer]submissionAccess{parameters: submissionRead, values: submissionWrite}
+	for _, resource := range bindings.resources {
+		if resource.access != wantAccess[resource.buffer] {
+			t.Fatalf("resource access = %d, want %d", resource.access, wantAccess[resource.buffer])
+		}
+	}
+}
+
+func TestUniformBindingRejectsBufferAboveLimit(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	device.info.Limits.MaxUniformBufferSize = 8
+	var cleanup []string
+	device.state.kernelOps = fakeKernelOperations("", &cleanup)
+	kernel := &Kernel{
+		device:           device,
+		descriptorLayout: 2,
+		layouts:          map[uint32]BufferAccess{0: BufferUniform},
+	}
+	buffer, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer buffer.Close()
+	bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+	if bindings != nil {
+		_ = bindings.Close()
+		t.Fatalf("NewBindings returned bindings for an oversized uniform buffer")
+	}
+	want := "vulki: binding 0 uniform buffer size 16 exceeds limit 8"
+	if err == nil || err.Error() != want {
+		t.Fatalf("NewBindings error = %v, want %q", err, want)
+	}
+	if kernel.bindingSets != 0 || buffer.references != 0 {
+		t.Fatalf("references after rejection: kernel=%d buffer=%d", kernel.bindingSets, buffer.references)
 	}
 }
 

@@ -159,7 +159,7 @@ func (d *Device) NewBuffer(size uint64) (*Buffer, error) {
 	info := vk.BufferCreateInfo{
 		SType: vk.StructureTypeBufferCreateInfo,
 		Size:  size,
-		Usage: vk.BufferUsageStorageBufferBit | vk.BufferUsageTransferSrcBit |
+		Usage: vk.BufferUsageStorageBufferBit | vk.BufferUsageUniformBufferBit | vk.BufferUsageTransferSrcBit |
 			vk.BufferUsageTransferDstBit | vk.BufferUsageIndirectBufferBit,
 		SharingMode: vk.SharingModeExclusive,
 	}

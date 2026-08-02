@@ -229,6 +229,7 @@ type DescriptorType uint32
 
 // Descriptor type.
 const (
+	DescriptorTypeUniformBuffer DescriptorType = 6
 	DescriptorTypeStorageBuffer DescriptorType = 7
 )
 

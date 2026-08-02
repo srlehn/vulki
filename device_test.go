@@ -229,6 +229,20 @@ func TestDeviceInfoSumsDeviceLocalHeaps(t *testing.T) {
 	}
 }
 
+func TestDeviceInfoReportsUniformBufferLimits(t *testing.T) {
+	properties := vk.PhysicalDeviceProperties{Limits: vk.PhysicalDeviceLimits{
+		MaxUniformBufferRange:           65536,
+		MinUniformBufferOffsetAlignment: 256,
+	}}
+	limits := deviceInfoSnapshot(properties, vk.PhysicalDeviceMemoryProperties{}, subgroupInfo{}).Limits
+	if limits.MaxUniformBufferSize != 65536 {
+		t.Fatalf("MaxUniformBufferSize = %d, want 65536", limits.MaxUniformBufferSize)
+	}
+	if limits.MinUniformBufferOffsetAlignment != 256 {
+		t.Fatalf("MinUniformBufferOffsetAlignment = %d, want 256", limits.MinUniformBufferOffsetAlignment)
+	}
+}
+
 func TestReadSubgroupInfoGatesOnVulkanVersion(t *testing.T) {
 	subgroupCalls := 0
 	sizeControlCalls := 0

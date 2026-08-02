@@ -147,6 +147,12 @@ its workgroup into a known number of subgroups. It takes a power of two within
 `ErrRequiredSubgroupSizeUnsupported` on a device that cannot pin one, which
 `Limits.RequiredSubgroupSizeSupported` predicts.
 
+Use `BufferUniform` for a fixed-size `var<uniform>` parameter block. Uniform
+bindings are read-only, and the bound buffer must not exceed
+`Limits.MaxUniformBufferSize`; runtime-sized arrays remain storage-buffer
+bindings. `Limits.MinUniformBufferOffsetAlignment` reports the device's native
+uniform-buffer offset alignment.
+
 `Device.Info` reports the selected adapter and its compute limits, including
 device-local memory capacity, the subgroup size, its supported range, the
 supported subgroup operation classes, and whether the device can guarantee

@@ -66,6 +66,26 @@ func TestBufferStagingIsLazyAndCloseIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestNewBufferSupportsUniformBindings(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	createBuffer := device.state.ops.createBuffer
+	var usage vk.BufferUsageFlags
+	device.state.ops.createBuffer = func(
+		functions *vk.DeviceFuncs, native vk.Device, info *vk.BufferCreateInfo,
+	) (vk.Buffer, error) {
+		usage = info.Usage
+		return createBuffer(functions, native, info)
+	}
+	buffer, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer buffer.Close()
+	if usage&vk.BufferUsageUniformBufferBit == 0 {
+		t.Fatalf("buffer usage = %#x, want uniform-buffer usage", usage)
+	}
+}
+
 func TestBufferUsesSeparatePersistentStagingByDirection(t *testing.T) {
 	device, events, createCount := fakeBufferDevice("")
 	buffer, err := device.NewBuffer(64)

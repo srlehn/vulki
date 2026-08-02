@@ -30,6 +30,15 @@ func TestIndirectDispatchFlagValues(t *testing.T) {
 	}
 }
 
+func TestUniformBufferFlagValues(t *testing.T) {
+	if got, want := BufferUsageUniformBufferBit, BufferUsageFlags(0x00000010); got != want {
+		t.Fatalf("BufferUsageUniformBufferBit = %#x, want %#x", uint32(got), uint32(want))
+	}
+	if got, want := DescriptorTypeUniformBuffer, DescriptorType(6); got != want {
+		t.Fatalf("DescriptorTypeUniformBuffer = %d, want %d", got, want)
+	}
+}
+
 func TestSubgroupStructureTypeValues(t *testing.T) {
 	// A wrong sType is silently ignored by the driver, which then leaves the
 	// chained structure zeroed, so pin the values from the Vulkan headers.

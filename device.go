@@ -82,6 +82,11 @@ type DeviceInfo struct {
 type Limits struct {
 	// MaxStorageBufferSize is the maximum storage-buffer range in bytes.
 	MaxStorageBufferSize uint64
+	// MaxUniformBufferSize is the maximum uniform-buffer range in bytes.
+	MaxUniformBufferSize uint64
+	// MinUniformBufferOffsetAlignment is the required byte alignment for a
+	// uniform-buffer descriptor offset.
+	MinUniformBufferOffsetAlignment uint64
 	// MaxComputeWorkGroupCount is the maximum dispatch count per dimension.
 	MaxComputeWorkGroupCount [3]uint32
 	// MaxComputeWorkGroupInvocations is the maximum invocations in one workgroup.
@@ -713,16 +718,18 @@ func deviceInfoSnapshot(
 		DeviceID:               properties.DeviceID,
 		DeviceLocalMemoryBytes: deviceLocalMemoryBytes(memory),
 		Limits: Limits{
-			MaxStorageBufferSize:           uint64(properties.Limits.MaxStorageBufferRange),
-			MaxComputeWorkGroupCount:       properties.Limits.MaxComputeWorkGroupCount,
-			MaxComputeWorkGroupInvocations: properties.Limits.MaxComputeWorkGroupInvocations,
-			MaxComputeWorkGroupSize:        properties.Limits.MaxComputeWorkGroupSize,
-			SubgroupSize:                   subgroups.size,
-			MinSubgroupSize:                subgroups.minSize,
-			MaxSubgroupSize:                subgroups.maxSize,
-			SubgroupOperations:             subgroups.operations,
-			FullSubgroupsSupported:         subgroups.fullSubgroups,
-			RequiredSubgroupSizeSupported:  subgroups.requiredSize,
+			MaxStorageBufferSize:            uint64(properties.Limits.MaxStorageBufferRange),
+			MaxUniformBufferSize:            uint64(properties.Limits.MaxUniformBufferRange),
+			MinUniformBufferOffsetAlignment: properties.Limits.MinUniformBufferOffsetAlignment,
+			MaxComputeWorkGroupCount:        properties.Limits.MaxComputeWorkGroupCount,
+			MaxComputeWorkGroupInvocations:  properties.Limits.MaxComputeWorkGroupInvocations,
+			MaxComputeWorkGroupSize:         properties.Limits.MaxComputeWorkGroupSize,
+			SubgroupSize:                    subgroups.size,
+			MinSubgroupSize:                 subgroups.minSize,
+			MaxSubgroupSize:                 subgroups.maxSize,
+			SubgroupOperations:              subgroups.operations,
+			FullSubgroupsSupported:          subgroups.fullSubgroups,
+			RequiredSubgroupSizeSupported:   subgroups.requiredSize,
 		},
 	}
 }
