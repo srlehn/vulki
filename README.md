@@ -143,11 +143,12 @@ a caller can fall back, and requires the kernel's x workgroup size to be a
 multiple of `Limits.SubgroupSize`.
 
 `Device.Info` reports the selected adapter and its compute limits, including
-device-local memory capacity and the subgroup size, its supported range, and
-the supported subgroup operation classes, so a kernel can pick a workgroup size
-or choose between a subgroup path and a fallback. Subgroup values are zero when
-the implementation does not report them, which means unknown rather than
-unsupported.
+device-local memory capacity, the subgroup size, its supported range, the
+supported subgroup operation classes, and whether the device can guarantee
+full subgroups, so a kernel can pick a workgroup size or choose between a
+subgroup path and a fallback without building a kernel to find out. Subgroup
+values are zero when the implementation does not report them, which means
+unknown rather than unsupported.
 
 Failures keep their Vulkan cause inspectable with `errors.Is`:
 `ErrOutOfDeviceMemory` marks recoverable device memory exhaustion,

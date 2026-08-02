@@ -100,6 +100,16 @@ type Limits struct {
 	// SubgroupOperations reports the subgroup operation classes the device
 	// supports. It is zero when subgroup properties are unknown.
 	SubgroupOperations SubgroupFeatures
+	// FullSubgroupsSupported reports whether KernelOptions.RequireFullSubgroups
+	// can succeed on this device, so a host can probe the capability without
+	// building a kernel. It is false below Vulkan 1.3 and whenever the feature
+	// query is unavailable.
+	FullSubgroupsSupported bool
+	// RequiredSubgroupSizeSupported reports whether
+	// KernelOptions.RequiredSubgroupSize can succeed on this device. It is
+	// false below Vulkan 1.3, whenever the feature query is unavailable, and
+	// when the device does not accept a required size for compute.
+	RequiredSubgroupSizeSupported bool
 }
 
 // SubgroupFeatures is a set of subgroup operation classes. Its values match
@@ -142,9 +152,20 @@ type deviceState struct {
 	timestampPeriod     float32
 	timestampValidBits  uint32
 	fullSubgroups       bool
+	subgroupSizeControl bool
+	subgroupSizeStages  vk.ShaderStageFlags
 	pipelineCache       *pipelineCacheState
 	ops                 deviceOps
 	kernelOps           kernelOps
+}
+
+// requiredSubgroupSizeSupported reports whether a compute pipeline may pin its
+// subgroup size on this device. It needs the enabled subgroupSizeControl
+// feature and a device that lists compute among the stages accepting a
+// required size.
+func (state *deviceState) requiredSubgroupSizeSupported() bool {
+	return state != nil && state.subgroupSizeControl &&
+		state.subgroupSizeStages&vk.ShaderStageComputeBit != 0
 }
 
 // timestampsSupported reports whether the selected compute queue can write
@@ -366,18 +387,28 @@ func openWithHooksAndPipelineCache(
 		QueueCreateInfoCount: 1,
 		PQueueCreateInfos:    &queueInfo,
 	}
-	// computeFullSubgroups is a Vulkan 1.3 feature that must be enabled at
-	// device creation before a pipeline may require full subgroups. The chained
-	// structure stays alive through the create call by way of deviceInfo.
+	// The Vulkan 1.3 subgroup size control features must be enabled at device
+	// creation: computeFullSubgroups before a pipeline may require full
+	// subgroups, and subgroupSizeControl before it may pin a subgroup size.
+	// They are requested independently, so a device supporting only one of them
+	// still opens. The chained structure stays alive through the create call by
+	// way of deviceInfo.
 	requestedFeatures := vk.PhysicalDeviceSubgroupSizeControlFeatures{
 		SType: vk.StructureTypePhysicalDeviceSubgroupSizeControlFeatures,
 	}
 	if hooks.subgroupSizeControlFeatures != nil && version >= vk.MakeAPIVersion(1, 3, 0) {
-		if features, ok := hooks.subgroupSizeControlFeatures(state.instanceFns, state.physical); ok &&
-			features.ComputeFullSubgroups != 0 {
-			requestedFeatures.ComputeFullSubgroups = 1
-			deviceInfo.PNext = unsafe.Pointer(&requestedFeatures)
-			state.fullSubgroups = true
+		if features, ok := hooks.subgroupSizeControlFeatures(state.instanceFns, state.physical); ok {
+			if features.ComputeFullSubgroups != 0 {
+				requestedFeatures.ComputeFullSubgroups = 1
+				state.fullSubgroups = true
+			}
+			if features.SubgroupSizeControl != 0 {
+				requestedFeatures.SubgroupSizeControl = 1
+				state.subgroupSizeControl = true
+			}
+			if state.fullSubgroups || state.subgroupSizeControl {
+				deviceInfo.PNext = unsafe.Pointer(&requestedFeatures)
+			}
 		}
 	}
 	state.device, err = hooks.createDevice(state.instanceFns, state.physical, &deviceInfo)
@@ -401,6 +432,9 @@ func openWithHooksAndPipelineCache(
 	}
 
 	subgroups := readSubgroupInfo(hooks, state.instanceFns, state.physical, version)
+	state.subgroupSizeStages = subgroups.sizeStages
+	subgroups.fullSubgroups = state.fullSubgroups
+	subgroups.requiredSize = state.requiredSubgroupSizeSupported()
 
 	device := &Device{
 		state:     state,
@@ -617,6 +651,13 @@ type subgroupInfo struct {
 	minSize    uint32
 	maxSize    uint32
 	operations SubgroupFeatures
+	// sizeStages lists the shader stages that accept a required subgroup size.
+	sizeStages vk.ShaderStageFlags
+	// fullSubgroups and requiredSize report the enabled device capabilities
+	// rather than the physical-device report, so they answer what a kernel may
+	// actually request.
+	fullSubgroups bool
+	requiredSize  bool
 }
 
 // readSubgroupInfo queries subgroup capabilities for physical. The version
@@ -649,6 +690,7 @@ func readSubgroupInfo(
 		return info
 	}
 	info.minSize, info.maxSize = sizeControl.MinSubgroupSize, sizeControl.MaxSubgroupSize
+	info.sizeStages = sizeControl.RequiredSubgroupSizeStages
 	return info
 }
 
@@ -679,6 +721,8 @@ func deviceInfoSnapshot(
 			MinSubgroupSize:                subgroups.minSize,
 			MaxSubgroupSize:                subgroups.maxSize,
 			SubgroupOperations:             subgroups.operations,
+			FullSubgroupsSupported:         subgroups.fullSubgroups,
+			RequiredSubgroupSizeSupported:  subgroups.requiredSize,
 		},
 	}
 }

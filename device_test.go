@@ -314,12 +314,18 @@ func TestOpenChainsFullSubgroupFeatureWhenSupported(t *testing.T) {
 		deviceVersion   uint32
 		queryReports    bool
 		featureSet      bool
+		sizeControlOnly bool
 		wantQueries     int
 		wantChained     bool
 	}{
 		{
 			name: "supported", instanceVersion: vk.MakeAPIVersion(1, 3, 0),
 			deviceVersion: vk.MakeAPIVersion(1, 3, 277), queryReports: true, featureSet: true,
+			wantQueries: 1, wantChained: true,
+		},
+		{
+			name: "size control only", instanceVersion: vk.MakeAPIVersion(1, 3, 0),
+			deviceVersion: vk.MakeAPIVersion(1, 3, 0), queryReports: true, sizeControlOnly: true,
 			wantQueries: 1, wantChained: true,
 		},
 		{
@@ -370,6 +376,9 @@ func TestOpenChainsFullSubgroupFeatureWhenSupported(t *testing.T) {
 					features.SubgroupSizeControl = 1
 					features.ComputeFullSubgroups = 1
 				}
+				if test.sizeControlOnly {
+					features.SubgroupSizeControl = 1
+				}
 				return features, test.queryReports
 			}
 			hooks.createDevice = func(
@@ -407,14 +416,114 @@ func TestOpenChainsFullSubgroupFeatureWhenSupported(t *testing.T) {
 			if chained.SType != vk.StructureTypePhysicalDeviceSubgroupSizeControlFeatures {
 				t.Fatalf("chained sType = %d", chained.SType)
 			}
-			if chained.ComputeFullSubgroups == 0 {
-				t.Fatal("chained structure did not request computeFullSubgroups")
+			// Each feature is requested only when the device reports it, so a
+			// device supporting one of the two still opens with that one.
+			wantFullSubgroups := test.featureSet
+			wantSizeControl := test.featureSet || test.sizeControlOnly
+			if got := chained.ComputeFullSubgroups != 0; got != wantFullSubgroups {
+				t.Fatalf("chained computeFullSubgroups = %v, want %v", got, wantFullSubgroups)
 			}
-			if chained.SubgroupSizeControl != 0 {
-				t.Fatal("chained structure requested the unrelated subgroupSizeControl feature")
+			if got := chained.SubgroupSizeControl != 0; got != wantSizeControl {
+				t.Fatalf("chained subgroupSizeControl = %v, want %v", got, wantSizeControl)
 			}
-			if !device.state.fullSubgroups {
-				t.Fatal("device did not report full subgroup support")
+			if device.state.fullSubgroups != wantFullSubgroups {
+				t.Fatalf("device full subgroup support = %v, want %v",
+					device.state.fullSubgroups, wantFullSubgroups)
+			}
+			if device.state.subgroupSizeControl != wantSizeControl {
+				t.Fatalf("device size control support = %v, want %v",
+					device.state.subgroupSizeControl, wantSizeControl)
+			}
+		})
+	}
+}
+
+func TestDeviceReportsSubgroupCapabilitiesInLimits(t *testing.T) {
+	tests := []struct {
+		name              string
+		deviceVersion     uint32
+		queryReports      bool
+		fullSubgroups     bool
+		sizeControl       bool
+		sizeStages        vk.ShaderStageFlags
+		wantFullSubgroups bool
+		wantRequiredSize  bool
+	}{
+		{
+			name: "both features", deviceVersion: vk.MakeAPIVersion(1, 3, 0), queryReports: true,
+			fullSubgroups: true, sizeControl: true, sizeStages: vk.ShaderStageComputeBit,
+			wantFullSubgroups: true, wantRequiredSize: true,
+		},
+		{
+			name: "full subgroups only", deviceVersion: vk.MakeAPIVersion(1, 3, 0), queryReports: true,
+			fullSubgroups: true, sizeStages: vk.ShaderStageComputeBit,
+			wantFullSubgroups: true,
+		},
+		{
+			name: "size control without the compute stage", deviceVersion: vk.MakeAPIVersion(1, 3, 0),
+			queryReports: true, sizeControl: true,
+		},
+		{
+			name: "below Vulkan 1.3", deviceVersion: vk.MakeAPIVersion(1, 1, 0), queryReports: true,
+			fullSubgroups: true, sizeControl: true, sizeStages: vk.ShaderStageComputeBit,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var cleanup []string
+			hooks := fakeOpenHooks("", nil, &cleanup)
+			hooks.instanceVersion = func(*vk.GlobalFuncs) uint32 { return vk.MakeAPIVersion(1, 3, 0) }
+			properties := hooks.deviceProperties
+			hooks.deviceProperties = func(
+				functions *vk.InstanceFuncs, physical vk.PhysicalDevice,
+			) vk.PhysicalDeviceProperties {
+				reported := properties(functions, physical)
+				reported.APIVersion = test.deviceVersion
+				return reported
+			}
+			hooks.subgroupProperties = func(
+				*vk.InstanceFuncs, vk.PhysicalDevice,
+			) (vk.PhysicalDeviceSubgroupProperties, bool) {
+				return vk.PhysicalDeviceSubgroupProperties{SubgroupSize: 16}, true
+			}
+			hooks.subgroupSizeControl = func(
+				*vk.InstanceFuncs, vk.PhysicalDevice,
+			) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool) {
+				return vk.PhysicalDeviceSubgroupSizeControlProperties{
+					MinSubgroupSize:            4,
+					MaxSubgroupSize:            32,
+					RequiredSubgroupSizeStages: test.sizeStages,
+				}, true
+			}
+			hooks.subgroupSizeControlFeatures = func(
+				*vk.InstanceFuncs, vk.PhysicalDevice,
+			) (vk.PhysicalDeviceSubgroupSizeControlFeatures, bool) {
+				features := vk.PhysicalDeviceSubgroupSizeControlFeatures{}
+				if test.fullSubgroups {
+					features.ComputeFullSubgroups = 1
+				}
+				if test.sizeControl {
+					features.SubgroupSizeControl = 1
+				}
+				return features, test.queryReports
+			}
+
+			device, err := openWithHooks(hooks)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer device.Close()
+			limits := device.Info().Limits
+			if limits.FullSubgroupsSupported != test.wantFullSubgroups {
+				t.Fatalf("FullSubgroupsSupported = %v, want %v",
+					limits.FullSubgroupsSupported, test.wantFullSubgroups)
+			}
+			if limits.RequiredSubgroupSizeSupported != test.wantRequiredSize {
+				t.Fatalf("RequiredSubgroupSizeSupported = %v, want %v",
+					limits.RequiredSubgroupSizeSupported, test.wantRequiredSize)
+			}
+			if limits.FullSubgroupsSupported != device.state.fullSubgroups {
+				t.Fatal("reported full subgroup support disagrees with the enabled feature")
 			}
 		})
 	}
@@ -448,10 +557,12 @@ func TestDeviceReportsSubgroupLimitsDirectVulkan(t *testing.T) {
 	if limits.SubgroupOperations&SubgroupBasic == 0 {
 		t.Fatalf("subgroup operations = %#x, want at least basic support", limits.SubgroupOperations)
 	}
-	t.Logf("adapter %q Vulkan %d.%d subgroup size %d (%d to %d) operations %#x",
+	t.Logf("adapter %q Vulkan %d.%d subgroup size %d (%d to %d) operations %#x"+
+		" full subgroups %v required size %v",
 		device.Info().AdapterName,
 		vk.APIVersionMajor(device.Info().APIVersion), vk.APIVersionMinor(device.Info().APIVersion),
-		limits.SubgroupSize, limits.MinSubgroupSize, limits.MaxSubgroupSize, limits.SubgroupOperations)
+		limits.SubgroupSize, limits.MinSubgroupSize, limits.MaxSubgroupSize, limits.SubgroupOperations,
+		limits.FullSubgroupsSupported, limits.RequiredSubgroupSizeSupported)
 }
 
 func TestZeroDeviceIsClosedAndSafe(t *testing.T) {
