@@ -750,10 +750,10 @@ func TestRecorderWaitFailureRetainsResourcesUntilDeviceCleanup(t *testing.T) {
 	device.state.hooks.destroyDevice = func(*vk.DeviceFuncs, vk.Device) { destroyedDevices++ }
 
 	recorder := &Recorder{
-		device:  device,
-		pool:    vk.CommandPool(7),
-		command: vk.CommandBuffer(9),
-		state:   recorderRecording,
+		device:   device,
+		commands: &commandResource{pool: vk.CommandPool(7), command: vk.CommandBuffer(9)},
+		command:  vk.CommandBuffer(9),
+		state:    recorderRecording,
 	}
 	recorder.childID, err = device.addChild(recorder)
 	if err != nil {
@@ -1172,10 +1172,10 @@ func TestRecorderAbortStateIsIdempotent(t *testing.T) {
 		destroyed++
 	}
 	recorder := &Recorder{
-		device:  device,
-		pool:    1,
-		command: 2,
-		state:   recorderRecording,
+		device:   device,
+		commands: &commandResource{pool: 1, command: 2},
+		command:  2,
+		state:    recorderRecording,
 	}
 	if err := recorder.Abort(); err != nil {
 		t.Fatalf("Abort: %v", err)
@@ -1183,8 +1183,11 @@ func TestRecorderAbortStateIsIdempotent(t *testing.T) {
 	if err := recorder.Abort(); err != nil {
 		t.Fatalf("second Abort: %v", err)
 	}
-	if destroyed != 1 {
-		t.Fatalf("command pool destructions = %d, want 1", destroyed)
+	if destroyed != 0 {
+		t.Fatalf("command pool destructions = %d, want 0 while the aborted resource is idle", destroyed)
+	}
+	if commands, _ := idleCommandResourceCounts(device); commands != 1 {
+		t.Fatalf("idle command resources = %d, want 1", commands)
 	}
 	if err := recorder.Barrier(); err == nil {
 		t.Fatal("Barrier after Abort succeeded")
@@ -1194,5 +1197,9 @@ func TestRecorderAbortStateIsIdempotent(t *testing.T) {
 	}
 	if err := recorder.SubmitAndWait(); err == nil {
 		t.Fatal("SubmitAndWait after Abort succeeded")
+	}
+	device.drainCommandResources(device.state)
+	if destroyed != 1 {
+		t.Fatalf("command pool destructions after drain = %d, want 1", destroyed)
 	}
 }

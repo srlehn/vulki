@@ -136,6 +136,11 @@ Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
 overlapping write remains ordered.
 
+Command pools, command buffers, and submission fences are leased exclusively
+from bounded device-owned idle pools. Recorders, blocking dispatches, uploads,
+and downloads reuse them only after completion and required resets succeed;
+failed or ambiguous submission resources are never returned to idle reuse.
+
 `KernelOptions.RequireFullSubgroups` asks for fully populated subgroups, which
 makes deriving a subgroup index from the local invocation index valid. It needs
 a Vulkan 1.3 device supporting `computeFullSubgroups`, fails with an error

@@ -1,6 +1,7 @@
 package vulki
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -25,6 +26,13 @@ const (
 	recorderDiscardTransfers
 )
 
+type recorderCommandDisposition uint8
+
+const (
+	recorderRecycleCommands recorderCommandDisposition = iota + 1
+	recorderDiscardCommands
+)
+
 // Recorder batches buffer updates, barriers, and dispatches into one queue
 // submission. A Recorder is not safe for concurrent method calls. Separate
 // recorders may submit concurrently when their buffer access is compatible.
@@ -32,7 +40,7 @@ type Recorder struct {
 	mu          sync.Mutex
 	device      *Device
 	childID     uint64
-	pool        vk.CommandPool
+	commands    *commandResource
 	command     vk.CommandBuffer
 	state       recorderState
 	buffers     []*Buffer
@@ -61,38 +69,31 @@ func (d *Device) NewRecorder() (*Recorder, error) {
 	}
 	defer d.endOperation()
 
-	poolInfo := vk.CommandPoolCreateInfo{
-		SType:            vk.StructureTypeCommandPoolCreateInfo,
-		QueueFamilyIndex: state.queueFamily,
-	}
-	pool, err := state.ops.createCommandPool(state.deviceFns, state.device, &poolInfo)
+	commands, err := d.acquireCommandResource(state)
 	if err != nil {
-		return nil, fmt.Errorf("vulki: create recorder command pool: %w", err)
+		return nil, fmt.Errorf("vulki: acquire recorder command resources: %w", err)
 	}
-	recorder := &Recorder{device: d, pool: pool, state: recorderRecording}
-	allocation := vk.CommandBufferAllocateInfo{
-		SType:              vk.StructureTypeCommandBufferAllocateInfo,
-		CommandPool:        pool,
-		Level:              vk.CommandBufferLevelPrimary,
-		CommandBufferCount: 1,
+	recorder := &Recorder{
+		device:   d,
+		commands: commands,
+		command:  commands.command,
+		state:    recorderRecording,
 	}
-	commands, err := state.ops.allocateCommandBuffers(state.deviceFns, state.device, &allocation)
-	if err != nil {
-		recorder.closeNative(state, recorderDiscardTransfers)
-		return nil, fmt.Errorf("vulki: allocate recorder command buffer: %w", err)
-	}
-	recorder.command = commands[0]
 	begin := vk.CommandBufferBeginInfo{
 		SType: vk.StructureTypeCommandBufferBeginInfo,
 		Flags: vk.CommandBufferUsageOneTimeSubmitBit,
 	}
 	if err := state.ops.beginCommandBuffer(state.deviceFns, recorder.command, &begin); err != nil {
-		recorder.closeNative(state, recorderDiscardTransfers)
+		d.discardCommandResource(state, commands)
+		recorder.commands = nil
+		recorder.command = 0
 		return nil, fmt.Errorf("vulki: begin recorder command buffer: %w", err)
 	}
 	recorder.childID, err = d.addChild(recorder)
 	if err != nil {
-		recorder.closeNative(state, recorderDiscardTransfers)
+		d.discardCommandResource(state, commands)
+		recorder.commands = nil
+		recorder.command = 0
 		return nil, err
 	}
 	return recorder, nil
@@ -709,9 +710,14 @@ func (r *Recorder) completeSubmitted(state *deviceState) error {
 		return nil
 	}
 	r.resolveTimestamps(state)
-	err := r.readDownloads(state)
-	r.finish(state, recorderSubmitted, recorderRecycleTransfers)
-	return err
+	readErr := r.readDownloads(state)
+	finishErr := r.finish(
+		state,
+		recorderSubmitted,
+		recorderRecycleCommands,
+		recorderRecycleTransfers,
+	)
+	return errors.Join(readErr, finishErr)
 }
 
 // Abort discards an unsubmitted recording and releases its resources.
@@ -755,11 +761,23 @@ func (r *Recorder) abort(fromDevice bool) error {
 		defer r.device.endOperation()
 	}
 	if r.state == recorderCompletionUnknown {
-		r.finish(state, recorderSubmitted, recorderDiscardTransfers)
-	} else {
-		r.finish(state, recorderAborted, recorderRecycleTransfers)
+		return r.finish(
+			state,
+			recorderSubmitted,
+			recorderDiscardCommands,
+			recorderDiscardTransfers,
+		)
 	}
-	return nil
+	commandDisposition := recorderRecycleCommands
+	if fromDevice {
+		commandDisposition = recorderDiscardCommands
+	}
+	return r.finish(
+		state,
+		recorderAborted,
+		commandDisposition,
+		recorderRecycleTransfers,
+	)
 }
 
 func (r *Recorder) requireRecording() error {
@@ -785,26 +803,42 @@ func (r *Recorder) retainBindingSet(set *BindingSet) {
 	r.bindingSets = append(r.bindingSets, set)
 }
 
-func (r *Recorder) finish(state *deviceState, final recorderState, disposition recorderTransferDisposition) {
-	r.closeNative(state, disposition)
+func (r *Recorder) finish(
+	state *deviceState,
+	final recorderState,
+	commandDisposition recorderCommandDisposition,
+	transferDisposition recorderTransferDisposition,
+) error {
+	err := r.closeNative(state, commandDisposition, transferDisposition)
 	r.releaseReferences()
 	r.state = final
 	r.device.removeChild(r.childID)
+	return err
 }
 
-func (r *Recorder) closeNative(state *deviceState, disposition recorderTransferDisposition) {
+func (r *Recorder) closeNative(
+	state *deviceState,
+	commandDisposition recorderCommandDisposition,
+	transferDisposition recorderTransferDisposition,
+) error {
 	if r.tsPool != 0 {
 		state.ops.destroyQueryPool(state.deviceFns, state.device, r.tsPool)
 		r.tsPool = 0
 	}
-	if r.pool != 0 {
-		state.ops.destroyCommandPool(state.deviceFns, state.device, r.pool)
-		r.pool = 0
+	var commandErr error
+	if r.commands != nil {
+		commands := r.commands
+		r.commands = nil
 		r.command = 0
+		if commandDisposition == recorderRecycleCommands {
+			commandErr = r.device.recycleCommandResource(state, commands)
+		} else {
+			r.device.discardCommandResource(state, commands)
+		}
 	}
 	for index := len(r.transfers) - 1; index >= 0; index-- {
 		transfer := r.transfers[index]
-		if disposition == recorderRecycleTransfers && transfer.reusable {
+		if transferDisposition == recorderRecycleTransfers && transfer.reusable {
 			r.device.releaseTransfer(state, transfer.resource)
 		} else {
 			r.device.discardTransfer(state, transfer.resource)
@@ -813,6 +847,7 @@ func (r *Recorder) closeNative(state *deviceState, disposition recorderTransferD
 	}
 	r.transfers = nil
 	r.resources = nil
+	return commandErr
 }
 
 func (r *Recorder) readDownloads(state *deviceState) error {

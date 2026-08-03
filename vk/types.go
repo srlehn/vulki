@@ -257,6 +257,11 @@ const (
 	CommandBufferLevelPrimary CommandBufferLevel = 0
 )
 
+// Command pool creation flags.
+const (
+	CommandPoolCreateResetCommandBufferBit uint32 = 0x00000002
+)
+
 // CommandBufferUsageFlags describes command buffer recording usage.
 type CommandBufferUsageFlags uint32
 

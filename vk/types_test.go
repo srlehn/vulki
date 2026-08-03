@@ -39,6 +39,12 @@ func TestUniformBufferFlagValues(t *testing.T) {
 	}
 }
 
+func TestCommandPoolResetFlagValue(t *testing.T) {
+	if got, want := CommandPoolCreateResetCommandBufferBit, uint32(0x00000002); got != want {
+		t.Fatalf("CommandPoolCreateResetCommandBufferBit = %#x, want %#x", got, want)
+	}
+}
+
 func TestSubgroupStructureTypeValues(t *testing.T) {
 	// A wrong sType is silently ignored by the driver, which then leaves the
 	// chained structure zeroed, so pin the values from the Vulkan headers.

@@ -190,7 +190,7 @@ type Submission struct {
 	mu          sync.Mutex
 	device      *Device
 	childID     uint64
-	fence       vk.Fence
+	fence       *fenceResource
 	reservation *submissionReservation
 	recorders   []*Recorder
 	state       submissionState
@@ -242,22 +242,36 @@ func (d *Device) Submit(recorders ...*Recorder) (*Submission, error) {
 				recorder.tsLabels[len(recorder.tsLabels)-1])
 		}
 	}
-	abortAll := func() {
+	abortAll := func(commandDisposition recorderCommandDisposition) error {
+		var abortErrors []error
 		for _, recorder := range recorders {
-			recorder.finish(state, recorderAborted, recorderRecycleTransfers)
+			if err := recorder.finish(
+				state,
+				recorderAborted,
+				commandDisposition,
+				recorderRecycleTransfers,
+			); err != nil {
+				abortErrors = append(abortErrors, err)
+			}
 		}
+		return errors.Join(abortErrors...)
 	}
 	for _, recorder := range recorders {
 		if err := state.ops.endCommandBuffer(state.deviceFns, recorder.command); err != nil {
-			abortAll()
-			return nil, fmt.Errorf("vulki: end recorder command buffer: %w", err)
+			abortErr := abortAll(recorderRecycleCommands)
+			return nil, errors.Join(
+				fmt.Errorf("vulki: end recorder command buffer: %w", err),
+				abortErr,
+			)
 		}
 	}
-	fenceInfo := vk.FenceCreateInfo{SType: vk.StructureTypeFenceCreateInfo}
-	fence, err := state.ops.createFence(state.deviceFns, state.device, &fenceInfo)
+	fence, err := d.acquireFenceResource(state)
 	if err != nil {
-		abortAll()
-		return nil, fmt.Errorf("vulki: create submission fence: %w", err)
+		abortErr := abortAll(recorderRecycleCommands)
+		return nil, errors.Join(
+			fmt.Errorf("vulki: acquire submission fence: %w", err),
+			abortErr,
+		)
 	}
 	var merged submissionResources
 	for _, recorder := range recorders {
@@ -265,9 +279,12 @@ func (d *Device) Submit(recorders ...*Recorder) (*Submission, error) {
 	}
 	reservation, err := d.acquireSubmission(merged)
 	if err != nil {
-		state.ops.destroyFence(state.deviceFns, state.device, fence)
-		abortAll()
-		return nil, fmt.Errorf("vulki: reserve submission resources: %w", err)
+		d.releaseUnusedFenceResource(state, fence)
+		abortErr := abortAll(recorderRecycleCommands)
+		return nil, errors.Join(
+			fmt.Errorf("vulki: reserve submission resources: %w", err),
+			abortErr,
+		)
 	}
 	commands := make([]vk.CommandBuffer, len(recorders))
 	for index, recorder := range recorders {
@@ -278,11 +295,14 @@ func (d *Device) Submit(recorders ...*Recorder) (*Submission, error) {
 		CommandBufferCount: uint32(len(commands)),
 		PCommandBuffers:    &commands[0],
 	}
-	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, fence); err != nil {
+	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, fence.fence); err != nil {
 		d.releaseSubmission(reservation)
-		state.ops.destroyFence(state.deviceFns, state.device, fence)
-		abortAll()
-		return nil, fmt.Errorf("vulki: submit recorders: %w", err)
+		d.discardFenceResource(state, fence)
+		abortErr := abortAll(recorderDiscardCommands)
+		return nil, errors.Join(
+			fmt.Errorf("vulki: submit recorders: %w", err),
+			abortErr,
+		)
 	}
 	for _, recorder := range recorders {
 		recorder.state = recorderCompletionUnknown
@@ -342,7 +362,13 @@ func (s *Submission) observe(block bool) (bool, error) {
 	if block {
 		timeout = ^uint64(0)
 	}
-	err = state.ops.waitForFences(state.deviceFns, state.device, []vk.Fence{s.fence}, true, timeout)
+	err = state.ops.waitForFences(
+		state.deviceFns,
+		state.device,
+		[]vk.Fence{s.fence.fence},
+		true,
+		timeout,
+	)
 	if err != nil {
 		var vkErr *vk.Error
 		if !block && errors.As(err, &vkErr) &&
@@ -357,19 +383,21 @@ func (s *Submission) observe(block bool) (bool, error) {
 	}
 	s.device.releaseSubmission(s.reservation)
 	s.reservation = nil
-	var firstErr error
+	var completionErrors []error
 	for _, recorder := range s.recorders {
-		if err := recorder.completeSubmitted(state); err != nil && firstErr == nil {
-			firstErr = err
+		if err := recorder.completeSubmitted(state); err != nil {
+			completionErrors = append(completionErrors, err)
 		}
 	}
 	s.recorders = nil
-	state.ops.destroyFence(state.deviceFns, state.device, s.fence)
-	s.fence = 0
+	if err := s.device.recycleFenceResource(state, s.fence); err != nil {
+		completionErrors = append(completionErrors, err)
+	}
+	s.fence = nil
 	s.state = submissionDone
-	s.result = firstErr
+	s.result = errors.Join(completionErrors...)
 	s.device.removeChild(s.childID)
-	return true, firstErr
+	return true, s.result
 }
 
 func (s *Submission) closeFromDevice() error {
@@ -389,9 +417,9 @@ func (s *Submission) closeFromDevice() error {
 	}
 	s.device.releaseSubmission(s.reservation)
 	s.reservation = nil
-	if s.fence != 0 {
-		state.ops.destroyFence(state.deviceFns, state.device, s.fence)
-		s.fence = 0
+	if s.fence != nil {
+		s.device.discardFenceResource(state, s.fence)
+		s.fence = nil
 	}
 	if s.state == submissionPending {
 		s.result = fmt.Errorf("vulki: device closed before submission completion was observed")
@@ -403,8 +431,8 @@ func (s *Submission) closeFromDevice() error {
 
 type transientSubmission struct {
 	device      *Device
-	pool        vk.CommandPool
-	fence       vk.Fence
+	commands    *commandResource
+	fence       *fenceResource
 	reservation *submissionReservation
 	buffer      *Buffer
 	bindings    *BindingSet
@@ -437,13 +465,13 @@ func (submission *transientSubmission) cleanup(state *deviceState) {
 	if submission == nil {
 		return
 	}
-	if submission.fence != 0 {
-		state.ops.destroyFence(state.deviceFns, state.device, submission.fence)
-		submission.fence = 0
+	if submission.fence != nil {
+		submission.device.discardFenceResource(state, submission.fence)
+		submission.fence = nil
 	}
-	if submission.pool != 0 {
-		state.ops.destroyCommandPool(state.deviceFns, state.device, submission.pool)
-		submission.pool = 0
+	if submission.commands != nil {
+		submission.device.discardCommandResource(state, submission.commands)
+		submission.commands = nil
 	}
 	submission.device.releaseSubmission(submission.reservation)
 	submission.reservation = nil

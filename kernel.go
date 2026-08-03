@@ -1,6 +1,7 @@
 package vulki
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"syscall"
@@ -485,22 +486,15 @@ func (d *Device) DispatchAndWait(kernel *Kernel, bindings *BindingSet, groups Wo
 		}
 	}()
 
-	poolInfo := vk.CommandPoolCreateInfo{SType: vk.StructureTypeCommandPoolCreateInfo, QueueFamilyIndex: state.queueFamily}
-	submission.pool, err = state.ops.createCommandPool(state.deviceFns, state.device, &poolInfo)
+	submission.commands, err = d.acquireCommandResource(state)
 	if err != nil {
-		return fmt.Errorf("vulki: create dispatch command pool: %w", err)
+		return fmt.Errorf("vulki: acquire dispatch command resources: %w", err)
 	}
-	allocation := vk.CommandBufferAllocateInfo{
-		SType: vk.StructureTypeCommandBufferAllocateInfo, CommandPool: submission.pool,
-		Level: vk.CommandBufferLevelPrimary, CommandBufferCount: 1,
-	}
-	commands, err := state.ops.allocateCommandBuffers(state.deviceFns, state.device, &allocation)
-	if err != nil {
-		return fmt.Errorf("vulki: allocate dispatch command buffer: %w", err)
-	}
-	command := commands[0]
+	command := submission.commands.command
 	begin := vk.CommandBufferBeginInfo{SType: vk.StructureTypeCommandBufferBeginInfo, Flags: vk.CommandBufferUsageOneTimeSubmitBit}
 	if err := state.ops.beginCommandBuffer(state.deviceFns, command, &begin); err != nil {
+		d.discardCommandResource(state, submission.commands)
+		submission.commands = nil
 		return fmt.Errorf("vulki: begin dispatch command buffer: %w", err)
 	}
 	barriers := make([]vk.BufferMemoryBarrier, len(handles))
@@ -526,25 +520,32 @@ func (d *Device) DispatchAndWait(kernel *Kernel, bindings *BindingSet, groups Wo
 	)
 	state.kernelOps.dispatch(state.deviceFns, command, groups.X, groups.Y, groups.Z)
 	if err := state.ops.endCommandBuffer(state.deviceFns, command); err != nil {
-		return fmt.Errorf("vulki: end dispatch command buffer: %w", err)
+		resetErr := d.recycleCommandResource(state, submission.commands)
+		submission.commands = nil
+		return errors.Join(fmt.Errorf("vulki: end dispatch command buffer: %w", err), resetErr)
 	}
-	fenceInfo := vk.FenceCreateInfo{SType: vk.StructureTypeFenceCreateInfo}
-	submission.fence, err = state.ops.createFence(state.deviceFns, state.device, &fenceInfo)
+	submission.fence, err = d.acquireFenceResource(state)
 	if err != nil {
-		return fmt.Errorf("vulki: create dispatch fence: %w", err)
+		resetErr := d.recycleCommandResource(state, submission.commands)
+		submission.commands = nil
+		return errors.Join(fmt.Errorf("vulki: acquire dispatch fence: %w", err), resetErr)
 	}
 	submission.reservation, err = d.acquireSubmission(resources)
 	if err != nil {
-		return fmt.Errorf("vulki: reserve dispatch resources: %w", err)
+		d.releaseUnusedFenceResource(state, submission.fence)
+		submission.fence = nil
+		resetErr := d.recycleCommandResource(state, submission.commands)
+		submission.commands = nil
+		return errors.Join(fmt.Errorf("vulki: reserve dispatch resources: %w", err), resetErr)
 	}
 	submit := vk.SubmitInfo{SType: vk.StructureTypeSubmitInfo, CommandBufferCount: 1, PCommandBuffers: &command}
-	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, submission.fence); err != nil {
+	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, submission.fence.fence); err != nil {
 		return fmt.Errorf("vulki: submit dispatch: %w", err)
 	}
 	if err := state.ops.waitForFences(
 		state.deviceFns,
 		state.device,
-		[]vk.Fence{submission.fence},
+		[]vk.Fence{submission.fence.fence},
 		true,
 		^uint64(0),
 	); err != nil {
@@ -553,7 +554,13 @@ func (d *Device) DispatchAndWait(kernel *Kernel, bindings *BindingSet, groups Wo
 		cleanupSubmission = false
 		return fmt.Errorf("vulki: wait for dispatch: %w", err)
 	}
-	return nil
+	d.releaseSubmission(submission.reservation)
+	submission.reservation = nil
+	commandErr := d.recycleCommandResource(state, submission.commands)
+	submission.commands = nil
+	fenceErr := d.recycleFenceResource(state, submission.fence)
+	submission.fence = nil
+	return errors.Join(commandErr, fenceErr)
 }
 
 // Close releases the binding set. Repeated calls return nil.

@@ -341,6 +341,9 @@ func fakeBufferDevice(failure string) (*Device, *[]string, *int) {
 	events := new([]string)
 	createCount := new(int)
 	nextMemory := 0
+	nextCommandPool := vk.CommandPool(100)
+	nextCommandBuffer := vk.CommandBuffer(200)
+	nextFence := vk.Fence(300)
 	allocationCount := 0
 	transferBuffers := make(map[vk.Buffer]bool)
 	bufferSizes := make(map[vk.Buffer]uint64)
@@ -388,6 +391,26 @@ func fakeBufferDevice(failure string) (*Device, *[]string, *int) {
 			}
 			return nil
 		},
+		createCommandPool: func(*vk.DeviceFuncs, vk.Device, *vk.CommandPoolCreateInfo) (vk.CommandPool, error) {
+			nextCommandPool++
+			return nextCommandPool, nil
+		},
+		destroyCommandPool: func(*vk.DeviceFuncs, vk.Device, vk.CommandPool) {},
+		allocateCommandBuffers: func(*vk.DeviceFuncs, vk.Device, *vk.CommandBufferAllocateInfo) ([]vk.CommandBuffer, error) {
+			nextCommandBuffer++
+			return []vk.CommandBuffer{nextCommandBuffer}, nil
+		},
+		beginCommandBuffer: func(*vk.DeviceFuncs, vk.CommandBuffer, *vk.CommandBufferBeginInfo) error { return nil },
+		endCommandBuffer:   func(*vk.DeviceFuncs, vk.CommandBuffer) error { return nil },
+		createFence: func(*vk.DeviceFuncs, vk.Device, *vk.FenceCreateInfo) (vk.Fence, error) {
+			nextFence++
+			return nextFence, nil
+		},
+		destroyFence:       func(*vk.DeviceFuncs, vk.Device, vk.Fence) {},
+		resetFences:        func(*vk.DeviceFuncs, vk.Device, []vk.Fence) error { return nil },
+		resetCommandBuffer: func(*vk.DeviceFuncs, vk.CommandBuffer, vk.CommandBufferResetFlags) error { return nil },
+		queueSubmit:        func(*vk.DeviceFuncs, vk.Queue, []vk.SubmitInfo, vk.Fence) error { return nil },
+		waitForFences:      func(*vk.DeviceFuncs, vk.Device, []vk.Fence, bool, uint64) error { return nil },
 	}
 	state := &deviceState{
 		device: vk.Device(1),

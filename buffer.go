@@ -1,6 +1,7 @@
 package vulki
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -42,6 +43,8 @@ type deviceOps struct {
 	endCommandBuffer             func(*vk.DeviceFuncs, vk.CommandBuffer) error
 	createFence                  func(*vk.DeviceFuncs, vk.Device, *vk.FenceCreateInfo) (vk.Fence, error)
 	destroyFence                 func(*vk.DeviceFuncs, vk.Device, vk.Fence)
+	resetFences                  func(*vk.DeviceFuncs, vk.Device, []vk.Fence) error
+	resetCommandBuffer           func(*vk.DeviceFuncs, vk.CommandBuffer, vk.CommandBufferResetFlags) error
 	queueSubmit                  func(*vk.DeviceFuncs, vk.Queue, []vk.SubmitInfo, vk.Fence) error
 	waitForFences                func(*vk.DeviceFuncs, vk.Device, []vk.Fence, bool, uint64) error
 	updateBuffer                 func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, []byte) error
@@ -112,6 +115,12 @@ var directDeviceOps = deviceOps{
 	},
 	destroyFence: func(functions *vk.DeviceFuncs, device vk.Device, fence vk.Fence) {
 		functions.DestroyFence(device, fence)
+	},
+	resetFences: func(functions *vk.DeviceFuncs, device vk.Device, fences []vk.Fence) error {
+		return functions.ResetFences(device, fences)
+	},
+	resetCommandBuffer: func(functions *vk.DeviceFuncs, command vk.CommandBuffer, flags vk.CommandBufferResetFlags) error {
+		return functions.ResetCommandBuffer(command, flags)
 	},
 	queueSubmit: func(functions *vk.DeviceFuncs, queue vk.Queue, submits []vk.SubmitInfo, fence vk.Fence) error {
 		return functions.QueueSubmit(queue, submits, fence)
@@ -458,37 +467,18 @@ func (d *Device) copyBufferAndWait(
 	sourceStage, destinationStage vk.PipelineStageFlags,
 	barrier vk.BufferMemoryBarrier,
 ) error {
-	poolInfo := vk.CommandPoolCreateInfo{
-		SType:            vk.StructureTypeCommandPoolCreateInfo,
-		QueueFamilyIndex: state.queueFamily,
-	}
-	pool, err := state.ops.createCommandPool(state.deviceFns, state.device, &poolInfo)
+	commands, err := d.acquireCommandResource(state)
 	if err != nil {
-		return err
+		return fmt.Errorf("acquire transfer command resources: %w", err)
 	}
-	defer func() {
-		if pool != 0 {
-			state.ops.destroyCommandPool(state.deviceFns, state.device, pool)
-		}
-	}()
-
-	allocation := vk.CommandBufferAllocateInfo{
-		SType:              vk.StructureTypeCommandBufferAllocateInfo,
-		CommandPool:        pool,
-		Level:              vk.CommandBufferLevelPrimary,
-		CommandBufferCount: 1,
-	}
-	commands, err := state.ops.allocateCommandBuffers(state.deviceFns, state.device, &allocation)
-	if err != nil {
-		return err
-	}
-	command := commands[0]
+	command := commands.command
 	begin := vk.CommandBufferBeginInfo{
 		SType: vk.StructureTypeCommandBufferBeginInfo,
 		Flags: vk.CommandBufferUsageOneTimeSubmitBit,
 	}
 	if err := state.ops.beginCommandBuffer(state.deviceFns, command, &begin); err != nil {
-		return err
+		d.discardCommandResource(state, commands)
+		return fmt.Errorf("begin transfer command buffer: %w", err)
 	}
 	state.ops.bufferBarriers(
 		state.deviceFns,
@@ -503,37 +493,34 @@ func (d *Device) copyBufferAndWait(
 		Size:      size,
 	}})
 	if err := state.ops.endCommandBuffer(state.deviceFns, command); err != nil {
-		return err
+		resetErr := d.recycleCommandResource(state, commands)
+		return errors.Join(err, resetErr)
 	}
 
-	fenceInfo := vk.FenceCreateInfo{SType: vk.StructureTypeFenceCreateInfo}
-	fence, err := state.ops.createFence(state.deviceFns, state.device, &fenceInfo)
+	fence, err := d.acquireFenceResource(state)
 	if err != nil {
-		return err
+		resetErr := d.recycleCommandResource(state, commands)
+		return errors.Join(err, resetErr)
 	}
-	defer func() {
-		if fence != 0 {
-			state.ops.destroyFence(state.deviceFns, state.device, fence)
-		}
-	}()
 	submit := vk.SubmitInfo{
 		SType:              vk.StructureTypeSubmitInfo,
 		CommandBufferCount: 1,
 		PCommandBuffers:    &command,
 	}
 
-	submission := &transientSubmission{device: d, pool: pool, fence: fence}
-	pool = 0
-	fence = 0
+	submission := &transientSubmission{device: d, commands: commands, fence: fence}
 	submission.retainBufferLocked(trackedBuffer)
 	resources := submissionResources{{buffer: trackedBuffer, access: access}}
 	submission.reservation, err = d.acquireSubmission(resources)
 	if err != nil {
 		submission.releaseBufferLocked(trackedBuffer)
-		submission.cleanup(state)
-		return err
+		d.releaseUnusedFenceResource(state, submission.fence)
+		submission.fence = nil
+		resetErr := d.recycleCommandResource(state, submission.commands)
+		submission.commands = nil
+		return errors.Join(err, resetErr)
 	}
-	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, submission.fence); err != nil {
+	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, submission.fence.fence); err != nil {
 		submission.releaseBufferLocked(trackedBuffer)
 		submission.cleanup(state)
 		return err
@@ -541,7 +528,7 @@ func (d *Device) copyBufferAndWait(
 	if err := state.ops.waitForFences(
 		state.deviceFns,
 		state.device,
-		[]vk.Fence{submission.fence},
+		[]vk.Fence{submission.fence.fence},
 		true,
 		^uint64(0),
 	); err != nil {
@@ -550,8 +537,13 @@ func (d *Device) copyBufferAndWait(
 		return err
 	}
 	submission.releaseBufferLocked(trackedBuffer)
-	submission.cleanup(state)
-	return nil
+	d.releaseSubmission(submission.reservation)
+	submission.reservation = nil
+	commandErr := d.recycleCommandResource(state, submission.commands)
+	submission.commands = nil
+	fenceErr := d.recycleFenceResource(state, submission.fence)
+	submission.fence = nil
+	return errors.Join(commandErr, fenceErr)
 }
 
 func findMemoryType(properties vk.PhysicalDeviceMemoryProperties, typeBits uint32, required vk.MemoryPropertyFlags) (uint32, error) {

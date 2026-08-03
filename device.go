@@ -19,6 +19,7 @@ type Device struct {
 	queueMu                     sync.Mutex
 	submissionMu                sync.Mutex
 	transferMu                  sync.Mutex
+	commandResourceMu           sync.Mutex
 	submissionCond              *sync.Cond
 	state                       *deviceState
 	info                        DeviceInfo
@@ -28,6 +29,8 @@ type Device struct {
 	unknownTransientSubmissions []*transientSubmission
 	submissionErr               error
 	idleTransfers               [transferDirectionCount][]*transferResource
+	idleCommandResources        []*commandResource
+	idleFenceResources          []*fenceResource
 	nextChild                   uint64
 	idleTransferBytes           uint64
 	closing                     bool
@@ -538,6 +541,7 @@ func (d *Device) Close() error {
 		}
 	}
 	if state != nil {
+		d.drainCommandResources(state)
 		d.drainTransferPool(state)
 		state.release()
 	}

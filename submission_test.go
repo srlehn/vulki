@@ -629,8 +629,11 @@ func TestSubmissionPollObservesCompletionWithoutBlocking(t *testing.T) {
 	if recorder.state != recorderSubmitted {
 		t.Fatalf("recorder state = %d, want submitted", recorder.state)
 	}
-	if destroyedFences != 1 {
-		t.Fatalf("destroyed fences = %d, want 1", destroyedFences)
+	if destroyedFences != 0 {
+		t.Fatalf("destroyed fences = %d, want 0 while the reusable fence is idle", destroyedFences)
+	}
+	if _, fences := idleCommandResourceCounts(device); fences != 1 {
+		t.Fatalf("idle fences after completion = %d, want 1", fences)
 	}
 	if got := idleTransferCountForTest(device); got != 2 {
 		t.Fatalf("idle transfers after completion = %d, want 2", got)
