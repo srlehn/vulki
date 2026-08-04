@@ -7,23 +7,29 @@ import (
 	"github.com/srlehn/vulki/vk"
 )
 
-type transferDirection uint8
+// TransferDirection selects which side of a host-visible staging transfer a
+// resource serves. Upload and download staging use different buffer usage and
+// different memory-type preferences, so they are pooled separately.
+type TransferDirection uint8
 
 const (
-	transferUpload transferDirection = iota
-	transferDownload
+	// TransferUpload stages host memory for copies into a device buffer.
+	TransferUpload TransferDirection = iota
+	// TransferDownload stages device memory for copies back to the host.
+	TransferDownload
 	transferDirectionCount
 )
 
-func (direction transferDirection) valid() bool {
+func (direction TransferDirection) valid() bool {
 	return direction < transferDirectionCount
 }
 
-func (direction transferDirection) String() string {
+// String names the direction for error messages.
+func (direction TransferDirection) String() string {
 	switch direction {
-	case transferUpload:
+	case TransferUpload:
 		return "upload"
-	case transferDownload:
+	case TransferDownload:
 		return "download"
 	default:
 		return fmt.Sprintf("transfer direction %d", direction)
@@ -33,13 +39,19 @@ func (direction transferDirection) String() string {
 // transferResource is exclusively owned by a Buffer, an active Recorder, or
 // the device's matching-direction idle pool. It must not return to the pool
 // while submitted commands may still reference it.
+//
+// A reserved resource was created by Device.ReserveTransfer. It is retained
+// by the idle pool regardless of the ordinary retention bounds and is not
+// counted against them, so an explicit reservation neither evicts nor blocks
+// ordinary pooling.
 type transferResource struct {
 	buffer         vk.Buffer
 	memory         vk.DeviceMemory
 	capacity       uint64
 	allocationSize uint64
 	properties     vk.MemoryPropertyFlags
-	direction      transferDirection
+	direction      TransferDirection
+	reserved       bool
 }
 
 func (resource *transferResource) retainedSize() uint64 {
@@ -52,12 +64,12 @@ func (resource *transferResource) retainedSize() uint64 {
 	return resource.capacity
 }
 
-func createTransferResource(state *deviceState, direction transferDirection, size uint64) (*transferResource, error) {
+func createTransferResource(state *deviceState, direction TransferDirection, size uint64) (*transferResource, error) {
 	if state == nil || !direction.valid() || size == 0 {
 		return nil, fmt.Errorf("vulki: invalid %s transfer resource request", direction)
 	}
 	usage := vk.BufferUsageTransferSrcBit
-	if direction == transferDownload {
+	if direction == TransferDownload {
 		usage = vk.BufferUsageTransferDstBit
 	}
 	info := vk.BufferCreateInfo{
@@ -101,10 +113,51 @@ func createTransferResource(state *deviceState, direction transferDirection, siz
 	}, nil
 }
 
+// prewarmTransferMemory maps the whole staging allocation once and writes it,
+// so the first real transfer does not also pay for committing the mapping.
+// Without this a reservation would still leave part of the cost the caller
+// wanted to move off the critical path.
+//
+// Only host-coherent allocations are written. Writing host-noncoherent memory
+// would leave dirty host cache lines that no flush covers, which could later
+// be written back over device writes, and download staging may legitimately
+// select a noncoherent memory type.
+func prewarmTransferMemory(state *deviceState, resource *transferResource) error {
+	if state == nil || resource == nil || resource.allocationSize == 0 {
+		return fmt.Errorf("invalid transfer resource")
+	}
+	if resource.properties&vk.MemoryPropertyHostCoherentBit == 0 {
+		return nil
+	}
+	if resource.allocationSize > uint64(^uint(0)>>1) {
+		return fmt.Errorf(
+			"transfer allocation size %d exceeds the platform slice limit",
+			resource.allocationSize,
+		)
+	}
+	pointer, err := state.ops.mapMemory(
+		state.deviceFns,
+		state.device,
+		resource.memory,
+		0,
+		resource.allocationSize,
+	)
+	if err != nil {
+		return fmt.Errorf("map transfer memory: %w", err)
+	}
+	if pointer == nil {
+		state.ops.unmapMemory(state.deviceFns, state.device, resource.memory)
+		return fmt.Errorf("map transfer memory returned a nil pointer")
+	}
+	clear(unsafe.Slice((*byte)(pointer), int(resource.allocationSize)))
+	state.ops.unmapMemory(state.deviceFns, state.device, resource.memory)
+	return nil
+}
+
 func selectTransferMemoryType(
 	properties vk.PhysicalDeviceMemoryProperties,
 	typeBits uint32,
-	direction transferDirection,
+	direction TransferDirection,
 ) (uint32, vk.MemoryPropertyFlags, error) {
 	if !direction.valid() {
 		return 0, 0, fmt.Errorf("vulki: invalid transfer direction %d", direction)
@@ -136,14 +189,14 @@ func selectTransferMemoryType(
 	return bestIndex, properties.MemoryTypes[bestIndex].PropertyFlags, nil
 }
 
-func transferMemoryRank(flags vk.MemoryPropertyFlags, direction transferDirection) (int, bool) {
+func transferMemoryRank(flags vk.MemoryPropertyFlags, direction TransferDirection) (int, bool) {
 	if flags&vk.MemoryPropertyHostVisibleBit == 0 {
 		return 0, false
 	}
 	coherent := flags&vk.MemoryPropertyHostCoherentBit != 0
 	cached := flags&vk.MemoryPropertyHostCachedBit != 0
 	switch direction {
-	case transferUpload:
+	case TransferUpload:
 		if !coherent {
 			return 0, false
 		}
@@ -151,7 +204,7 @@ func transferMemoryRank(flags vk.MemoryPropertyFlags, direction transferDirectio
 			return 0, true
 		}
 		return 1, true
-	case transferDownload:
+	case TransferDownload:
 		switch {
 		case cached && coherent:
 			return 0, true
@@ -176,7 +229,7 @@ func readTransferMemory(
 	if len(destination) == 0 {
 		return nil
 	}
-	if state == nil || resource == nil || resource.direction != transferDownload {
+	if state == nil || resource == nil || resource.direction != TransferDownload {
 		return fmt.Errorf("invalid download transfer resource")
 	}
 	length := uint64(len(destination))

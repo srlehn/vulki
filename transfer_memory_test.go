@@ -24,7 +24,7 @@ func TestSelectTransferMemoryTypeRTXPreferences(t *testing.T) {
 			vk.MemoryPropertyHostCoherentBit
 	typeBits := uint32(1<<3 | 1<<4 | 1<<5)
 
-	uploadIndex, uploadFlags, err := selectTransferMemoryType(properties, typeBits, transferUpload)
+	uploadIndex, uploadFlags, err := selectTransferMemoryType(properties, typeBits, TransferUpload)
 	if err != nil {
 		t.Fatalf("select upload memory: %v", err)
 	}
@@ -33,7 +33,7 @@ func TestSelectTransferMemoryTypeRTXPreferences(t *testing.T) {
 			uploadIndex, uint32(uploadFlags), uint32(properties.MemoryTypes[3].PropertyFlags))
 	}
 
-	downloadIndex, downloadFlags, err := selectTransferMemoryType(properties, typeBits, transferDownload)
+	downloadIndex, downloadFlags, err := selectTransferMemoryType(properties, typeBits, TransferDownload)
 	if err != nil {
 		t.Fatalf("select download memory: %v", err)
 	}
@@ -49,35 +49,35 @@ func TestSelectTransferMemoryTypeFallbacks(t *testing.T) {
 	cached := vk.MemoryPropertyHostCachedBit
 	tests := []struct {
 		name      string
-		direction transferDirection
+		direction TransferDirection
 		flags     []vk.MemoryPropertyFlags
 		typeBits  uint32
 		wantIndex uint32
 	}{
 		{
 			name:      "cached noncoherent download",
-			direction: transferDownload,
+			direction: TransferDownload,
 			flags:     []vk.MemoryPropertyFlags{visible | coherent, visible | cached},
 			typeBits:  0b11,
 			wantIndex: 1,
 		},
 		{
 			name:      "coherent uncached download",
-			direction: transferDownload,
+			direction: TransferDownload,
 			flags:     []vk.MemoryPropertyFlags{visible | coherent, visible | cached | coherent},
 			typeBits:  0b01,
 			wantIndex: 0,
 		},
 		{
 			name:      "cached coherent upload fallback",
-			direction: transferUpload,
+			direction: TransferUpload,
 			flags:     []vk.MemoryPropertyFlags{visible | cached, visible | cached | coherent},
 			typeBits:  0b11,
 			wantIndex: 1,
 		},
 		{
 			name:      "lowest index wins a tie",
-			direction: transferDownload,
+			direction: TransferDownload,
 			flags:     []vk.MemoryPropertyFlags{visible | cached | coherent, visible | cached | coherent},
 			typeBits:  0b11,
 			wantIndex: 0,
@@ -110,7 +110,7 @@ func TestSelectTransferMemoryTypeRejectsIncompatibleTypes(t *testing.T) {
 			vk.MemoryPropertyHostCachedBit
 	properties.MemoryTypes[1].PropertyFlags = vk.MemoryPropertyDeviceLocalBit
 
-	_, _, err := selectTransferMemoryType(properties, 0b10, transferDownload)
+	_, _, err := selectTransferMemoryType(properties, 0b10, TransferDownload)
 	if err == nil {
 		t.Fatal("selected an incompatible memory type")
 	}
@@ -155,11 +155,11 @@ func TestCreateTransferResourceUsesDirectionSpecificPolicy(t *testing.T) {
 		},
 	}
 
-	upload, err := createTransferResource(state, transferUpload, 64)
+	upload, err := createTransferResource(state, TransferUpload, 64)
 	if err != nil {
 		t.Fatalf("create upload resource: %v", err)
 	}
-	download, err := createTransferResource(state, transferDownload, 64)
+	download, err := createTransferResource(state, TransferDownload, 64)
 	if err != nil {
 		t.Fatalf("create download resource: %v", err)
 	}
@@ -172,14 +172,68 @@ func TestCreateTransferResourceUsesDirectionSpecificPolicy(t *testing.T) {
 	if !reflect.DeepEqual(memoryTypes, []uint32{0, 1}) {
 		t.Fatalf("memory type indices = %v, want [0 1]", memoryTypes)
 	}
-	if upload.direction != transferUpload || upload.properties != properties.MemoryTypes[0].PropertyFlags {
+	if upload.direction != TransferUpload || upload.properties != properties.MemoryTypes[0].PropertyFlags {
 		t.Fatalf("upload resource metadata = %#v", upload)
 	}
-	if download.direction != transferDownload || download.properties != properties.MemoryTypes[1].PropertyFlags {
+	if download.direction != TransferDownload || download.properties != properties.MemoryTypes[1].PropertyFlags {
 		t.Fatalf("download resource metadata = %#v", download)
 	}
 	if upload.capacity != 64 || upload.allocationSize != 128 || download.capacity != 64 || download.allocationSize != 128 {
 		t.Fatalf("resource sizes: upload=%#v download=%#v", upload, download)
+	}
+}
+
+func TestPrewarmTransferMemorySkipsNoncoherentAllocations(t *testing.T) {
+	region := make([]byte, 64)
+	for index := range region {
+		region[index] = 0xab
+	}
+	mapCalls := 0
+	state := &deviceState{
+		device: vk.Device(1),
+		ops: deviceOps{
+			mapMemory: func(*vk.DeviceFuncs, vk.Device, vk.DeviceMemory, uint64, uint64) (unsafe.Pointer, error) {
+				mapCalls++
+				return unsafe.Pointer(&region[0]), nil
+			},
+			unmapMemory: func(*vk.DeviceFuncs, vk.Device, vk.DeviceMemory) {},
+		},
+	}
+
+	noncoherent := &transferResource{
+		memory:         vk.DeviceMemory(1),
+		capacity:       64,
+		allocationSize: 64,
+		properties:     vk.MemoryPropertyHostVisibleBit | vk.MemoryPropertyHostCachedBit,
+		direction:      TransferDownload,
+	}
+	if err := prewarmTransferMemory(state, noncoherent); err != nil {
+		t.Fatalf("prewarm noncoherent allocation: %v", err)
+	}
+	if mapCalls != 0 {
+		t.Fatalf("map calls = %d, want the noncoherent allocation left untouched", mapCalls)
+	}
+	if region[0] != 0xab {
+		t.Fatal("prewarm wrote to a noncoherent allocation")
+	}
+
+	coherent := &transferResource{
+		memory:         vk.DeviceMemory(1),
+		capacity:       64,
+		allocationSize: 64,
+		properties:     vk.MemoryPropertyHostVisibleBit | vk.MemoryPropertyHostCoherentBit,
+		direction:      TransferUpload,
+	}
+	if err := prewarmTransferMemory(state, coherent); err != nil {
+		t.Fatalf("prewarm coherent allocation: %v", err)
+	}
+	if mapCalls != 1 {
+		t.Fatalf("map calls = %d, want one mapping", mapCalls)
+	}
+	for index, value := range region {
+		if value != 0 {
+			t.Fatalf("region[%d] = %#x, want the whole allocation written", index, value)
+		}
 	}
 }
 
@@ -260,7 +314,7 @@ func TestReadTransferMemoryCoherentSkipsInvalidation(t *testing.T) {
 		memory:         3,
 		allocationSize: uint64(len(mapped)),
 		properties:     vk.MemoryPropertyHostVisibleBit | vk.MemoryPropertyHostCoherentBit,
-		direction:      transferDownload,
+		direction:      TransferDownload,
 	}
 	if err := readTransferMemory(state, resource, 2, destination); err != nil {
 		t.Fatalf("readTransferMemory: %v", err)
@@ -321,7 +375,7 @@ func TestReadTransferMemoryInvalidatesBeforeCopy(t *testing.T) {
 		memory:         7,
 		allocationSize: 100,
 		properties:     vk.MemoryPropertyHostVisibleBit | vk.MemoryPropertyHostCachedBit,
-		direction:      transferDownload,
+		direction:      TransferDownload,
 	}
 	if err := readTransferMemory(state, resource, 64, destination); err != nil {
 		t.Fatalf("readTransferMemory: %v", err)
@@ -357,7 +411,7 @@ func TestReadTransferMemoryInvalidationFailureLeavesDestination(t *testing.T) {
 		memory:         1,
 		allocationSize: 4,
 		properties:     vk.MemoryPropertyHostVisibleBit | vk.MemoryPropertyHostCachedBit,
-		direction:      transferDownload,
+		direction:      TransferDownload,
 	}
 	err := readTransferMemory(state, resource, 0, destination)
 	if !errors.Is(err, invalidateErr) {
@@ -408,7 +462,7 @@ func TestReadTransferMemoryMapFailuresLeaveDestination(t *testing.T) {
 				memory:         1,
 				allocationSize: 4,
 				properties:     vk.MemoryPropertyHostVisibleBit | vk.MemoryPropertyHostCoherentBit,
-				direction:      transferDownload,
+				direction:      TransferDownload,
 			}
 			err := readTransferMemory(state, resource, 0, destination)
 			if err == nil {
@@ -444,7 +498,7 @@ func TestReadTransferMemoryRejectsMissingInvalidationOperation(t *testing.T) {
 		memory:         1,
 		allocationSize: 4,
 		properties:     vk.MemoryPropertyHostVisibleBit | vk.MemoryPropertyHostCachedBit,
-		direction:      transferDownload,
+		direction:      TransferDownload,
 	}
 	err := readTransferMemory(state, resource, 0, destination)
 	if err == nil || !strings.Contains(err.Error(), "operation unavailable") {

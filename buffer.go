@@ -244,7 +244,7 @@ func (b *Buffer) UploadAt(offset uint64, data []byte) error {
 		return err
 	}
 	defer b.device.endOperation()
-	staging, err := b.ensureStaging(state, transferUpload)
+	staging, err := b.ensureStaging(state, TransferUpload)
 	if err != nil {
 		return err
 	}
@@ -312,7 +312,7 @@ func (b *Buffer) DownloadAt(offset uint64, destination []byte) error {
 		return err
 	}
 	defer b.device.endOperation()
-	staging, err := b.ensureStaging(state, transferDownload)
+	staging, err := b.ensureStaging(state, TransferDownload)
 	if err != nil {
 		return err
 	}
@@ -422,12 +422,16 @@ func (b *Buffer) validateRange(offset uint64, length int) error {
 	return nil
 }
 
-func (b *Buffer) ensureStaging(state *deviceState, direction transferDirection) (*transferResource, error) {
+// ensureStaging leases the buffer's staging resource from the device transfer
+// pool and keeps it for the buffer's lifetime, because a buffer usually
+// transfers repeatedly. Drawing from the pool is what lets
+// Device.ReserveTransfer move staging creation off the first transfer.
+func (b *Buffer) ensureStaging(state *deviceState, direction TransferDirection) (*transferResource, error) {
 	var staging **transferResource
 	switch direction {
-	case transferUpload:
+	case TransferUpload:
 		staging = &b.uploadStaging
-	case transferDownload:
+	case TransferDownload:
 		staging = &b.downloadStaging
 	default:
 		return nil, fmt.Errorf("vulki: invalid transfer direction %d", direction)
@@ -435,7 +439,7 @@ func (b *Buffer) ensureStaging(state *deviceState, direction transferDirection) 
 	if *staging != nil {
 		return *staging, nil
 	}
-	resource, err := createTransferResource(state, direction, b.size)
+	resource, err := b.device.acquireTransfer(state, direction, b.size)
 	if err != nil {
 		return nil, err
 	}
@@ -444,9 +448,11 @@ func (b *Buffer) ensureStaging(state *deviceState, direction transferDirection) 
 }
 
 func (b *Buffer) closeNative(state *deviceState) {
-	discardTransferResource(state, b.downloadStaging)
+	// Buffer staging is only used by blocking transfers, so no submitted
+	// command can still reference it here and it can return to the pool.
+	b.device.releaseTransfer(state, b.downloadStaging)
 	b.downloadStaging = nil
-	discardTransferResource(state, b.uploadStaging)
+	b.device.releaseTransfer(state, b.uploadStaging)
 	b.uploadStaging = nil
 	if b.buffer != 0 {
 		state.ops.destroyBuffer(state.deviceFns, state.device, b.buffer)

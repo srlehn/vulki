@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/srlehn/vulki/vk"
 )
@@ -93,19 +94,19 @@ func TestBufferUsesSeparatePersistentStagingByDirection(t *testing.T) {
 		t.Fatalf("NewBuffer: %v", err)
 	}
 
-	upload, err := buffer.ensureStaging(device.state, transferUpload)
+	upload, err := buffer.ensureStaging(device.state, TransferUpload)
 	if err != nil {
 		t.Fatalf("create upload staging: %v", err)
 	}
-	reusedUpload, err := buffer.ensureStaging(device.state, transferUpload)
+	reusedUpload, err := buffer.ensureStaging(device.state, TransferUpload)
 	if err != nil {
 		t.Fatalf("reuse upload staging: %v", err)
 	}
-	download, err := buffer.ensureStaging(device.state, transferDownload)
+	download, err := buffer.ensureStaging(device.state, TransferDownload)
 	if err != nil {
 		t.Fatalf("create download staging: %v", err)
 	}
-	reusedDownload, err := buffer.ensureStaging(device.state, transferDownload)
+	reusedDownload, err := buffer.ensureStaging(device.state, TransferDownload)
 	if err != nil {
 		t.Fatalf("reuse download staging: %v", err)
 	}
@@ -115,7 +116,7 @@ func TestBufferUsesSeparatePersistentStagingByDirection(t *testing.T) {
 	if upload == download || upload.buffer == download.buffer || upload.memory == download.memory {
 		t.Fatal("upload and download share a persistent staging resource")
 	}
-	if upload.direction != transferUpload || download.direction != transferDownload {
+	if upload.direction != TransferUpload || download.direction != TransferDownload {
 		t.Fatalf("staging directions = upload %v download %v", upload.direction, download.direction)
 	}
 	if got := *createCount; got != 3 {
@@ -125,24 +126,73 @@ func TestBufferUsesSeparatePersistentStagingByDirection(t *testing.T) {
 	if err := buffer.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	want := []string{
+	closeWant := []string{"destroy-buffer:1", "free-memory:1"}
+	if !reflect.DeepEqual(*events, closeWant) {
+		t.Fatalf("buffer close = %v, want only the storage buffer %v", *events, closeWant)
+	}
+
+	device.drainTransferPool(device.state)
+	want := append(closeWant,
 		"destroy-buffer:3", "free-memory:3",
 		"destroy-buffer:2", "free-memory:2",
-		"destroy-buffer:1", "free-memory:1",
-	}
+	)
 	if !reflect.DeepEqual(*events, want) {
 		t.Fatalf("cleanup = %v, want %v", *events, want)
 	}
 }
 
+func TestBufferStagingUsesAndReturnsPooledResources(t *testing.T) {
+	device, _, createCount := fakeBufferDevice("")
+	if err := device.ReserveTransfer(TransferUpload, 64); err != nil {
+		t.Fatalf("ReserveTransfer: %v", err)
+	}
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	staging, err := buffer.ensureStaging(device.state, TransferUpload)
+	if err != nil {
+		t.Fatalf("create upload staging: %v", err)
+	}
+	if !staging.reserved {
+		t.Fatal("buffer staging did not come from the reservation")
+	}
+	if got := *createCount; got != 2 {
+		t.Fatalf("buffer creations = %d, want the reservation plus one storage buffer", got)
+	}
+
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	next, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	reused, err := next.ensureStaging(device.state, TransferUpload)
+	if err != nil {
+		t.Fatalf("create upload staging for the second buffer: %v", err)
+	}
+	if reused != staging {
+		t.Fatalf("second buffer staging = %p, want the pooled resource %p", reused, staging)
+	}
+	if got := *createCount; got != 3 {
+		t.Fatalf("buffer creations = %d, want only one more storage buffer", got)
+	}
+
+	if err := next.Close(); err != nil {
+		t.Fatalf("Close second buffer: %v", err)
+	}
+	device.drainTransferPool(device.state)
+}
+
 func TestBufferStagingFailurePreservesOppositeDirection(t *testing.T) {
 	tests := []struct {
 		name            string
-		firstDirection  transferDirection
-		failedDirection transferDirection
+		firstDirection  TransferDirection
+		failedDirection TransferDirection
 	}{
-		{name: "download failure preserves upload", firstDirection: transferUpload, failedDirection: transferDownload},
-		{name: "upload failure preserves download", firstDirection: transferDownload, failedDirection: transferUpload},
+		{name: "download failure preserves upload", firstDirection: TransferUpload, failedDirection: TransferDownload},
+		{name: "upload failure preserves download", firstDirection: TransferDownload, failedDirection: TransferUpload},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -159,7 +209,7 @@ func TestBufferStagingFailurePreservesOppositeDirection(t *testing.T) {
 			createBuffer := device.state.ops.createBuffer
 			device.state.ops.createBuffer = func(functions *vk.DeviceFuncs, deviceHandle vk.Device, info *vk.BufferCreateInfo) (vk.Buffer, error) {
 				failedUsage := vk.BufferUsageTransferSrcBit
-				if test.failedDirection == transferDownload {
+				if test.failedDirection == TransferDownload {
 					failedUsage = vk.BufferUsageTransferDstBit
 				}
 				if info.Usage == failedUsage {
@@ -180,9 +230,10 @@ func TestBufferStagingFailurePreservesOppositeDirection(t *testing.T) {
 			if err := buffer.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
+			device.drainTransferPool(device.state)
 			want := []string{
-				"destroy-buffer:2", "free-memory:2",
 				"destroy-buffer:1", "free-memory:1",
+				"destroy-buffer:2", "free-memory:2",
 			}
 			if !reflect.DeepEqual(*events, want) {
 				t.Fatalf("cleanup = %v, want %v", *events, want)
@@ -268,6 +319,61 @@ func TestBufferUseAfterClose(t *testing.T) {
 	}
 }
 
+func TestReserveTransferServesBufferTransfersDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	const size = 1 << 20
+	if err := device.ReserveTransfer(TransferUpload, size); err != nil {
+		t.Fatalf("ReserveTransfer upload: %v", err)
+	}
+	if err := device.ReserveTransfer(TransferDownload, size); err != nil {
+		t.Fatalf("ReserveTransfer download: %v", err)
+	}
+	if err := device.ReserveTransfer(TransferUpload, size); err != nil {
+		t.Fatalf("repeated ReserveTransfer: %v", err)
+	}
+
+	buffer, err := device.NewBuffer(size)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer buffer.Close()
+
+	input := make([]byte, size)
+	for index := range input {
+		input[index] = byte(index*31 + 7)
+	}
+	if err := buffer.Upload(input); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	upload, err := buffer.ensureStaging(device.state, TransferUpload)
+	if err != nil {
+		t.Fatalf("inspect upload staging: %v", err)
+	}
+	if !upload.reserved {
+		t.Fatal("upload did not use the reserved staging resource")
+	}
+
+	output, err := buffer.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	if !bytes.Equal(output, input) {
+		t.Fatal("reserved round trip returned different contents")
+	}
+	download, err := buffer.ensureStaging(device.state, TransferDownload)
+	if err != nil {
+		t.Fatalf("inspect download staging: %v", err)
+	}
+	if !download.reserved {
+		t.Fatal("download did not use the reserved staging resource")
+	}
+}
+
 func TestBufferRoundTripDirectVulkan(t *testing.T) {
 	device, err := Open()
 	if err != nil {
@@ -347,6 +453,7 @@ func fakeBufferDevice(failure string) (*Device, *[]string, *int) {
 	allocationCount := 0
 	transferBuffers := make(map[vk.Buffer]bool)
 	bufferSizes := make(map[vk.Buffer]uint64)
+	mappings := make(map[vk.DeviceMemory][]byte)
 	operations := deviceOps{
 		createBuffer: func(_ *vk.DeviceFuncs, _ vk.Device, info *vk.BufferCreateInfo) (vk.Buffer, error) {
 			if failure == "create" || failure == "staging-create" && *createCount == 1 {
@@ -411,6 +518,20 @@ func fakeBufferDevice(failure string) (*Device, *[]string, *int) {
 		resetCommandBuffer: func(*vk.DeviceFuncs, vk.CommandBuffer, vk.CommandBufferResetFlags) error { return nil },
 		queueSubmit:        func(*vk.DeviceFuncs, vk.Queue, []vk.SubmitInfo, vk.Fence) error { return nil },
 		waitForFences:      func(*vk.DeviceFuncs, vk.Device, []vk.Fence, bool, uint64) error { return nil },
+		mapMemory: func(_ *vk.DeviceFuncs, _ vk.Device, memory vk.DeviceMemory, offset, size uint64) (unsafe.Pointer, error) {
+			// Back every mapping with real memory of the requested extent so
+			// that production code writing the whole range stays in bounds.
+			end := offset + size
+			region := mappings[memory]
+			if uint64(len(region)) < end {
+				grown := make([]byte, end)
+				copy(grown, region)
+				region = grown
+				mappings[memory] = region
+			}
+			return unsafe.Pointer(&region[offset]), nil
+		},
+		unmapMemory: func(*vk.DeviceFuncs, vk.Device, vk.DeviceMemory) {},
 	}
 	state := &deviceState{
 		device: vk.Device(1),

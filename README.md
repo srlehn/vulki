@@ -141,6 +141,17 @@ from bounded device-owned idle pools. Recorders, blocking dispatches, uploads,
 and downloads reuse them only after completion and required resets succeed;
 failed or ambiguous submission resources are never returned to idle reuse.
 
+Host-visible staging buffers come from a second device-owned pool that both
+`Buffer` transfers and recorded transfers draw from. `Device.ReserveTransfer`
+pre-creates one for a known size and direction, so a caller that knows its
+geometry during setup can move buffer creation, memory allocation, and the
+first touch of the mapping off the first transfer. Reserving again for a size
+an idle reservation already covers does nothing, reserving while that
+reservation is in flight creates another, and a reservation is retained until
+the device closes instead of being evicted by the ordinary idle limits. There
+is a bounded number of live reservations, and a request beyond it returns an
+error rather than appearing to succeed.
+
 `KernelOptions.RequireFullSubgroups` asks for fully populated subgroups, which
 makes deriving a subgroup index from the local invocation index valid. It needs
 a Vulkan 1.3 device supporting `computeFullSubgroups`, fails with an error

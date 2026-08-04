@@ -198,7 +198,7 @@ func (r *Recorder) Upload(buffer *Buffer, offset uint64, data []byte) error {
 		return err
 	}
 	defer r.device.endOperation()
-	transfer, err := r.device.acquireTransfer(state, transferUpload, uint64(len(data)))
+	transfer, err := r.device.acquireTransfer(state, TransferUpload, uint64(len(data)))
 	if err != nil {
 		return fmt.Errorf("vulki: prepare recorded upload: %w", err)
 	}
@@ -285,7 +285,7 @@ func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) e
 		return err
 	}
 	defer r.device.endOperation()
-	transfer, err := r.device.acquireTransfer(state, transferDownload, uint64(len(destination)))
+	transfer, err := r.device.acquireTransfer(state, TransferDownload, uint64(len(destination)))
 	if err != nil {
 		return fmt.Errorf("vulki: prepare recorded download: %w", err)
 	}

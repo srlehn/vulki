@@ -33,6 +33,7 @@ type Device struct {
 	idleFenceResources          []*fenceResource
 	nextChild                   uint64
 	idleTransferBytes           uint64
+	reservedTransfers           int
 	closing                     bool
 	closed                      bool
 	closeDone                   chan struct{}
