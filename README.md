@@ -165,7 +165,7 @@ its workgroup into a known number of subgroups. It takes a power of two within
 `Limits.RequiredSubgroupSizeSupported` predicts.
 
 Pipeline-overridable WGSL constants are not currently supported. The vendored
-Naga 0.17.16 accepts `override` declarations and can resolve their values in
+Naga 0.18.0 accepts `override` declarations and can resolve their values in
 its intermediate representation, but its SPIR-V backend does not yet preserve
 those resolved constants or an overridden workgroup size. Constants that must
 vary between kernels therefore need to be baked into separate WGSL sources.
