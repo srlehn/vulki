@@ -2,6 +2,7 @@ package vulki
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -141,7 +142,7 @@ func (r *Recorder) resolveTimestamps(state *deviceState) {
 		r.tsErr = fmt.Errorf("vulki: read timestamp queries: %w", err)
 		return
 	}
-	mask := ^uint64(0)
+	mask := uint64(math.MaxUint64)
 	if bits := state.timestampValidBits; bits < 64 {
 		mask = 1<<bits - 1
 	}

@@ -280,10 +280,9 @@ func nextPow2Checked(n int) (int, bool) {
 	if n <= 0 {
 		return 0, false
 	}
-	maxInt := int(^uint(0) >> 1)
 	p := 1
 	for p < n {
-		if p > maxInt/2 {
+		if p > math.MaxInt/2 {
 			return 0, false
 		}
 		p <<= 1

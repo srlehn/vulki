@@ -160,7 +160,7 @@ func newElementBuffer[T any](device *vulki.Device, count int) (*vulki.Buffer, er
 	}
 	var value T
 	elementSize := uint64(unsafe.Sizeof(value))
-	if elementSize == 0 || uint64(count) > ^uint64(0)/elementSize {
+	if elementSize == 0 || uint64(count) > math.MaxUint64/elementSize {
 		return nil, fmt.Errorf("registration: GPU buffer size overflows uint64")
 	}
 	return device.NewBuffer(uint64(count) * elementSize)

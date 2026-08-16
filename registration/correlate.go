@@ -135,7 +135,7 @@ func newVulkanCorrelator(device *vulki.Device, maxW, maxH int) (*Correlator, err
 	if uint64(maxW) > math.MaxUint32 || uint64(maxH) > math.MaxUint32 {
 		return nil, fmt.Errorf("registration: maximum dimensions exceed shader limits")
 	}
-	maxInt := int(^uint(0) >> 1)
+	maxInt := math.MaxInt
 	if maxW > maxInt/maxH {
 		return nil, fmt.Errorf("registration: maximum image area overflows int")
 	}
@@ -427,7 +427,7 @@ func rgbaLayout(img *image.RGBA) (width, height, rowBytes, required int, err err
 	if w <= 0 || h <= 0 {
 		return 0, 0, 0, 0, fmt.Errorf("registration: RGBA image must have non-empty bounds")
 	}
-	maxInt := int(^uint(0) >> 1)
+	maxInt := math.MaxInt
 	if w > maxInt/4 {
 		return 0, 0, 0, 0, fmt.Errorf("registration: RGBA row size overflows int")
 	}

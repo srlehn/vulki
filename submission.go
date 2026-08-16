@@ -3,6 +3,7 @@ package vulki
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/srlehn/vulki/vk"
@@ -360,7 +361,7 @@ func (s *Submission) observe(block bool) (bool, error) {
 	defer s.device.endOperation()
 	timeout := uint64(0)
 	if block {
-		timeout = ^uint64(0)
+		timeout = math.MaxUint64
 	}
 	err = state.ops.waitForFences(
 		state.deviceFns,

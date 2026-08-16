@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"unsafe"
@@ -145,7 +146,7 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 		DstAccessMask:       vk.AccessTransferWriteBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: handle, Offset: offset, Size: uint64(len(data)),
 	}
 	state.ops.bufferBarriers(
@@ -160,7 +161,7 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: handle, Offset: offset, Size: uint64(len(data)),
 	}
 	state.ops.bufferBarriers(
@@ -267,14 +268,14 @@ func (r *Recorder) uploadRegions(regions []UploadRegion) error {
 				SType:               vk.StructureTypeBufferMemoryBarrier,
 				SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 				DstAccessMask:       vk.AccessTransferWriteBit,
-				SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+				SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 				Buffer: group.handle, Offset: region.DstOffset, Size: region.Size,
 			})
 			post = append(post, vk.BufferMemoryBarrier{
 				SType:               vk.StructureTypeBufferMemoryBarrier,
 				SrcAccessMask:       vk.AccessTransferWriteBit,
 				DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-				SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+				SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 				Buffer: group.handle, Offset: region.DstOffset, Size: region.Size,
 			})
 		}
@@ -323,7 +324,7 @@ func (r *Recorder) planUploadRegions(regions []UploadRegion) ([]uploadGroup, uin
 			continue
 		}
 		size := uint64(len(region.Data))
-		if size > uint64(^uint(0)>>1)-total {
+		if size > math.MaxInt-total {
 			return nil, 0, fmt.Errorf("vulki: upload region total size exceeds the platform range limit")
 		}
 		copyRegion := vk.BufferCopy{SrcOffset: total, DstOffset: region.Offset, Size: size}
@@ -435,7 +436,7 @@ func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) e
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferReadBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: buffer.buffer, Offset: offset, Size: uint64(len(destination)),
 	}
 	state.ops.bufferBarriers(
@@ -452,7 +453,7 @@ func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) e
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessHostReadBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: transfer.buffer, Size: uint64(len(destination)),
 	}
 	state.ops.bufferBarriers(
@@ -489,7 +490,7 @@ func (r *Recorder) Fill(buffer *Buffer, offset, size uint64, value uint32) error
 	if offset%4 != 0 || size%4 != 0 {
 		return fmt.Errorf("vulki: fill offset and size must be divisible by four")
 	}
-	if size > uint64(^uint(0)>>1) {
+	if size > math.MaxInt {
 		return fmt.Errorf("vulki: fill size %d exceeds the platform range limit", size)
 	}
 	buffer.mu.Lock()
@@ -511,7 +512,7 @@ func (r *Recorder) Fill(buffer *Buffer, offset, size uint64, value uint32) error
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferWriteBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: handle, Offset: offset, Size: size,
 	}
 	state.ops.bufferBarriers(
@@ -527,7 +528,7 @@ func (r *Recorder) Fill(buffer *Buffer, offset, size uint64, value uint32) error
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: handle, Offset: offset, Size: size,
 	}
 	state.ops.bufferBarriers(
@@ -564,7 +565,7 @@ func (r *Recorder) Copy(
 	if size == 0 {
 		return nil
 	}
-	if size > uint64(^uint(0)>>1) {
+	if size > math.MaxInt {
 		return fmt.Errorf("vulki: copy size %d exceeds the platform range limit", size)
 	}
 	if source == destination &&
@@ -594,13 +595,13 @@ func (r *Recorder) Copy(
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferReadBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: sourceHandle, Offset: sourceOffset, Size: size,
 	}, {
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferWriteBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: destinationHandle, Offset: destinationOffset, Size: size,
 	}}
 	state.ops.bufferBarriers(
@@ -618,7 +619,7 @@ func (r *Recorder) Copy(
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: destinationHandle, Offset: destinationOffset, Size: size,
 	}
 	state.ops.bufferBarriers(
@@ -682,7 +683,7 @@ func (r *Recorder) Barrier(buffers ...*Buffer) error {
 			SType:               vk.StructureTypeBufferMemoryBarrier,
 			SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 			DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-			SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 			Buffer: handle, Size: vk.WholeSize,
 		}
 	}
@@ -798,7 +799,7 @@ func (r *Recorder) DispatchIndirect(kernel *Kernel, bindings *BindingSet, argume
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessIndirectCommandReadBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: handle, Offset: offset, Size: DispatchIndirectCommandSize,
 	}
 	state.ops.bufferBarriers(

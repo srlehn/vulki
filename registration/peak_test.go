@@ -275,7 +275,7 @@ func TestPackRGBABytesHandlesOneRow(t *testing.T) {
 }
 
 func TestPackRGBABytesRejectsInvalidLayouts(t *testing.T) {
-	maxInt := int(^uint(0) >> 1)
+	maxInt := math.MaxInt
 	tests := []struct {
 		name string
 		img  *image.RGBA

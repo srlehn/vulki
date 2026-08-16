@@ -3,6 +3,7 @@ package vulki
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"unsafe"
 
@@ -263,8 +264,8 @@ func (b *Buffer) UploadAt(offset uint64, data []byte) error {
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferWriteBit,
-		SrcQueueFamilyIndex: ^uint32(0),
-		DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored,
+		DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer:              b.buffer,
 		Offset:              offset,
 		Size:                uint64(len(data)),
@@ -320,8 +321,8 @@ func (b *Buffer) DownloadAt(offset uint64, destination []byte) error {
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferReadBit,
-		SrcQueueFamilyIndex: ^uint32(0),
-		DstQueueFamilyIndex: ^uint32(0),
+		SrcQueueFamilyIndex: vk.QueueFamilyIgnored,
+		DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer:              b.buffer,
 		Offset:              offset,
 		Size:                uint64(len(destination)),
@@ -353,7 +354,7 @@ func (b *Buffer) Bytes() ([]byte, error) {
 	if b == nil {
 		return nil, fmt.Errorf("vulki: buffer is closed")
 	}
-	if b.size > uint64(^uint(0)>>1) {
+	if b.size > math.MaxInt {
 		return nil, fmt.Errorf("vulki: buffer size %d exceeds the platform slice limit", b.size)
 	}
 	contents := make([]byte, int(b.size))
@@ -536,7 +537,7 @@ func (d *Device) copyBufferAndWait(
 		state.device,
 		[]vk.Fence{submission.fence.fence},
 		true,
-		^uint64(0),
+		math.MaxUint64,
 	); err != nil {
 		err = classifyDeviceError(err)
 		d.retainUnknownTransientSubmission(submission, err)

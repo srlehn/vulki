@@ -3,6 +3,7 @@ package vulki
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -503,7 +504,7 @@ func (d *Device) DispatchAndWait(kernel *Kernel, bindings *BindingSet, groups Wo
 			SType:               vk.StructureTypeBufferMemoryBarrier,
 			SrcAccessMask:       vk.AccessTransferWriteBit | vk.AccessShaderWriteBit,
 			DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-			SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 			Buffer: buffer, Size: vk.WholeSize,
 		}
 	}
@@ -547,7 +548,7 @@ func (d *Device) DispatchAndWait(kernel *Kernel, bindings *BindingSet, groups Wo
 		state.device,
 		[]vk.Fence{submission.fence.fence},
 		true,
-		^uint64(0),
+		math.MaxUint64,
 	); err != nil {
 		err = classifyDeviceError(err)
 		d.retainUnknownTransientSubmission(submission, err)

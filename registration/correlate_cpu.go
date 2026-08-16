@@ -11,7 +11,7 @@ func newCPUCorrelator(maxW, maxH int) (*Correlator, error) {
 	if maxW < 2 || maxH < 2 {
 		return nil, fmt.Errorf("registration: maximum dimensions must both be at least 2 pixels")
 	}
-	maxInt := int(^uint(0) >> 1)
+	maxInt := math.MaxInt
 	if maxW > maxInt/maxH {
 		return nil, fmt.Errorf("registration: maximum image area overflows int")
 	}

@@ -2,6 +2,7 @@ package vk
 
 import (
 	"fmt"
+	"math"
 	"unsafe"
 )
 
@@ -310,8 +311,13 @@ const (
 	PipelineStageHostBit          PipelineStageFlags = 0x00004000
 )
 
-// WholeSize selects the complete remaining size of a Vulkan resource.
-const WholeSize = ^uint64(0)
+// WholeSize selects the complete remaining size of a Vulkan resource. It
+// mirrors VK_WHOLE_SIZE.
+const WholeSize uint64 = math.MaxUint64
+
+// QueueFamilyIgnored marks a memory barrier as keeping ownership within one
+// queue family instead of transferring it. It mirrors VK_QUEUE_FAMILY_IGNORED.
+const QueueFamilyIgnored uint32 = math.MaxUint32
 
 // ApplicationInfo mirrors VkApplicationInfo.
 type ApplicationInfo struct {

@@ -2,6 +2,7 @@ package vulki
 
 import (
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/srlehn/vulki/vk"
@@ -129,7 +130,7 @@ func prewarmTransferMemory(state *deviceState, resource *transferResource) error
 	if resource.properties&vk.MemoryPropertyHostCoherentBit == 0 {
 		return nil
 	}
-	if resource.allocationSize > uint64(^uint(0)>>1) {
+	if resource.allocationSize > math.MaxInt {
 		return fmt.Errorf(
 			"transfer allocation size %d exceeds the platform slice limit",
 			resource.allocationSize,
@@ -164,7 +165,7 @@ func selectTransferMemoryType(
 	}
 	count := min(properties.MemoryTypeCount, uint32(len(properties.MemoryTypes)))
 	bestIndex := uint32(0)
-	bestRank := int(^uint(0) >> 1)
+	bestRank := math.MaxInt
 	found := false
 	for index := range count {
 		if typeBits&(uint32(1)<<index) == 0 {

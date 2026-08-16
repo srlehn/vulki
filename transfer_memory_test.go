@@ -2,6 +2,7 @@ package vulki
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -252,11 +253,11 @@ func TestNonCoherentRange(t *testing.T) {
 		{name: "zero atom in injected state", offset: 3, size: 2, allocation: 8, wantOffset: 3, wantSize: 2},
 		{
 			name:       "overflow-safe allocation end",
-			offset:     ^uint64(0) - 1,
+			offset:     math.MaxUint64 - 1,
 			size:       1,
-			allocation: ^uint64(0),
+			allocation: math.MaxUint64,
 			atomSize:   64,
-			wantOffset: ^uint64(0) - 63,
+			wantOffset: math.MaxUint64 - 63,
 			wantSize:   63,
 		},
 	}
