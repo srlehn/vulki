@@ -155,7 +155,10 @@ an idle reservation already covers does nothing, reserving while that
 reservation is in flight creates another, and a reservation is retained until
 the device closes instead of being evicted by the ordinary idle limits. There
 is a bounded number of live reservations, and a request beyond it returns an
-error rather than appearing to succeed.
+error rather than appearing to succeed. Recorded staging returns to the pool
+only once its submission completes, so overlapping submissions cannot share one
+reservation and a caller that keeps several of a size in flight needs that many
+reservations of it.
 
 `KernelOptions.RequireFullSubgroups` asks for fully populated subgroups, which
 makes deriving a subgroup index from the local invocation index valid. It needs

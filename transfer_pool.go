@@ -29,6 +29,14 @@ const (
 //
 // Both Buffer transfers and recorded transfers draw from this pool, so a
 // reservation serves whichever of them asks for a fitting size first.
+//
+// A reservation serves one transfer at a time. Recorded staging returns to the
+// pool only when its submission completes, so submissions that overlap cannot
+// share one reservation: while the first holds it, the second takes another
+// idle resource of sufficient capacity or creates one, and a created resource
+// above the ordinary idle bounds is destroyed after use instead of pooled. A
+// caller that keeps several submissions of a size in flight needs that many
+// reservations of it.
 func (d *Device) ReserveTransfer(direction TransferDirection, size uint64) error {
 	if d == nil {
 		return fmt.Errorf("vulki: device is closed")
