@@ -130,8 +130,13 @@ kernel in the same submission can size the next stage without a readback; the
 counts are three `uint32` values at a four-byte-aligned offset and are not
 validated on the host. `Recorder.Fill` clears or sets a four-byte-aligned range
 to a repeated 32-bit value and `Recorder.Copy` copies between two device
-buffers, both without a host round trip. The recorder features are exercised
-end to end by the direct-device tests in `recorder_test.go`.
+buffers, both without a host round trip. `Recorder.UploadRegions` writes
+several disjoint destination ranges from one staging resource and one host
+mapping, packed tightly in argument order, so a caller with scattered payloads
+neither builds a carrier slice nor holds one staging resource per range;
+regions naming the same buffer are recorded as a single copy command. The
+recorder features are exercised end to end by the direct-device tests in
+`recorder_test.go`.
 Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
 overlapping write remains ordered.

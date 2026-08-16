@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -174,6 +176,66 @@ func TestRecorderArbitraryUploadAndDownloadDirectVulkan(t *testing.T) {
 	}
 	if !bytes.Equal(output, want) {
 		t.Fatal("recorded arbitrary-size round trip differs")
+	}
+}
+
+func TestRecorderUploadRegionsFeedDispatchDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+	buffer, err := device.NewBuffer(64 * 4)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer buffer.Close()
+	kernel, err := device.NewKernel(KernelOptions{
+		WGSL:     inPlaceDoubleWGSL,
+		Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
+	})
+	if err != nil {
+		t.Fatalf("NewKernel: %v", err)
+	}
+	defer kernel.Close()
+	bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	defer bindings.Close()
+	recorder, err := device.NewRecorder()
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	defer recorder.Close()
+
+	values := make([]float32, 64)
+	for index := range values {
+		values[index] = float32(index + 1)
+	}
+	encoded := encodeFloat32s(values)
+	// Two disjoint regions in one batch feed the dispatch that reads both, so a
+	// barrier covering only one of them would show up as a stale half.
+	if err := recorder.UploadRegions(
+		UploadRegion{Buffer: buffer, Offset: 128, Data: encoded[128:]},
+		UploadRegion{Buffer: buffer, Offset: 0, Data: encoded[:128]},
+	); err != nil {
+		t.Fatalf("UploadRegions: %v", err)
+	}
+	if err := recorder.Dispatch(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	output := make([]byte, len(encoded))
+	if err := recorder.Download(buffer, 0, output); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if err := recorder.SubmitAndWait(); err != nil {
+		t.Fatalf("SubmitAndWait: %v", err)
+	}
+	for index, got := range decodeFloat32s(output) {
+		if got != values[index]*2 {
+			t.Fatalf("value %d = %v, want %v", index, got, values[index]*2)
+		}
 	}
 }
 
@@ -509,6 +571,437 @@ func TestRecorderUploadCleansMapFailure(t *testing.T) {
 	want := []string{"destroy-buffer:2", "free-memory:2"}
 	if !reflect.DeepEqual(*events, want) {
 		t.Fatalf("cleanup = %v, want %v", *events, want)
+	}
+}
+
+// uploadRegionRecording captures what one batched upload recorded.
+type uploadRegionRecording struct {
+	order    []string
+	barriers [][]vk.BufferMemoryBarrier
+	copies   []recordedBufferCopy
+	staging  []byte
+	mapped   int
+}
+
+type recordedBufferCopy struct {
+	source      vk.Buffer
+	destination vk.Buffer
+	regions     []vk.BufferCopy
+}
+
+// captureUploadRegions redirects the transfer operations of device into the
+// returned recording, backing the staging mapping with real memory so that the
+// bytes handed to the driver can be compared.
+func captureUploadRegions(device *Device, stagingSize int) *uploadRegionRecording {
+	recording := &uploadRegionRecording{staging: make([]byte, stagingSize)}
+	device.state.ops.mapMemory = func(
+		_ *vk.DeviceFuncs, _ vk.Device, _ vk.DeviceMemory, offset, size uint64,
+	) (unsafe.Pointer, error) {
+		recording.mapped++
+		if offset != 0 || size > uint64(len(recording.staging)) {
+			return nil, fmt.Errorf("unexpected mapping offset %d size %d", offset, size)
+		}
+		return unsafe.Pointer(&recording.staging[0]), nil
+	}
+	device.state.ops.unmapMemory = func(*vk.DeviceFuncs, vk.Device, vk.DeviceMemory) {}
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer,
+		_, _ vk.PipelineStageFlags, barriers []vk.BufferMemoryBarrier,
+	) {
+		recording.order = append(recording.order, "barrier")
+		recording.barriers = append(recording.barriers, slices.Clone(barriers))
+	}
+	device.state.ops.copyBuffer = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, source, destination vk.Buffer, regions []vk.BufferCopy,
+	) {
+		recording.order = append(recording.order, "copy")
+		recording.copies = append(recording.copies, recordedBufferCopy{
+			source: source, destination: destination, regions: slices.Clone(regions),
+		})
+	}
+	return recording
+}
+
+// coversRanges reports whether barriers name exactly the given buffer ranges.
+func coversRanges(barriers []vk.BufferMemoryBarrier, want [][3]uint64) bool {
+	if len(barriers) != len(want) {
+		return false
+	}
+	for index, barrier := range barriers {
+		got := [3]uint64{uint64(barrier.Buffer), barrier.Offset, barrier.Size}
+		if got != want[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestRecorderUploadRegionsRecordsOneCopyPerDestination(t *testing.T) {
+	device, _, createCount := fakeBufferDevice("")
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	recording := captureUploadRegions(device, 64)
+	recorder := &Recorder{device: device, state: recorderRecording}
+
+	head := []byte{1, 2, 3, 4}
+	tail := []byte{5, 6, 7, 8, 9}
+	if err := recorder.UploadRegions(
+		UploadRegion{Buffer: buffer, Offset: 0, Data: head},
+		UploadRegion{Buffer: buffer, Offset: 40},
+		UploadRegion{Buffer: buffer, Offset: 16, Data: tail},
+	); err != nil {
+		t.Fatalf("UploadRegions: %v", err)
+	}
+
+	if !reflect.DeepEqual(recording.order, []string{"barrier", "copy", "barrier"}) {
+		t.Fatalf("recorded order = %v", recording.order)
+	}
+	if len(recording.copies) != 1 {
+		t.Fatalf("copy commands = %d, want one for a single destination", len(recording.copies))
+	}
+	copied := recording.copies[0]
+	if copied.destination != buffer.buffer {
+		t.Fatalf("copy destination = %d, want the buffer %d", copied.destination, buffer.buffer)
+	}
+	want := []vk.BufferCopy{
+		{SrcOffset: 0, DstOffset: 0, Size: 4},
+		{SrcOffset: 4, DstOffset: 16, Size: 5},
+	}
+	if !reflect.DeepEqual(copied.regions, want) {
+		t.Fatalf("copy regions = %v, want %v", copied.regions, want)
+	}
+	if !bytes.Equal(recording.staging[:9], []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+		t.Fatalf("staging bytes = %v, want the regions packed in argument order", recording.staging[:9])
+	}
+	if recording.mapped != 1 {
+		t.Fatalf("mappings = %d, want one for the batch", recording.mapped)
+	}
+	if got := len(recorder.transfers); got != 1 {
+		t.Fatalf("staging leases = %d, want one for the batch", got)
+	}
+	if got := *createCount; got != 2 {
+		t.Fatalf("buffer creations = %d, want the storage buffer and one staging resource", got)
+	}
+	ranges := [][3]uint64{{uint64(buffer.buffer), 0, 4}, {uint64(buffer.buffer), 16, 5}}
+	if !coversRanges(recording.barriers[0], ranges) {
+		t.Fatalf("pre-copy barriers = %v, want one per region", recording.barriers[0])
+	}
+	if !coversRanges(recording.barriers[1], ranges) {
+		t.Fatalf("post-copy barriers = %v, want one per region", recording.barriers[1])
+	}
+	if recording.barriers[0][0].DstAccessMask&vk.AccessTransferWriteBit == 0 ||
+		recording.barriers[1][0].SrcAccessMask&vk.AccessTransferWriteBit == 0 {
+		t.Fatal("batched upload barriers do not order the transfer write")
+	}
+	if len(recorder.resources) != 1 || recorder.resources[0].access != submissionWrite {
+		t.Fatalf("submission resources = %v, want one write entry", recorder.resources)
+	}
+	if err := buffer.Close(); err == nil {
+		t.Fatal("buffer closed while retained by the recorder")
+	}
+	if err := recorder.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("buffer Close after Abort: %v", err)
+	}
+}
+
+func TestRecorderUploadRegionsGroupsCopiesByDestination(t *testing.T) {
+	device, _, createCount := fakeBufferDevice("")
+	first, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("first NewBuffer: %v", err)
+	}
+	second, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("second NewBuffer: %v", err)
+	}
+	recording := captureUploadRegions(device, 64)
+	recorder := &Recorder{device: device, state: recorderRecording}
+
+	if err := recorder.UploadRegions(
+		UploadRegion{Buffer: first, Offset: 0, Data: []byte{1, 2}},
+		UploadRegion{Buffer: second, Offset: 8, Data: []byte{3, 4, 5}},
+		UploadRegion{Buffer: first, Offset: 32, Data: []byte{6}},
+	); err != nil {
+		t.Fatalf("UploadRegions: %v", err)
+	}
+
+	if !reflect.DeepEqual(recording.order, []string{"barrier", "copy", "copy", "barrier"}) {
+		t.Fatalf("recorded order = %v, want one copy per destination between barriers", recording.order)
+	}
+	if got := len(recorder.transfers); got != 1 {
+		t.Fatalf("staging leases = %d, want one for the batch", got)
+	}
+	if recording.mapped != 1 {
+		t.Fatalf("mappings = %d, want one for the batch", recording.mapped)
+	}
+	if got := *createCount; got != 3 {
+		t.Fatalf("buffer creations = %d, want two storage buffers and one staging resource", got)
+	}
+	if recording.copies[0].source != recording.copies[1].source {
+		t.Fatal("destinations were fed from different staging buffers")
+	}
+	if recording.copies[0].destination != first.buffer || recording.copies[1].destination != second.buffer {
+		t.Fatalf("copy destinations = %d and %d, want first-appearance order",
+			recording.copies[0].destination, recording.copies[1].destination)
+	}
+	wantFirst := []vk.BufferCopy{
+		{SrcOffset: 0, DstOffset: 0, Size: 2},
+		{SrcOffset: 5, DstOffset: 32, Size: 1},
+	}
+	if !reflect.DeepEqual(recording.copies[0].regions, wantFirst) {
+		t.Fatalf("first destination regions = %v, want %v", recording.copies[0].regions, wantFirst)
+	}
+	wantSecond := []vk.BufferCopy{{SrcOffset: 2, DstOffset: 8, Size: 3}}
+	if !reflect.DeepEqual(recording.copies[1].regions, wantSecond) {
+		t.Fatalf("second destination regions = %v, want %v", recording.copies[1].regions, wantSecond)
+	}
+	if !bytes.Equal(recording.staging[:6], []byte{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("staging bytes = %v, want argument-order packing", recording.staging[:6])
+	}
+	ranges := [][3]uint64{
+		{uint64(first.buffer), 0, 2},
+		{uint64(first.buffer), 32, 1},
+		{uint64(second.buffer), 8, 3},
+	}
+	if !coversRanges(recording.barriers[0], ranges) || !coversRanges(recording.barriers[1], ranges) {
+		t.Fatalf("barriers = %v and %v, want every region on every destination",
+			recording.barriers[0], recording.barriers[1])
+	}
+	if len(recorder.resources) != 2 {
+		t.Fatalf("submission resources = %v, want one entry per destination", recorder.resources)
+	}
+	for _, resource := range recorder.resources {
+		if resource.access != submissionWrite {
+			t.Fatalf("destination access = %d, want a write", resource.access)
+		}
+	}
+	if err := recorder.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("first Close after Abort: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("second Close after Abort: %v", err)
+	}
+}
+
+func TestRecorderUploadRegionsRejectsInvalidBatches(t *testing.T) {
+	device, _, createCount := fakeBufferDevice("")
+	other, _, _ := fakeBufferDevice("")
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	foreign, err := other.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("foreign NewBuffer: %v", err)
+	}
+	defer foreign.Close()
+	device.state.ops.mapMemory = func(
+		*vk.DeviceFuncs, vk.Device, vk.DeviceMemory, uint64, uint64,
+	) (unsafe.Pointer, error) {
+		t.Fatal("rejected batch acquired staging")
+		return nil, nil
+	}
+	device.state.ops.copyBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, vk.Buffer, []vk.BufferCopy) {
+		t.Fatal("rejected batch reached the driver")
+	}
+	device.state.ops.bufferBarriers = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineStageFlags, vk.PipelineStageFlags, []vk.BufferMemoryBarrier,
+	) {
+		t.Fatal("rejected batch recorded a barrier")
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+	tests := []struct {
+		name    string
+		regions []UploadRegion
+	}{{
+		name:    "nil buffer",
+		regions: []UploadRegion{{Buffer: buffer, Data: []byte{1}}, {Data: []byte{2}}},
+	}, {
+		name:    "foreign buffer",
+		regions: []UploadRegion{{Buffer: foreign, Data: []byte{1}}},
+	}, {
+		name:    "past the end",
+		regions: []UploadRegion{{Buffer: buffer, Offset: 60, Data: make([]byte, 8)}},
+	}, {
+		name:    "empty region past the end",
+		regions: []UploadRegion{{Buffer: buffer, Offset: 65}},
+	}, {
+		name: "identical ranges",
+		regions: []UploadRegion{
+			{Buffer: buffer, Offset: 8, Data: []byte{1, 2}},
+			{Buffer: buffer, Offset: 8, Data: []byte{3, 4}},
+		},
+	}, {
+		name: "partial overlap",
+		regions: []UploadRegion{
+			{Buffer: buffer, Offset: 0, Data: make([]byte, 10)},
+			{Buffer: buffer, Offset: 8, Data: make([]byte, 4)},
+		},
+	}, {
+		name: "partial overlap in reverse order",
+		regions: []UploadRegion{
+			{Buffer: buffer, Offset: 8, Data: make([]byte, 4)},
+			{Buffer: buffer, Offset: 0, Data: make([]byte, 10)},
+		},
+	}}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := recorder.UploadRegions(test.regions...); err == nil {
+				t.Fatal("invalid batch succeeded")
+			}
+		})
+	}
+	if got := *createCount; got != 1 {
+		t.Fatalf("buffer creations = %d, want only the storage buffer", got)
+	}
+	if len(recorder.transfers) != 0 || len(recorder.buffers) != 0 {
+		t.Fatalf("rejected batches left %d staging leases and %d buffer references",
+			len(recorder.transfers), len(recorder.buffers))
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("Close after rejected batches: %v", err)
+	}
+}
+
+func TestRecorderUploadRegionsIgnoresEmptyRegions(t *testing.T) {
+	device, _, createCount := fakeBufferDevice("")
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer buffer.Close()
+	recording := captureUploadRegions(device, 64)
+	recorder := &Recorder{device: device, state: recorderRecording}
+
+	if err := recorder.UploadRegions(); err != nil {
+		t.Fatalf("empty batch: %v", err)
+	}
+	if err := recorder.UploadRegions(
+		UploadRegion{Buffer: buffer, Offset: 0},
+		UploadRegion{Buffer: buffer, Offset: 32, Data: []byte{}},
+	); err != nil {
+		t.Fatalf("all-empty batch: %v", err)
+	}
+	if len(recording.order) != 0 || len(recorder.transfers) != 0 {
+		t.Fatalf("empty batches recorded %v and %d leases", recording.order, len(recorder.transfers))
+	}
+	if got := *createCount; got != 1 {
+		t.Fatalf("buffer creations = %d, want no staging for empty batches", got)
+	}
+
+	if err := recorder.UploadRegions(
+		UploadRegion{Buffer: buffer, Offset: 0},
+		UploadRegion{Buffer: buffer, Offset: 4, Data: []byte{7, 8}},
+		UploadRegion{Buffer: buffer, Offset: 16},
+	); err != nil {
+		t.Fatalf("mixed batch: %v", err)
+	}
+	want := []vk.BufferCopy{{SrcOffset: 0, DstOffset: 4, Size: 2}}
+	if len(recording.copies) != 1 || !reflect.DeepEqual(recording.copies[0].regions, want) {
+		t.Fatalf("copy regions = %v, want only the non-empty region", recording.copies)
+	}
+	if len(recording.barriers[0]) != 1 || len(recording.barriers[1]) != 1 {
+		t.Fatalf("barriers = %v, want one per recorded region", recording.barriers)
+	}
+	if err := recorder.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+}
+
+func TestRecorderUploadRegionsReusesReservationAboveIdleBudget(t *testing.T) {
+	device, events, createCount := fakeBufferDevice("")
+	// One data slice used twice keeps the test allocation at half the batch.
+	half := uint64(maxIdleTransferBytes/2) + 64
+	total := 2 * half
+	buffer, err := device.NewBuffer(total)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	if err := device.ReserveTransfer(TransferUpload, total); err != nil {
+		t.Fatalf("ReserveTransfer: %v", err)
+	}
+	if got := *createCount; got != 2 {
+		t.Fatalf("buffer creations after reserving = %d, want the storage buffer and the reservation", got)
+	}
+	device.state.ops.bufferBarriers = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineStageFlags, vk.PipelineStageFlags, []vk.BufferMemoryBarrier,
+	) {
+	}
+	device.state.ops.copyBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, vk.Buffer, []vk.BufferCopy) {}
+
+	data := make([]byte, half)
+	recorder := &Recorder{device: device, state: recorderRecording}
+	if err := recorder.UploadRegions(
+		UploadRegion{Buffer: buffer, Offset: 0, Data: data},
+		UploadRegion{Buffer: buffer, Offset: half, Data: data},
+	); err != nil {
+		t.Fatalf("UploadRegions: %v", err)
+	}
+	if got := *createCount; got != 2 {
+		t.Fatalf("buffer creations after the batch = %d, want the reservation reused", got)
+	}
+	if got := len(recorder.transfers); got != 1 {
+		t.Fatalf("staging leases = %d, want one for the batch", got)
+	}
+	if err := recorder.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if len(*events) != 0 {
+		t.Fatalf("cleanup events = %v, want the oversized reservation retained", *events)
+	}
+
+	// A later, smaller upload must best-fit into the still-held reservation
+	// instead of allocating a second staging resource beside it.
+	next := &Recorder{device: device, state: recorderRecording}
+	if err := next.Upload(buffer, 0, data[:1024]); err != nil {
+		t.Fatalf("later Upload: %v", err)
+	}
+	if got := *createCount; got != 2 {
+		t.Fatalf("buffer creations after the smaller upload = %d, want the reservation reused", got)
+	}
+	if err := next.Abort(); err != nil {
+		t.Fatalf("later Abort: %v", err)
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	device.drainTransferPool(device.state)
+}
+
+func TestRecorderUploadRegionsCleansMapFailure(t *testing.T) {
+	device, events, _ := fakeBufferDevice("")
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer buffer.Close()
+	device.state.ops.mapMemory = func(
+		*vk.DeviceFuncs, vk.Device, vk.DeviceMemory, uint64, uint64,
+	) (unsafe.Pointer, error) {
+		return nil, errors.New("injected map failure")
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+	if err := recorder.UploadRegions(
+		UploadRegion{Buffer: buffer, Offset: 0, Data: []byte{1}},
+		UploadRegion{Buffer: buffer, Offset: 8, Data: []byte{2}},
+	); err == nil {
+		t.Fatal("UploadRegions succeeded")
+	}
+	want := []string{"destroy-buffer:2", "free-memory:2"}
+	if !reflect.DeepEqual(*events, want) {
+		t.Fatalf("cleanup = %v, want %v", *events, want)
+	}
+	if len(recorder.transfers) != 0 || len(recorder.buffers) != 0 {
+		t.Fatalf("failed batch left %d staging leases and %d buffer references",
+			len(recorder.transfers), len(recorder.buffers))
 	}
 }
 

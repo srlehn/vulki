@@ -1,6 +1,7 @@
 package vulki
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -171,26 +172,68 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 }
 
 // Upload records an arbitrary-size host upload to buffer at byte offset. The
-// input is copied before Upload returns and may be reused immediately.
+// input is copied before Upload returns and may be reused immediately. It is
+// the single-region case of UploadRegions.
 func (r *Recorder) Upload(buffer *Buffer, offset uint64, data []byte) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.uploadRegions([]UploadRegion{{Buffer: buffer, Offset: offset, Data: data}})
+}
+
+// UploadRegion is one destination range of a batched host upload recorded by
+// Recorder.UploadRegions.
+type UploadRegion struct {
+	// Buffer receives Data and must belong to the recording device.
+	Buffer *Buffer
+	// Offset is the byte offset in Buffer at which Data lands.
+	Offset uint64
+	// Data is copied into staging before UploadRegions returns and may be
+	// reused immediately. An empty Data records nothing.
+	Data []byte
+}
+
+// uploadGroup collects the copy regions of one destination buffer so that all
+// regions of a buffer are recorded as a single copy command.
+type uploadGroup struct {
+	buffer  *Buffer
+	handle  vk.Buffer
+	regions []vk.BufferCopy
+}
+
+// UploadRegions records one host upload that writes several disjoint ranges,
+// using one staging resource and one host-visible mapping for the whole batch
+// instead of one per range. Regions naming the same destination buffer are
+// recorded as a single copy command; each further destination buffer adds one
+// more copy command. All inputs are copied before UploadRegions returns and may
+// be reused immediately.
+//
+// Staging holds the region data packed tightly in argument order, so the batch
+// acquires exactly the sum of the region lengths and a matching
+// Device.ReserveTransfer reservation serves it without allocating.
+//
+// Destination ranges must not overlap, because Vulkan forbids writing one
+// location through more than one region of a copy. Empty regions are validated
+// and then ignored, and a batch with no non-empty region records nothing and
+// returns nil.
+func (r *Recorder) UploadRegions(regions ...UploadRegion) error {
+	if r == nil {
+		return fmt.Errorf("vulki: recorder is closed")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.uploadRegions(regions)
+}
+
+func (r *Recorder) uploadRegions(regions []UploadRegion) error {
 	if err := r.requireRecording(); err != nil {
 		return err
 	}
-	if buffer == nil || buffer.device != r.device {
-		return fmt.Errorf("vulki: upload buffer belongs to another device")
-	}
-	buffer.mu.Lock()
-	defer buffer.mu.Unlock()
-	if err := buffer.validateRange(offset, len(data)); err != nil {
+	groups, total, err := r.planUploadRegions(regions)
+	if err != nil || total == 0 {
 		return err
-	}
-	if len(data) == 0 {
-		return nil
 	}
 
 	state, err := r.device.beginOperation()
@@ -198,7 +241,7 @@ func (r *Recorder) Upload(buffer *Buffer, offset uint64, data []byte) error {
 		return err
 	}
 	defer r.device.endOperation()
-	transfer, err := r.device.acquireTransfer(state, TransferUpload, uint64(len(data)))
+	transfer, err := r.device.acquireTransfer(state, TransferUpload, total)
 	if err != nil {
 		return fmt.Errorf("vulki: prepare recorded upload: %w", err)
 	}
@@ -208,7 +251,133 @@ func (r *Recorder) Upload(buffer *Buffer, offset uint64, data []byte) error {
 			r.device.discardTransfer(state, transfer)
 		}
 	}()
-	pointer, err := state.ops.mapMemory(state.deviceFns, state.device, transfer.memory, 0, uint64(len(data)))
+	if err := writeUploadStaging(state, transfer, regions, total); err != nil {
+		return err
+	}
+
+	count := 0
+	for _, group := range groups {
+		count += len(group.regions)
+	}
+	pre := make([]vk.BufferMemoryBarrier, 0, count)
+	post := make([]vk.BufferMemoryBarrier, 0, count)
+	for _, group := range groups {
+		for _, region := range group.regions {
+			pre = append(pre, vk.BufferMemoryBarrier{
+				SType:               vk.StructureTypeBufferMemoryBarrier,
+				SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+				DstAccessMask:       vk.AccessTransferWriteBit,
+				SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+				Buffer: group.handle, Offset: region.DstOffset, Size: region.Size,
+			})
+			post = append(post, vk.BufferMemoryBarrier{
+				SType:               vk.StructureTypeBufferMemoryBarrier,
+				SrcAccessMask:       vk.AccessTransferWriteBit,
+				DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+				SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
+				Buffer: group.handle, Offset: region.DstOffset, Size: region.Size,
+			})
+		}
+	}
+	state.ops.bufferBarriers(
+		state.deviceFns, r.command,
+		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
+		vk.PipelineStageTransferBit,
+		pre,
+	)
+	// Every copy sits between the two barrier commands, so one barrier call per
+	// side covers the whole batch however many destinations it names.
+	for _, group := range groups {
+		state.ops.copyBuffer(state.deviceFns, r.command, transfer.buffer, group.handle, group.regions)
+	}
+	state.ops.bufferBarriers(
+		state.deviceFns, r.command,
+		vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit,
+		post,
+	)
+	for _, group := range groups {
+		r.retainForAccess(group.buffer, submissionWrite)
+	}
+	r.transfers = append(r.transfers, recorderTransfer{resource: transfer, reusable: true})
+	keepTransfer = true
+	return nil
+}
+
+// planUploadRegions validates every region and groups the non-empty ones by
+// destination buffer, without acquiring staging or retaining a buffer, so a
+// rejected batch leaves nothing behind. Buffers are locked one at a time, so a
+// batch naming several destinations cannot order their mutexes inconsistently
+// against a concurrent recording.
+func (r *Recorder) planUploadRegions(regions []UploadRegion) ([]uploadGroup, uint64, error) {
+	var groups []uploadGroup
+	total := uint64(0)
+	for index, region := range regions {
+		if region.Buffer == nil || region.Buffer.device != r.device {
+			return nil, 0, fmt.Errorf("vulki: upload region %d buffer belongs to another device", index)
+		}
+		handle, err := checkBufferRange(region.Buffer, region.Offset, uint64(len(region.Data)))
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(region.Data) == 0 {
+			continue
+		}
+		size := uint64(len(region.Data))
+		if size > uint64(^uint(0)>>1)-total {
+			return nil, 0, fmt.Errorf("vulki: upload region total size exceeds the platform range limit")
+		}
+		copyRegion := vk.BufferCopy{SrcOffset: total, DstOffset: region.Offset, Size: size}
+		total += size
+		position := slices.IndexFunc(groups, func(group uploadGroup) bool {
+			return group.buffer == region.Buffer
+		})
+		if position < 0 {
+			groups = append(groups, uploadGroup{buffer: region.Buffer, handle: handle})
+			position = len(groups) - 1
+		}
+		groups[position].regions = append(groups[position].regions, copyRegion)
+	}
+	if err := checkUploadRegionOverlap(groups); err != nil {
+		return nil, 0, err
+	}
+	return groups, total, nil
+}
+
+// checkUploadRegionOverlap rejects destination ranges that overlap within one
+// buffer, which Vulkan forbids within a single copy command.
+func checkUploadRegionOverlap(groups []uploadGroup) error {
+	for _, group := range groups {
+		if len(group.regions) < 2 {
+			continue
+		}
+		ordered := slices.Clone(group.regions)
+		slices.SortFunc(ordered, func(first, second vk.BufferCopy) int {
+			return cmp.Compare(first.DstOffset, second.DstOffset)
+		})
+		for index := 1; index < len(ordered); index++ {
+			previous := ordered[index-1]
+			if ordered[index].DstOffset < previous.DstOffset+previous.Size {
+				return fmt.Errorf(
+					"vulki: upload regions overlap in one destination at offsets %d and %d",
+					previous.DstOffset, ordered[index].DstOffset,
+				)
+			}
+		}
+	}
+	return nil
+}
+
+// writeUploadStaging maps the staging allocation once and packs the non-empty
+// region data into it in argument order, which keeps the host writes sequential
+// through a mapping that is usually uncached. Upload staging always selects
+// host-coherent memory, so no flush is needed.
+func writeUploadStaging(
+	state *deviceState,
+	transfer *transferResource,
+	regions []UploadRegion,
+	total uint64,
+) error {
+	pointer, err := state.ops.mapMemory(state.deviceFns, state.device, transfer.memory, 0, total)
 	if err != nil {
 		return fmt.Errorf("vulki: map recorded upload memory: %w", err)
 	}
@@ -216,42 +385,15 @@ func (r *Recorder) Upload(buffer *Buffer, offset uint64, data []byte) error {
 		state.ops.unmapMemory(state.deviceFns, state.device, transfer.memory)
 		return fmt.Errorf("vulki: map recorded upload memory returned a nil pointer")
 	}
-	copy(unsafe.Slice((*byte)(pointer), len(data)), data)
+	staging := unsafe.Slice((*byte)(pointer), int(total))
+	written := 0
+	for _, region := range regions {
+		if len(region.Data) == 0 {
+			continue
+		}
+		written += copy(staging[written:], region.Data)
+	}
 	state.ops.unmapMemory(state.deviceFns, state.device, transfer.memory)
-
-	pre := vk.BufferMemoryBarrier{
-		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
-		DstAccessMask:       vk.AccessTransferWriteBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
-		Buffer: buffer.buffer, Offset: offset, Size: uint64(len(data)),
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
-		vk.PipelineStageTransferBit,
-		[]vk.BufferMemoryBarrier{pre},
-	)
-	state.ops.copyBuffer(state.deviceFns, r.command, transfer.buffer, buffer.buffer, []vk.BufferCopy{{
-		DstOffset: offset,
-		Size:      uint64(len(data)),
-	}})
-	post := vk.BufferMemoryBarrier{
-		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessTransferWriteBit,
-		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-		SrcQueueFamilyIndex: ^uint32(0), DstQueueFamilyIndex: ^uint32(0),
-		Buffer: buffer.buffer, Offset: offset, Size: uint64(len(data)),
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit,
-		[]vk.BufferMemoryBarrier{post},
-	)
-	r.retainBufferLocked(buffer)
-	r.resources.add(buffer, submissionWrite)
-	r.transfers = append(r.transfers, recorderTransfer{resource: transfer, reusable: true})
-	keepTransfer = true
 	return nil
 }
 
