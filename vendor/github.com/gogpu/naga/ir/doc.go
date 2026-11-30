@@ -26,6 +26,14 @@
 // # References
 //
 // This IR design is inspired by:
-//   - naga (Rust): https://github.com/gfx-rs/naga
+//   - naga (Rust): https://github.com/gfx-rs/wgpu/tree/trunk/naga
 //   - SPIR-V specification: https://www.khronos.org/registry/SPIR-V/
+//
+// # Concurrency
+//
+// Every exported function is safe for concurrent use. Validate and the other
+// functions that take a module never modify it, and Module.Clone shares
+// nothing with its source. Package ir has no pass that rewrites a module:
+// compaction is naga.Compact, which modifies its module in place.
+// A Layouter needs the usual synchronization of a value Update changes.
 package ir

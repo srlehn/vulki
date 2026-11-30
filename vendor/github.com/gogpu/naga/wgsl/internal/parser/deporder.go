@@ -1,5 +1,7 @@
 package parser
 
+import "fmt"
+
 // DependencyOrder returns declarations sorted in dependency order using
 // DFS-based topological sort. This matches Rust naga's visit_ordered()
 // from front/wgsl/index.rs — declarations are ordered so that every
@@ -7,10 +9,14 @@ package parser
 //
 // When there are no dependencies between declarations, they appear
 // in source order (the outer DFS loop iterates in original order).
-func DependencyOrder(decls []Decl) []Decl {
+//
+// A declaration that refers to itself, or a cycle of declarations, is an
+// error (WGSL forbids recursion; Rust RecursiveDeclaration /
+// CyclicDeclaration).
+func DependencyOrder(decls []Decl) ([]Decl, error) {
 	n := len(decls)
 	if n == 0 {
-		return decls
+		return decls, nil
 	}
 
 	// Build name → index map for global declarations.
@@ -27,48 +33,59 @@ func DependencyOrder(decls []Decl) []Decl {
 	for i, d := range decls {
 		refs := collectDeclDependencies(d)
 		for _, ref := range refs {
-			if j, ok := nameToIdx[ref]; ok && j != i {
+			if j, ok := nameToIdx[ref]; ok {
 				deps[i] = append(deps[i], j)
 			}
 		}
 	}
 
-	// DFS topological sort (Tarjan-style post-order).
-	// Matches Rust naga's DependencySolver::dfs.
+	// DFS topological sort (post-order), Rust naga's DependencySolver::dfs.
 	visited := make([]bool, n)
 	onStack := make([]bool, n)
 	result := make([]Decl, 0, n)
 
-	var dfs func(i int)
-	dfs = func(i int) {
-		if visited[i] {
-			return
-		}
+	var dfs func(i int) error
+	dfs = func(i int) error {
 		onStack[i] = true
-
 		for _, j := range deps[i] {
-			if onStack[j] {
-				continue // cycle — skip (Rust reports error, we tolerate)
-			}
-			if !visited[j] {
-				dfs(j)
+			switch {
+			case j == i:
+				return fmt.Errorf("declaration of `%s` is recursive", declName(decls[i]))
+			case onStack[j]:
+				return fmt.Errorf("declaration of `%s` is cyclic", declName(decls[j]))
+			case !visited[j]:
+				if err := dfs(j); err != nil {
+					return err
+				}
 			}
 		}
-
 		onStack[i] = false
 		visited[i] = true
 		result = append(result, decls[i])
+		return nil
 	}
 
 	// Iterate in source order — preserves source order when no dependencies.
 	for i := range decls {
 		if !visited[i] {
-			dfs(i)
+			if err := dfs(i); err != nil {
+				return nil, &DeclarationError{Decl: decls[i], Err: err}
+			}
 		}
 	}
 
-	return result
+	return result, nil
 }
+
+// DeclarationError is an error in the declaration structure of a module;
+// Decl is the declaration whose ordering found it.
+type DeclarationError struct {
+	Decl Decl
+	Err  error
+}
+
+func (e *DeclarationError) Error() string { return e.Err.Error() }
+func (e *DeclarationError) Unwrap() error { return e.Err }
 
 // declName returns the name of a declaration, or "" if unnamed.
 func declName(d Decl) string {
@@ -106,14 +123,21 @@ func collectDeclDependencies(d Decl) []string {
 	case *StructDecl:
 		for _, m := range d.Members {
 			collectTypeRefs(m.Type, add)
+			collectAttributeDeps(m.Attributes, add)
 		}
 	case *FunctionDecl:
 		for _, p := range d.Params {
 			collectTypeRefs(p.Type, add)
+			collectAttributeDeps(p.Attributes, add)
 		}
 		if d.ReturnType != nil {
 			collectTypeRefs(d.ReturnType, add)
 		}
+		// @workgroup_size takes constant expressions that may name later
+		// declarations (issue #261, card P2-WGSL-120 — the expert
+		// validation's hole 3).
+		collectAttributeDeps(d.Attributes, add)
+		collectAttributeDeps(d.ReturnAttrs, add)
 		// Body: track locals to avoid false dependencies
 		locals := make(map[string]bool)
 		for _, p := range d.Params {
@@ -127,6 +151,7 @@ func collectDeclDependencies(d Decl) []string {
 		if d.Init != nil {
 			collectExprDeps(d.Init, nil, add)
 		}
+		collectAttributeDeps(d.Attributes, add)
 	case *ConstDecl:
 		collectTypeRefs(d.Type, add)
 		if d.Init != nil {
@@ -137,8 +162,13 @@ func collectDeclDependencies(d Decl) []string {
 		if d.Init != nil {
 			collectExprDeps(d.Init, nil, add)
 		}
+		collectAttributeDeps(d.Attributes, add)
 	case *AliasDecl:
 		collectTypeRefs(d.Type, add)
+	case *ConstAssertDecl:
+		// The condition may name any module-scope declaration (issue #261,
+		// card P2-WGSL-120 — the expert validation's hole 1).
+		collectExprDeps(d.Condition, nil, add)
 	}
 	return refs
 }
@@ -161,6 +191,56 @@ func collectTypeRefs(t Type, add func(string)) {
 		}
 	case *PtrType:
 		collectTypeRefs(t.PointeeType, add)
+	case *BindingArrayType:
+		// A binding array names its element type and, unless unbounded, its
+		// size expression — mirror *ArrayType (issue #261, card P2-WGSL-120 —
+		// the expert validation's hole 2).
+		collectTypeRefs(t.Element, add)
+		if t.Size != nil {
+			collectExprDeps(t.Size, nil, add)
+		}
+	}
+}
+
+// The attribute names whose arguments are constant expressions that may name
+// a declaration; the other attributes take keywords or strings (@builtin,
+// @interpolate, @diagnostic, @must_use), where an identifier is a name, not a
+// reference (card P2-WGSL-120).
+const (
+	attrWorkgroupSize = "workgroup_size"
+	attrSize          = "size"
+	attrAlign         = "align"
+	attrID            = "id"
+	attrGroup         = "group"
+	attrBinding       = "binding"
+)
+
+// exprAttributeNames is the set exprAttributeArgs tests.
+var exprAttributeNames = map[string]bool{
+	attrWorkgroupSize: true,
+	attrSize:          true,
+	attrAlign:         true,
+	attrID:            true,
+	attrGroup:         true,
+	attrBinding:       true,
+}
+
+// exprAttributeArgs reports whether an attribute's arguments are expressions
+// that may name a declaration.
+func exprAttributeArgs(name string) bool {
+	return exprAttributeNames[name]
+}
+
+// collectAttributeDeps collects the expression arguments of the attributes
+// whose arguments are constant expressions (card P2-WGSL-120).
+func collectAttributeDeps(attrs []Attribute, add func(string)) {
+	for i := range attrs {
+		if !exprAttributeArgs(attrs[i].Name) {
+			continue
+		}
+		for _, a := range attrs[i].Args {
+			collectExprDeps(a, nil, add)
+		}
 	}
 }
 
@@ -189,6 +269,14 @@ func collectExprDeps(e Expr, locals map[string]bool, add func(string)) {
 		for _, a := range e.Args {
 			collectExprDeps(a, locals, add)
 		}
+	case *BitcastExpr:
+		// A bitcast reads exactly one operand and names its target type, and
+		// both may resolve to module-scope declarations that appear later:
+		// WGSL declarations are order-independent (issue #261, card
+		// P2-WGSL-120). Without this case nothing inside the bitcast reached
+		// the dependency order and the user was emitted before its operands.
+		collectTypeRefs(e.Type, add)
+		collectExprDeps(e.Expr, locals, add)
 	case *IndexExpr:
 		collectExprDeps(e.Expr, locals, add)
 		collectExprDeps(e.Index, locals, add)
@@ -269,6 +357,11 @@ func collectStmtDeps(s Stmt, locals map[string]bool, add func(string)) {
 		collectExprDeps(s.Expr, locals, add)
 	case *BreakIfStmt:
 		collectExprDeps(s.Condition, locals, add)
+	case *ConstAssertDecl:
+		// const_assert is also a statement; its condition names declarations
+		// like any other expression (issue #261, card P2-WGSL-120 — the expert
+		// validation's hole 1).
+		collectExprDeps(s.Condition, locals, add)
 	}
 }
 
@@ -296,7 +389,7 @@ func isBuiltinName(name string) bool {
 		"sampler", "sampler_comparison",
 		"array", "atomic", "ptr",
 		"read", "write", "read_write",
-		"function", "private", "workgroup", "uniform", "storage", "handle",
+		wordFunction, "private", "workgroup", "uniform", "storage", "handle",
 		"true", "false":
 		return true
 	}

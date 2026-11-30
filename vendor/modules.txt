@@ -4,13 +4,26 @@ github.com/ebitengine/purego
 github.com/ebitengine/purego/internal/cgo
 github.com/ebitengine/purego/internal/fakecgo
 github.com/ebitengine/purego/internal/strings
-# github.com/gogpu/naga v0.18.0
+# github.com/gogpu/naga v0.22.7
 ## explicit; go 1.25
 github.com/gogpu/naga
+github.com/gogpu/naga/backend
+github.com/gogpu/naga/frontend
+github.com/gogpu/naga/internal/consteval
+github.com/gogpu/naga/internal/entrypoint
+github.com/gogpu/naga/internal/errfmt
+github.com/gogpu/naga/internal/irutil
+github.com/gogpu/naga/internal/overrides
 github.com/gogpu/naga/internal/registry
+github.com/gogpu/naga/internal/ssa
+github.com/gogpu/naga/internal/typifier
+github.com/gogpu/naga/internal/unsupported
 github.com/gogpu/naga/ir
 github.com/gogpu/naga/spirv
 github.com/gogpu/naga/spirv/internal/codegen
+github.com/gogpu/naga/spirv/internal/front
+github.com/gogpu/naga/spirv/internal/spvenums
+github.com/gogpu/naga/valid
 github.com/gogpu/naga/wgsl
 github.com/gogpu/naga/wgsl/internal/lower
 github.com/gogpu/naga/wgsl/internal/parser

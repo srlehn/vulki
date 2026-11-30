@@ -8,8 +8,6 @@ import (
 	"slices"
 	"sync"
 	"testing"
-
-	"github.com/gogpu/naga"
 )
 
 const testWGSL = `
@@ -38,18 +36,53 @@ func TestCompileOptions(t *testing.T) {
 }
 
 func TestCompileBooleanOptions(t *testing.T) {
-	config := compileConfig{naga: naga.DefaultOptions()}
+	config := defaultCompileConfig()
 	if err := WithDebugInfo(&config); err != nil {
 		t.Fatalf("WithDebugInfo: %v", err)
 	}
 	if err := WithoutValidation(&config); err != nil {
 		t.Fatalf("WithoutValidation: %v", err)
 	}
-	if !config.naga.Debug {
+	if !config.debug {
 		t.Fatal("WithDebugInfo did not enable debug information")
 	}
-	if config.naga.Validate {
+	if !config.skipValidation {
 		t.Fatal("WithoutValidation did not disable validation")
+	}
+}
+
+const subgroupWGSL = `
+enable subgroups;
+
+@group(0) @binding(0) var<storage, read_write> values: array<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    values[id.x] = subgroupAdd(values[id.x]);
+}
+`
+
+const float64WGSL = `
+@group(0) @binding(0) var<storage, read_write> values: array<f64>;
+
+@compute @workgroup_size(1)
+fn main() {
+    values[0] = values[0] * 2.0lf;
+}
+`
+
+// The compiler's own defaults reject every optional feature; Compile keeps
+// admitting subgroup operations and keeps rejecting the extended scalar types.
+func TestCompileKeepsItsValidationPolicy(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	if _, err := Compile(subgroupWGSL); err != nil {
+		t.Fatalf("Compile of a subgroup operation: %v", err)
+	}
+	_, err := Compile(float64WGSL)
+	var compileErr *CompileError
+	if !errors.As(err, &compileErr) || compileErr.Stage != CompileStageCompiler {
+		t.Fatalf("Compile of an f64 shader error = %v, want a compiler rejection", err)
 	}
 }
 
@@ -92,7 +125,7 @@ func TestCompileReturnsCachedModuleWithoutRecompiling(t *testing.T) {
 	// The source is not valid WGSL, so a successful result proves the seeded
 	// cache entry was returned without invoking the compiler.
 	source := "cache probe: not wgsl"
-	key := moduleCacheKey{source: source, options: naga.DefaultOptions()}
+	key := moduleCacheKey{source: source, config: defaultCompileConfig()}
 	marker := []byte{1, 2, 3, 4}
 	storeCachedModule(key, marker)
 
@@ -158,8 +191,8 @@ func TestModuleCacheStaysBounded(t *testing.T) {
 	resetModuleCache()
 	for index := 0; index < maxCachedModules+8; index++ {
 		key := moduleCacheKey{
-			source:  fmt.Sprintf("synthetic source %d", index),
-			options: naga.DefaultOptions(),
+			source: fmt.Sprintf("synthetic source %d", index),
+			config: defaultCompileConfig(),
 		}
 		storeCachedModule(key, []byte{byte(index)})
 	}
@@ -171,8 +204,8 @@ func TestModuleCacheStaysBounded(t *testing.T) {
 	keys := make([]moduleCacheKey, maxCachedModules)
 	for index := range keys {
 		keys[index] = moduleCacheKey{
-			source:  fmt.Sprintf("bounded source %d", index),
-			options: naga.DefaultOptions(),
+			source: fmt.Sprintf("bounded source %d", index),
+			config: defaultCompileConfig(),
 		}
 		storeCachedModule(keys[index], []byte{1})
 	}

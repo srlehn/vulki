@@ -125,14 +125,24 @@ type StmtKill struct{}
 
 func (StmtKill) statementKind() {}
 
-// StmtBarrier synchronizes invocations within the work group.
+// StmtControlBarrier synchronizes invocations within the work group.
 // The Barrier flags control which memory accesses should be synchronized.
 // If empty, this becomes purely an execution barrier.
-type StmtBarrier struct {
+type StmtControlBarrier struct {
 	Flags BarrierFlags
 }
 
-func (StmtBarrier) statementKind() {}
+func (StmtControlBarrier) statementKind() {}
+
+// StmtMemoryBarrier orders the memory accesses Flags names without
+// synchronizing execution (Rust naga's Statement::MemoryBarrier; SPIR-V
+// OpMemoryBarrier). WGSL has no such statement; the SPIR-V and GLSL frontends
+// produce it.
+type StmtMemoryBarrier struct {
+	Flags BarrierFlags
+}
+
+func (StmtMemoryBarrier) statementKind() {}
 
 // BarrierFlags represents memory barrier flags using bitflags pattern.
 type BarrierFlags uint32
@@ -231,16 +241,6 @@ type AtomicExchange struct {
 
 func (AtomicExchange) atomicFunction() {}
 
-// AtomicStore performs atomic store. Has no result.
-type AtomicStore struct{}
-
-func (AtomicStore) atomicFunction() {}
-
-// AtomicLoad performs atomic load. Has no value operand.
-type AtomicLoad struct{}
-
-func (AtomicLoad) atomicFunction() {}
-
 // StmtImageAtomic performs an atomic operation on a texel in a storage texture.
 // The image must have atomic access. The coordinate type must match the image dimension.
 type StmtImageAtomic struct {
@@ -330,12 +330,40 @@ type StmtSubgroupBallot struct {
 
 func (StmtSubgroupBallot) statementKind() {}
 
+// StmtSubgroupElect elects one active thread of the subgroup: the result is
+// true for exactly one active invocation — the one with the lowest subgroup
+// invocation id — and false for the rest (GL_KHR_shader_subgroup basic's
+// subgroupElect; WGSL's subgroupElect; SPIR-V's OpGroupNonUniformElect).
+//
+// The result is an ExprSubgroupOperationResult of type bool. Elect is a
+// statement, not an expression, because it must run exactly once per
+// invocation: two elections in one invocation are observably different, and
+// expressions may be re-evaluated by backends. Rust naga has no elect
+// statement (card P2-IR-038, ADR-014).
+type StmtSubgroupElect struct {
+	Result ExpressionHandle // SubgroupOperationResult expression
+}
+
+func (StmtSubgroupElect) statementKind() {}
+
 // StmtSubgroupCollectiveOperation computes a collective operation across active threads.
 type StmtSubgroupCollectiveOperation struct {
 	Op           SubgroupOperation   // What operation to compute
 	CollectiveOp CollectiveOperation // How to combine the results
 	Argument     ExpressionHandle    // The value to compute over
 	Result       ExpressionHandle    // SubgroupOperationResult expression
+	// ClusterSize is the number of consecutive invocations one cluster spans,
+	// used by CollectiveOperationClusteredReduce only: the cluster the
+	// invocation belongs to is its subgroup invocation id divided by this
+	// size (GL_KHR_shader_subgroup §3.8). The value is "an integral constant
+	// expression. At least 1. A power of 2." — a constant in the statement,
+	// never an expression, as SPIR-V takes it as the optional Cluster Size
+	// operand of the grouped instructions. Zero for every other collective
+	// operation. A size larger than the subgroup size is undefined behavior
+	// at run time (GL_KHR_shader_subgroup §3.8), not a validation error — the
+	// subgroup size is not known when the shader compiles. Rust naga has no
+	// clustered form (card P2-IR-040, ADR-014 D4).
+	ClusterSize uint32
 }
 
 func (StmtSubgroupCollectiveOperation) statementKind() {}
@@ -348,3 +376,65 @@ type StmtSubgroupGather struct {
 }
 
 func (StmtSubgroupGather) statementKind() {}
+
+// SubgroupBallotBitOperation is the operation of a StmtSubgroupBallotBit:
+// the ballot bit operations of GL_KHR_shader_subgroup_ballot and SPIR-V's
+// GroupNonUniformBallot capability (opcodes 340-344). Rust naga has none of
+// them (card P2-IR-039, ADR-014 D3).
+type SubgroupBallotBitOperation uint8
+
+const (
+	// SubgroupBallotBitExtract is subgroupBallotBitExtract /
+	// OpGroupNonUniformBallotBitExtract: the bit of the mask at Index, as
+	// bool. An Index at or above the subgroup size gives an undefined result.
+	SubgroupBallotBitExtract SubgroupBallotBitOperation = iota
+	// SubgroupBallotBitCount is subgroupBallotBitCount /
+	// OpGroupNonUniformBallotBitCount with Reduce: the number of set bits.
+	SubgroupBallotBitCount
+	// SubgroupBallotBitInclusiveCount is subgroupBallotInclusiveBitCount /
+	// OpGroupNonUniformBallotBitCount with InclusiveScan: the set bits at
+	// lanes up to and including this invocation's.
+	SubgroupBallotBitInclusiveCount
+	// SubgroupBallotBitExclusiveCount is subgroupBallotExclusiveBitCount /
+	// OpGroupNonUniformBallotBitCount with ExclusiveScan: the set bits at
+	// lanes below this invocation's.
+	SubgroupBallotBitExclusiveCount
+	// SubgroupBallotFindLSB is subgroupBallotFindLSB /
+	// OpGroupNonUniformBallotFindLSB: the bit number of the least significant
+	// set bit; undefined when no considered bit is set.
+	SubgroupBallotFindLSB
+	// SubgroupBallotFindMSB is subgroupBallotFindMSB /
+	// OpGroupNonUniformBallotFindMSB: the bit number of the most significant
+	// set bit; undefined when no considered bit is set.
+	SubgroupBallotFindMSB
+	// SubgroupInverseBallot is subgroupInverseBallot /
+	// OpGroupNonUniformInverseBallot: the bit of the mask at this
+	// invocation's subgroup invocation id, as bool.
+	SubgroupInverseBallot
+)
+
+// StmtSubgroupBallotBit computes a ballot bit operation over a mask: the
+// seven forms of GL_KHR_shader_subgroup_ballot and SPIR-V's
+// GroupNonUniformBallot capability (card P2-IR-039, ADR-014 D3). Rust naga
+// has no ballot bit operations.
+//
+// Mask is a vec4<u32> ballot value: invocation i is bit i%32 of component
+// i/32. Every operation considers only the bits below the subgroup size —
+// the SPIR-V and GLSL specs ignore the bits beyond the invocations the
+// subgroup holds — so a backend without a native form masks the value to
+// the subgroup size itself. Index is a u32 scalar read by Extract only.
+// Result is an ExprSubgroupOperationResult: bool for Extract and
+// InverseBallot, u32 for the counts and finds.
+//
+// Like every subgroup operation this is a statement, not an expression: it
+// runs exactly once per invocation, and the mask must be the same for all
+// invocations that execute the same dynamic instance (SPIR-V makes a
+// differing mask undefined behavior).
+type StmtSubgroupBallotBit struct {
+	Op     SubgroupBallotBitOperation
+	Mask   ExpressionHandle // vec4<u32> ballot value
+	Index  ExpressionHandle // u32 scalar; read by Extract only
+	Result ExpressionHandle // SubgroupOperationResult expression
+}
+
+func (StmtSubgroupBallotBit) statementKind() {}

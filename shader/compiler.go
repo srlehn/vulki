@@ -6,7 +6,9 @@ import (
 	"sync"
 
 	"github.com/gogpu/naga"
+	"github.com/gogpu/naga/backend"
 	"github.com/gogpu/naga/spirv"
+	"github.com/gogpu/naga/valid"
 )
 
 // maxCachedModules bounds the process-wide compilation cache so dynamically
@@ -14,8 +16,8 @@ import (
 const maxCachedModules = 64
 
 type moduleCacheKey struct {
-	source  string
-	options naga.CompileOptions
+	source string
+	config compileConfig
 }
 
 var (
@@ -82,8 +84,49 @@ func (e *CompileError) Error() string {
 	return fmt.Sprintf("shader: %s: %s", e.Stage, e.Message)
 }
 
+// compileConfig holds the resolved options. It is comparable, so it keys the
+// module cache directly.
 type compileConfig struct {
-	naga naga.CompileOptions
+	version        SPIRVVersion
+	debug          bool
+	skipValidation bool
+}
+
+func defaultCompileConfig() compileConfig {
+	return compileConfig{version: SPIRV1_3}
+}
+
+// extendedScalarCapabilities are the validator capabilities that the default
+// configuration leaves out: 64-bit floats, 64-bit integers, and 16-bit floats.
+const extendedScalarCapabilities = valid.CapFloat64 | valid.CapShaderInt64 | valid.CapShaderFloat16
+
+// nagaOptions maps config onto the compiler options. Beyond the version and
+// debug choices it fixes the code generation policy Compile has always used:
+// no inserted index or buffer bounds checks and no inserted loop counters, so
+// kernels keep the instructions their source spells out; the validator
+// rejects the extended scalar types and admits every other optional feature,
+// subgroup operations included. Integer division helpers and workgroup memory
+// zeroing keep the compiler defaults, which match the earlier output.
+func (config compileConfig) nagaOptions() naga.CompileOptions {
+	options := naga.DefaultOptions()
+	switch config.version {
+	case SPIRV1_0:
+		options.SPIRV.Version = spirv.Version1_0
+	default:
+		options.SPIRV.Version = spirv.Version1_3
+	}
+	options.SPIRV.Debug = config.debug
+	options.SPIRV.SkipLoopBounding = true
+	options.SPIRV.SkipRayQueryInitTracking = true
+	options.SPIRV.BoundsCheckPolicies = backend.BoundsCheckPolicies{
+		Index:        backend.BoundsCheckUnchecked,
+		Buffer:       backend.BoundsCheckUnchecked,
+		ImageLoad:    backend.BoundsCheckUnchecked,
+		BindingArray: backend.BoundsCheckUnchecked,
+	}
+	options.Capabilities = valid.CapAll &^ extendedScalarCapabilities
+	options.SkipValidation = config.skipValidation
+	return options
 }
 
 // Option configures WGSL to SPIR-V compilation.
@@ -93,10 +136,8 @@ type Option func(*compileConfig) error
 func WithSPIRVVersion(version SPIRVVersion) Option {
 	return func(config *compileConfig) error {
 		switch version {
-		case SPIRV1_0:
-			config.naga.SPIRVVersion = spirv.Version1_0
-		case SPIRV1_3:
-			config.naga.SPIRVVersion = spirv.Version1_3
+		case SPIRV1_0, SPIRV1_3:
+			config.version = version
 		default:
 			return fmt.Errorf("unsupported SPIR-V version %d", version)
 		}
@@ -115,14 +156,14 @@ var WithoutValidation = withoutValidation()
 
 func withDebugInfo() Option {
 	return func(config *compileConfig) error {
-		config.naga.Debug = true
+		config.debug = true
 		return nil
 	}
 }
 
 func withoutValidation() Option {
 	return func(config *compileConfig) error {
-		config.naga.Validate = false
+		config.skipValidation = true
 		return nil
 	}
 }
@@ -134,7 +175,7 @@ func withoutValidation() Option {
 // the resolved options. Every call returns a module the caller owns, so
 // modifying a returned module cannot affect later compilations.
 func Compile(wgslSource string, options ...Option) ([]byte, error) {
-	config := compileConfig{naga: naga.DefaultOptions()}
+	config := defaultCompileConfig()
 	for i, option := range options {
 		if option == nil {
 			return nil, &CompileError{
@@ -150,11 +191,11 @@ func Compile(wgslSource string, options ...Option) ([]byte, error) {
 		}
 	}
 
-	key := moduleCacheKey{source: wgslSource, options: config.naga}
+	key := moduleCacheKey{source: wgslSource, config: config}
 	if module, ok := loadCachedModule(key); ok {
 		return module, nil
 	}
-	module, err := naga.CompileWithOptions(wgslSource, config.naga)
+	module, err := naga.CompileWithOptions(wgslSource, config.nagaOptions())
 	if err != nil {
 		return nil, &CompileError{
 			Stage:   CompileStageCompiler,

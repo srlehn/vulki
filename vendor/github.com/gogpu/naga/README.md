@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Pure Go Shader Compiler</strong><br>
-  WGSL to SPIR-V, MSL, GLSL, HLSL, and DXIL. Zero CGO.
+  WGSL to SPIR-V, MSL, GLSL, HLSL, and DXIL; WGSL, SPIR-V and Vulkan GLSL share one IR. Zero CGO.
 </p>
 
 <p align="center">
@@ -28,17 +28,17 @@
 
 ## Overview
 
-**naga** is a shader compiler written entirely in Go. It compiles WGSL (WebGPU Shading Language) to multiple backend formats without requiring CGO or external dependencies.
+**naga** is a shader compiler written entirely in Go. It compiles WGSL (WebGPU Shading Language) to multiple backend formats without requiring CGO or external dependencies, reads SPIR-V binaries into its IR (`spirv.Parse`), and parses Vulkan GLSL 440/450/460 with `glsl.Parse`.
 
 ### Key Features
 
 | Category | Capabilities |
 |----------|--------------|
-| **Input** | Full WGSL parser (120+ tokens), 48 short type aliases (`vec3f`, `mat4x4f`...), abstract constructors |
-| **Outputs** | SPIR-V, MSL, GLSL, HLSL — 100% validation; DXIL — 94.7% IDxcValidator (experimental) |
+| **Input** | Full WGSL parser (120+ tokens), 48 short type aliases (`vec3f`, `mat4x4f`...), abstract constructors; SPIR-V binaries through `spirv.Parse` — types, constants, bindings, control flow, calls, images and sampling, atomics, subgroups, combined image samplers, row-major matrix members with their reads and stores, Coherent/Volatile decorations; Vulkan GLSL 440/450/460 through `glsl.Parse` — its own preprocessor, the texture and image sampling surface with image queries and barriers, combined image samplers split into image + sampler globals; the **GL 3.30 core and ES 3.00 dialects** with one binding counter per group, `ParseOptions.ResourceBindings` by source name and plain uniforms collected into one generated std140 block (`ParseInfo.DefaultBlock`) |
+| **Outputs** | SPIR-V (checked with spirv-val in CI), MSL, GLSL, HLSL; DXIL — 236 of 267 entry points pass IDxcValidator (experimental) |
 | **Compute** | Storage buffers, workgroups, atomics, barriers, subgroup operations |
 | **Ray Tracing** | Ray query types, acceleration structures, 7 ray query builtins |
-| **Compatibility** | **144/144 (100%)** reference shaders compile. Five-layer exact match: **IR 144/144**, **SPIR-V 87/87**, **MSL 91/91**, **GLSL 68/68**, **HLSL 72/72** — complete Rust naga parity on all backends |
+| **Compatibility** | Tested against Rust naga's WGSL snapshot corpus (172 shaders, gfx-rs/wgpu 14328f49): every output is compared, and each known difference is recorded with its reason — see [Rust Naga Compatibility](#rust-naga-compatibility) |
 | **Build** | Zero CGO, single binary |
 
 ---
@@ -47,7 +47,8 @@
 
 - **Pure Go** — No CGO, no external dependencies
 - **WGSL Frontend** — Full lexer and parser (120+ tokens), 48 short type aliases (`vec3f`, `mat4x4f`, etc.), abstract constructors (`vec3(1,2,3)`)
-- **Rust Naga Compatibility** — **144/144 (100%)** reference shaders compile. Five-layer exact match: **IR 144/144**, **SPIR-V 87/87**, **MSL 91/91**, **GLSL 68/68**, **HLSL 72/72** — complete Rust naga parity on all backends. 164 snapshot tests with 994 golden outputs
+- **GLSL Frontend** — `glsl.Parse` reads Vulkan GLSL 440/450/460 and the GL 3.30 core / ES 3.00 dialects into the same IR under the WGSL frontend's error contract: its own preprocessor, interface blocks with std140/std430 layouts, storage images, specialization constants, the builtin catalogue including the image and sampling families and the level-of-detail query (`textureQueryLod`, whose sampler and coordinate travel in the IR's query), the atomic families (memory and image atomics, compare-exchange included), barriers and texture gather; a combined image sampler (`uniform sampler2D`) becomes an image global and a sampler global, a source without `layout(binding)` takes its bindings from one counter per group with `ParseOptions.ResourceBindings` reserving a resource's slot by name, and the plain uniforms of a GL 3.30 core or ES 3.00 source are collected into one generated std140 block whose binding, size and member offsets `ParseInfo.DefaultBlock` reports. Each dialect's feature gates, ES precision rules and the `#extension` matrix follow the Khronos specifications, with glslang as the recorded cross-check. MSL and HLSL output matches Rust naga's `naga-cli` on the vendored GLSL corpus, with every difference recorded. **Preview:** the frontend is not complete — the subgroup surface is complete (elect and all-equal, the ballot and its bit operations, the clustered reductions, the ballot-mask variables written on every backend), and the remaining refusals are the Min/Max/And/Or/Xor scans, the atomic-counter barrier, `textureGatherOffsets` (the IR carries a single constant offset) and `imageSamples` (multisampled storage images are a class the frontend does not model yet), named in the error; `ParseInfo`/`ParseOptions` may still change until the frontend is
+- **Rust Naga Compatibility** — every IR, SPIR-V, MSL, GLSL and HLSL output is compared with Rust naga's on its 172-shader WGSL corpus (SPIR-V by instruction counts); known differences are recorded per output with a reason. 29 own test shaders; 912 golden outputs
 - **IR** — Complete intermediate representation (expressions, statements, types)
 - **Compute Shaders** — Storage buffers, workgroup memory, `@workgroup_size`
 - **Atomic Operations** — atomicAdd, atomicSub, atomicMin, atomicMax, atomicCompareExchangeWeak
@@ -58,11 +59,11 @@
 - **Texture Sampling** — textureSample, textureLoad, textureStore, textureDimensions, textureGather, textureSampleCompare
 - **Swizzle Operations** — Full vector swizzle support (`.xyz`, `.rgba`, `.xxyy`, etc.)
 - **Function Calls** — `OpFunctionCall` support for modular WGSL shaders with helper functions
-- **SPIR-V Backend** — Vulkan-compatible bytecode generation (**87/87 exact Rust naga parity**): integer div/mod safety wrappers, image bounds checking (Restrict/ReadZeroSkipWrite), ray query helpers, force loop bounding, workgroup zero-init polyfill, NonUniform decorations, capability-aware instruction emission
-- **MSL Backend** — Metal Shading Language output for macOS/iOS (**91/91 exact Rust naga parity**), vertex pulling transform, external textures, override pipeline constants, function-scope workgroup declarations (no host `setThreadgroupMemoryLength` needed)
-- **GLSL Backend** — OpenGL Shading Language for OpenGL 3.3+, ES 3.0+ (**68/68 exact Rust naga parity**), dead code elimination, ProcessOverrides, image bounds checking, version-aware `layout(binding=N)` emission (`SupportsExplicitLocations` for GL 4.2+/ES 3.1+), `UniformInfo` reflection for runtime binding fallback on older GL drivers
-- **HLSL Backend** — High-Level Shading Language for DirectX 11/12 (**72/72 exact Rust naga parity**)
-- **DXIL Backend** (experimental) — Direct DXIL generation from naga IR (**161/170 IDxcValidator validation, 94.7%**; **105/208 DXC golden parity, diff=0**; **gg production: 61/61 entry points VALID (100%)**; visual: renders circles + text on D3D12). LLVM 3.7 bitcode with dx.op intrinsics, DXBC container. Vertex, fragment, compute, and mesh shaders (SM 6.0-6.5). CBV/SRV/UAV (read-only storage as SRV, read-write as UAV), atomics (i32/i64/f32 + image), barriers, ray query (35 intrinsics), wave/subgroup ops (13 intrinsics), texture sampling (8 variants), matrix scalarization, pack/unpack, helper functions. Optimization passes: DCE (mark-and-sweep), SROA (struct decomposition), mem2reg (SSA promotion), single-store local promotion, loadInput DCE (per-member backwards reachability), workgroup struct decomposition, function inlining (early-return wrapping), strength reduction (mul→shl, urem→and, sub→add), constant folding. `Options.BindingMap` for WGSL→DXIL `(space, register)` remap (wgpu root signature compatibility). Eliminates FXC/DXC dependency. `dxil.Compile()` API. ~50K LOC, 330+ unit tests. World's first Pure Go DXIL generator.
+- **SPIR-V Backend** — Vulkan-compatible bytecode generation: integer div/mod safety wrappers, image bounds checking (Restrict/ReadZeroSkipWrite), ray query helpers, loop bounding (on by default), workgroup zero-init polyfill, NonUniform decorations, capability-aware instruction emission
+- **MSL Backend** — Metal Shading Language output for macOS/iOS, vertex pulling transform, external textures, function-scope workgroup declarations (no host `setThreadgroupMemoryLength` needed)
+- **GLSL Backend** — OpenGL Shading Language for OpenGL 3.3+, ES 3.0+, dead code elimination, image bounds checking, version-aware `layout(binding=N)` emission (`SupportsExplicitLocations` for GL 4.2+/ES 3.1+), `UniformInfo` reflection for runtime binding fallback on older GL drivers
+- **HLSL Backend** — High-Level Shading Language for DirectX 11/12, shader models 5.0–6.7 (FXC and DXC); helpers get one exit where FXC would miscompile an early return
+- **DXIL Backend** (experimental) — Direct DXIL generation from naga IR (**236 of 267 corpus entry points pass IDxcValidator**; **113 of 177 DXC roundtrip comparisons match exactly**; gg production shaders: every valid entry point passes; GPU readback corpus on D3D12 with Intel and NVIDIA). LLVM 3.7 bitcode with dx.op intrinsics, DXBC container. Vertex, fragment, compute, and mesh shaders (SM 6.0–6.9). CBV/SRV/UAV (read-only storage as SRV, read-write as UAV), atomics (i32/i64/f32 + image), barriers, ray query (35 intrinsics), wave/subgroup ops (13 intrinsics), texture sampling (8 variants), matrix scalarization, pack/unpack, helper functions. Optimization passes: DCE (liveness through control dependence, dead loops removed), SROA (struct decomposition, aggregate locals split per element), mem2reg (SSA promotion), single-store local promotion, loadInput DCE (per-member backwards reachability), workgroup struct decomposition, function inlining (early-return wrapping), strength reduction (mul→shl, urem→and, sub→add), constant folding. `Options.BindingMap` for WGSL→DXIL `(space, register)` remap (wgpu root signature compatibility). Eliminates FXC/DXC dependency. `dxil.Compile()` API.
 - **Type Conversions** — Scalar constructors `f32(x)`, `u32(y)`, `i32(z)` with correct SPIR-V opcodes
 - **Bitcast** — `bitcast<T>(expr)` for reinterpreting bit patterns between types
 - **Warnings** — Unused variable detection with `_` prefix exception
@@ -113,14 +114,19 @@ fn main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
 
 ### With Options
 
+The zero value of every options struct is the safe one: SPIR-V 1.0, bounds checks on (`Restrict`), loops bounded,
+workgroup memory zeroed, every binding required, no optional capability. Ask for more explicitly:
+
 ```go
 opts := naga.CompileOptions{
-    SPIRVVersion: spirv.Version1_3,
-    Debug:        true,   // Include debug names
-    Validate:     true,   // Enable IR validation
+    SPIRV:        spirv.Options{Version: spirv.Version1_3}, // subgroup operations need 1.3
+    Capabilities: valid.CapShaderFloat16,                   // the device's features
 }
-spirv, err := naga.CompileWithOptions(source, opts)
+spirvBytes, err := naga.CompileWithOptions(source, opts)
 ```
+
+A backend never raises the target version a shader needs: it refuses with an error that names the feature and the
+version (`errors.Is(err, backend.ErrUnsupported)`).
 
 ### CLI Tool
 
@@ -129,10 +135,10 @@ spirv, err := naga.CompileWithOptions(source, opts)
 go install github.com/gogpu/naga/cmd/nagac@latest
 
 # Compile shader
-nagac shader.wgsl -o shader.spv
+nagac -o shader.spv shader.wgsl
 
 # With debug info
-nagac -debug shader.wgsl -o shader.spv
+nagac -debug -o shader.spv shader.wgsl
 
 # Show version
 nagac -version
@@ -146,126 +152,141 @@ go install github.com/gogpu/naga/cmd/spvdis@latest
 spvdis shader.spv
 
 # DXIL validator — Pure Go wrapper around Microsoft IDxcValidator (Windows)
-# First Pure Go integration with dxil.dll, zero CGO. Runs a three-layer
+# Calls dxil.dll with zero CGO. Runs a three-layer
 # defensive pre-check (DXBC structural + LLVM bitcode metadata walker)
 # before handing blobs to IDxcValidator::Validate.
 go install github.com/gogpu/naga/cmd/dxilval@latest
 dxilval shader.dxil                       # validate a single container
 dxilval --wgsl shader.wgsl                # compile through naga, then validate
-dxilval --corpus snapshot/testdata/in/    # walk a directory, typed-error summary
+dxilval --corpus snapshot/testdata/rust/in/wgsl/  # walk a directory, typed-error summary
 
 # Texture shader compile tool (testing)
 go install github.com/gogpu/naga/cmd/texture_compile@latest
 texture_compile shader.wgsl
 ```
 
-### Multiple Backends
+### Parse, Validate, Write Any Backend
+
+The same steps as Rust naga: parse WGSL to IR, validate it with the device's capabilities, then hand the module to
+any backend. Every backend has the one contract `Compile(*ir.Module, Options) (output, TranslationInfo, error)`.
 
 ```go
-// Parse and lower WGSL to IR (shared across all backends)
-ast, _ := naga.Parse(source)
-module, _ := naga.Lower(ast)
+module, _, err := wgsl.Parse(source, wgsl.ParseOptions{})
+if err != nil {
+    var pe *wgsl.ParseError
+    if errors.As(err, &pe) {
+        fmt.Println(pe.Format(source, "shader.wgsl")) // labelled source lines, as Rust naga prints them
+    }
+    return err
+}
+info, err := valid.Validate(module, valid.Options{Capabilities: valid.CapShaderFloat16})
+if err != nil {
+    return err // a valid.Errors: every problem, errors.As finds each *valid.Error
+}
+_ = info // per entry point: the globals it uses and how (bind group layouts, workgroup size limits)
 
-// Generate SPIR-V (Vulkan)
-spirvBytes, _ := naga.GenerateSPIRV(module, spirv.Options{})
-
-// Generate MSL (Metal)
-mslCode, _, _ := msl.Compile(module, msl.DefaultOptions())
-
-// Generate GLSL (OpenGL)
-glslCode, _, _ := glsl.Compile(module, glsl.DefaultOptions())
-
-// Generate HLSL (DirectX 11/12)
-hlslCode, _, _ := hlsl.Compile(module, hlsl.DefaultOptions())
-
-// Generate DXIL (DirectX 12, SM 6.0 — experimental)
-dxilBytes, _ := dxil.Compile(module, dxil.DefaultOptions())
+spirvBytes, _, err := spirv.Compile(module, spirv.Options{})                            // Vulkan
+mslCode, _, err := msl.Compile(module, msl.Options{})                                   // Metal
+glslCode, _, err := glsl.Compile(module, glsl.Options{LangVersion: glsl.Version450})    // OpenGL; one entry point
+hlslCode, _, err := hlsl.Compile(module, hlsl.Options{})                                // Direct3D through FXC/DXC
+dxilBytes, _, err := dxil.Compile(module, dxil.Options{})                               // Direct3D 12, no compiler
 ```
 
-### Individual Stages
+GLSL and DXIL write one entry point: select it with `Options.EntryPoint = &backend.EntryPointSelector{Stage, Name}`
+when the module has several.
+
+### GLSL Input
+
+Vulkan GLSL 440/450/460 reaches the same pipeline through `glsl.Parse`: the module it returns is the one the WGSL
+frontend would produce, so validation and every backend above apply unchanged.
+
+The frontend is a **preview**: much of the Vulkan GLSL surface and the GL 3.30 core / ES 3.00 dialects is
+implemented and verified end to end, including the level-of-detail query (`textureQueryLod`, GLSL 4.00+; the
+GL 3.30 core and ES 3.00 dialects refuse it, as they have no such function), the subgroup built-in variables
+(`gl_SubgroupSize` and the basic family's other three) and the subgroup elect and all-equal builtins, but a few
+subgroup forms the IR cannot express are refused with a message naming the limit; the `ParseInfo`/`ParseOptions`
+shape may still change until the frontend is complete.
 
 ```go
-// Parse WGSL to AST
-ast, err := naga.Parse(source)
-
-// Lower AST to IR
-module, err := naga.Lower(ast)
-
-// Validate IR
-errors, err := naga.Validate(module)
-
-// Generate SPIR-V
-spirvOpts := spirv.Options{Version: spirv.Version1_3, Debug: true}
-spirvBytes, err := naga.GenerateSPIRV(module, spirvOpts)
+module, info, err := glsl.Parse(source, glsl.ParseOptions{Stage: ir.StageFragment})
+if err != nil {
+    var pe *glsl.ParseError
+    if errors.As(err, &pe) {
+        fmt.Println(pe.Format(source, "shader.frag")) // the WGSL frontend's error layout
+    }
+    return err
+}
+for _, split := range info.CombinedSamplers { // uniform sampler2D: image + sampler globals
+    fmt.Println(split.Sampler, "->", split.Split)
+}
+if _, err := valid.Validate(module, valid.Options{}); err != nil {
+    return err
+}
+spirvBytes, _, err := spirv.Compile(module, spirv.Options{})
 ```
+
+GLSL does not name its stage, so `ParseOptions.Stage` supplies it; combined image samplers are split by default
+(`CombinedImageSampler: frontend.CombinedImageSamplerReject` refuses the declaration instead), and
+`ParseOptions.SamplerBindings` places the sampler of each split. A GL 3.30 core or ES 3.00 source has no
+`layout(binding)`: `ParseOptions.ResourceBindings` places a module-scope resource by its source name and every
+other resource takes the next free slot of its group. A plain uniform outside any block (`uniform mat4 mvp;`)
+becomes a member of one generated std140 block: `ParseInfo.DefaultBlock` reports the block's binding, its size and
+every member's offset, and a caller fills the buffer from those offsets rather than re-deriving the layout
+(Vulkan GLSL has no default uniform block, so there the declaration is refused).
+
+### Pipeline Constants
+
+`override` declarations get their values per pipeline. Parse and validate once, then process the module for each
+pipeline before any backend, as wgpu does:
+
+```go
+pipelineModule, pipelineInfo, err := naga.ProcessOverrides(module, info, naga.OverrideOptions{
+    Constants:  naga.PipelineConstants{"gain": 1.5, "13": 64}, // name, or @id
+    EntryPoint: &backend.EntryPointSelector{Stage: ir.StageCompute, Name: "main"},
+})
+// errors.Is(err, naga.ErrOverrideMissingValue), *naga.PipelineConstantError, ...
+
+code, _, err := msl.Compile(pipelineModule, msl.Options{})
+```
+
+`naga.Compile` applies the overrides' defaults. A backend given a module that still uses overrides returns an error
+wrapping `ir.ErrUnresolvedOverride`.
 
 ---
 
 ## Architecture
 
 ```
-naga/                              ~323K LOC total
-├── wgsl/              # WGSL frontend (~19.5K LOC)
-│   ├── token.go       # Token types (120+)
-│   ├── lexer.go       # Tokenizer
-│   ├── ast.go         # AST types
-│   ├── parser.go      # Recursive descent parser
-│   └── lower.go       # AST → IR converter
-├── ir/                # Intermediate representation (~6.5K LOC)
-│   ├── ir.go          # Core types (Module, Type, Function)
-│   ├── expression.go  # 30+ expression kinds
-│   ├── statement.go   # 20+ statement kinds
-│   ├── validate.go    # IR validation
-│   ├── resolve.go     # Type inference
-│   └── registry.go    # Type deduplication
-├── spirv/             # SPIR-V backend (~10.8K LOC)
-│   ├── spirv.go       # SPIR-V constants and opcodes
-│   ├── block.go       # Block ownership model (Rust naga pattern)
-│   ├── writer.go      # Binary module builder
-│   ├── backend.go     # IR → SPIR-V translator
-│   └── ray_query.go   # Ray query helper functions
-├── msl/               # MSL backend (~14.2K LOC)
-│   ├── backend.go     # Public API, Options, Compile()
-│   ├── writer.go      # MSL code writer
-│   ├── types.go       # Type generation
-│   ├── expressions.go # Expression codegen
-│   ├── statements.go  # Statement codegen
-│   ├── functions.go   # Entry points and functions
-│   └── keywords.go    # MSL/C++ reserved words
-├── glsl/              # GLSL backend (~7.8K LOC)
-│   ├── backend.go     # Public API, version targeting
-│   ├── writer.go      # GLSL code writer
-│   ├── types.go       # Type generation
-│   ├── expressions.go # Expression codegen
-│   ├── statements.go  # Statement codegen
-│   └── keywords.go    # Reserved word escaping
-├── hlsl/              # HLSL backend (~13.6K LOC)
-│   ├── backend.go     # Public API, Options, Compile()
-│   ├── writer.go      # HLSL code writer
-│   ├── types.go       # Type generation
-│   ├── expressions.go # Expression codegen
-│   ├── statements.go  # Statement codegen
-│   ├── storage.go     # Buffer/atomic operations
-│   ├── functions.go   # Entry points with semantics
-│   └── keywords.go    # HLSL reserved words
-├── dxil/              # DXIL backend (~50K LOC, 161/170 IDxcValidator)
-│   ├── dxil.go        # Public API: Compile(), DefaultOptions()
-│   └── internal/      # All implementation internal
-│       ├── bitcode/   # LLVM 3.7 bit-level writer
-│       ├── module/    # DXIL module + bitcode serialization
-│       ├── container/ # DXBC container (ISG1/OSG1/PSG1/PSV0/SFI0/HASH)
-│       └── emit/      # naga IR → DXIL lowering (all shader stages)
-├── naga.go            # Public API
+naga/
+├── naga.go, overrides.go, compact.go   # Compile, CompileWithOptions, ProcessOverrides, Compact
+├── wgsl/        # WGSL frontend: Parse → *ir.Module (lexer, parser, lowerer in wgsl/internal)
+├── spirv/       # SPIR-V backend (Vulkan) and input: Parse reads a binary into IR (frontend in spirv/internal/front)
+├── frontend/    # types the input frontends share: Diagnostic, Label, combined image sampler vocabulary
+├── ir/          # the IR data model (Rust naga's naga::ir): Module, types, expressions, statements, Layouter
+├── valid/       # validation (Rust naga's valid): Validate, Options, ModuleInfo, Capabilities
+├── backend/     # what every backend shares: bounds-check policies, entry point selector, shader model, errors
+├── msl/         # Metal Shading Language backend
+├── glsl/        # GLSL backend (OpenGL 3.3+, OpenGL ES 3.0+)
+├── hlsl/        # HLSL backend (Direct3D through FXC or DXC)
+├── dxil/        # DXIL backend (Direct3D 12 without a shader compiler)
+│   └── internal/  # bitcode writer, DXIL module, DXBC container, IR → DXIL emitter, optimization passes
+├── internal/    # shared implementation: typifier, constant evaluator, override processing, IR passes
+├── testdata/    # GPU readback corpus (read by gogpu/wgpu) and vendored third-party shaders
+├── snapshot/    # golden tests against Rust naga's outputs, DXC roundtrip, spirv-val and IDxcValidator
 └── cmd/
-    ├── nagac/         # CLI compiler
-    ├── spvdis/        # SPIR-V disassembler
-    └── texture_compile/ # Texture shader testing
+    ├── nagac/            # CLI compiler
+    ├── spvdis/           # SPIR-V disassembler
+    ├── dxilval/          # DXIL validation through dxil.dll (Windows)
+    └── texture_compile/  # texture shader testing
 ```
+
+Each package's implementation lives in its `internal/` directory; the package itself is the public API that
+pkg.go.dev shows.
 
 ## Supported WGSL Features
 
 ### Types
-- Scalars: `f16`, `f32`, `f64`, `i32`, `u32`, `i64`, `u64`, `bool`
+- Scalars: `f16`, `f32`, `f64`, `i16`, `u16` (`enable wgpu_int16;`), `i32`, `u32`, `i64`, `u64`, `bool`
 - Vectors: `vec2<T>`, `vec3<T>`, `vec4<T>` (and short aliases: `vec2f`, `vec3i`, `vec4u`, etc.)
 - Matrices: `mat2x2<f32>` ... `mat4x4<f32>` (and short aliases: `mat2x2f`, `mat4x4f`, etc.)
 - Arrays: `array<T, N>`, `array<T>` (runtime-sized, storage buffers)
@@ -320,7 +341,8 @@ naga/                              ~323K LOC total
 - Derivatives: `dpdx`, `dpdy`, `fwidth`, `dpdxCoarse`, `dpdyCoarse`, `fwidthCoarse`, `dpdxFine`, `dpdyFine`, `fwidthFine`
 - Atomic: `atomicAdd`, `atomicSub`, `atomicMin`, `atomicMax`, `atomicAnd`, `atomicOr`, `atomicXor`, `atomicExchange`, `atomicCompareExchangeWeak`
 - Barriers: `workgroupBarrier`, `storageBarrier`, `textureBarrier`, `subgroupBarrier`
-- Subgroup: `subgroupBallot`, `subgroupAll`, `subgroupAny`, `subgroupAdd/Mul/Min/Max/And/Or/Xor`, `subgroupBroadcast/First`, `subgroupShuffle/XOR/Up/Down`, `quadSwap/Broadcast`
+- Subgroup: `subgroupElect`, `subgroupBallot`, `subgroupAll`, `subgroupAny`, `subgroupAdd/Mul/Min/Max/And/Or/Xor`, `subgroupBroadcast/First`, `subgroupShuffle/XOR/Up/Down`, `quadSwap/Broadcast` (need `enable subgroups;`, as the WGSL spec requires)
+- Directives: `enable` for `f16`, `clip_distances`, `dual_source_blending`, `subgroups`, `primitive_index`, `draw_index` and wgpu's extensions; a feature used without its `enable` is an error
 - Ray Query: `rayQueryInitialize`, `rayQueryProceed`, `rayQueryGetCommittedIntersection`, `rayQueryGetCandidateIntersection`, `rayQueryTerminate`
 - Uniform Load: `workgroupUniformLoad`
 - Array: `arrayLength`
@@ -333,29 +355,19 @@ naga/                              ~323K LOC total
 
 | Backend | Status | Target Platform |
 |---------|--------|-----------------|
-| SPIR-V | ✅ **87/87 Rust parity**, 172/172 spirv-val | Vulkan |
-| MSL | ✅ **91/91 Rust parity** | Metal (macOS/iOS) |
-| GLSL | ✅ **68/68 Rust parity**, version-aware binding | OpenGL 3.3+, ES 3.0+ |
-| HLSL | ✅ **72/72 Rust parity** | DirectX 11/12 |
-| DXIL | **161/170 IDxcValidator (94.7%)**, 105 DXC golden | DirectX 12 (SM 6.0-6.5, experimental) |
+| SPIR-V | ✅ Stable, spirv-val in CI | Vulkan |
+| MSL | ✅ Stable | Metal (macOS/iOS) |
+| GLSL | ✅ Stable, version-aware binding | OpenGL 3.3+, ES 3.0+ |
+| HLSL | ✅ Stable | DirectX 11/12 |
+| DXIL | **236/267 entry points pass IDxcValidator** (Rust naga and own corpus), 113/177 DXC golden | DirectX 12 (SM 6.0-6.9, experimental) |
 
 See [ROADMAP.md](ROADMAP.md) for detailed development plans.
 
 ### Test Coverage
 
-~60% overall (62K tracked lines). 12/18 packages at ≥80%. Enterprise-quality tests with output verification, edge cases, regression protection, and hand-crafted IR for specialized paths.
-
-| Package | Coverage |
-|---------|:---:|
-| internal/textutil, dxil/module | **100%** |
-| internal/backend | **96.6%** |
-| dxil/passes (dce/mem2reg/sroa) | **83-93%** |
-| ir, glsl, wgsl/parser, dxil/bitcode/container/viewid | **80-84%** |
-| spirv | **76.5%** |
-| hlsl | **70.6%** |
-| internal/registry | **75.2%** |
-| wgsl/lower | **65.3%** |
-| msl | **64.2%** |
+Coverage per package and per commit is on [Codecov](https://codecov.io/gh/gogpu/naga). Tests verify output
+(exact strings, spirv-val, IDxcValidator, DXC roundtrip), negative cases with Rust naga's error texts, and GPU
+readback values; every fix ships with a test that failed before it.
 
 ### Architecture
 
@@ -367,11 +379,19 @@ All backends follow the DXIL internal package pattern — implementation in `int
 
 - [WGSL Specification](https://www.w3.org/TR/WGSL/)
 - [SPIR-V Specification](https://registry.khronos.org/SPIR-V/)
-- [naga (Rust)](https://github.com/gfx-rs/naga) — Original implementation
+- [naga (Rust)](https://github.com/gfx-rs/wgpu/tree/trunk/naga) — the Rust implementation whose design this project builds on (see [UPSTREAM](UPSTREAM))
 
 ### Rust Naga Compatibility
 
-naga is tested against **all 144 reference WGSL shaders** from the [Rust naga](https://github.com/gfx-rs/naga) test suite — **100% compatibility** across all five layers: **IR 144/144**, **SPIR-V 87/87**, **MSL 91/91**, **GLSL 68/68**, **HLSL 72/72** exact output match. Total: 164 test shaders with 994 golden outputs.
+naga is tested against the WGSL snapshot corpus of [Rust naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga):
+172 shaders with their test parameters and reference outputs, vendored from gfx-rs/wgpu at commit 14328f49
+(`snapshot/testdata/rust/`, with a manifest of every file). Every output Rust's snapshot driver writes — IR,
+SPIR-V, MSL, GLSL, HLSL — is compared with ours. An output that does not match is a test failure unless it is
+recorded in `snapshot/rust_deviations_test.go` with its reason and a fingerprint of the difference; most records
+name the upstream commits not ported yet, and some are bugs being fixed. SPIR-V is still compared by
+instruction counts rather than exactly. Shaders using features we do not support yet (cooperative matrices,
+`debugPrintf`, ray tracing pipelines) are listed with their expected error. In addition, 29 own test shaders and
+the golden outputs of every backend (`snapshot/testdata/golden/`) guard against unintended changes.
 
 ---
 
@@ -405,6 +425,21 @@ We welcome contributions! Areas where help is needed:
 - Test cases from real shaders
 - Backend optimizations
 - Documentation improvements
+
+## Star History
+
+<a href="https://starhistory.io">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.starhistory.io/png?repos=gogpu/naga&style=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.starhistory.io/png?repos=gogpu/naga&style=professional" />
+   <img alt="Star History Chart" src="https://api.starhistory.io/png?repos=gogpu/naga" width="800" />
+ </picture>
+</a>
+
+## Acknowledgments
+
+naga is an independent Go implementation. It builds on the design of [Rust naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga),
+part of the gfx-rs/wgpu project, and is tested against its WGSL shader corpus. Thanks to its authors and contributors.
 
 ## License
 

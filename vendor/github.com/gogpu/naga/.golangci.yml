@@ -207,7 +207,7 @@ linters:
           - unused
 
       # HLSL keyword maps - string literals as map keys (same as lexer.go)
-      - path: internal/backend/hlsl_keywords\.go
+      - path: internal/d3d/hlsl_keywords\.go
         linters:
           - goconst
 
@@ -342,8 +342,9 @@ linters:
           - revive        # Naming mirrors Rust/SPIR-V spec identifiers
           - unused        # Scaffolding for future Rust parity features
 
-      # IR package - complex type resolution and validation
-      - path: ir/.*\.go
+      # IR package and its validator (valid, moved out of ir) - complex type
+      # resolution and validation
+      - path: (ir|valid)/.*\.go
         linters:
           - gocyclo
           - gocognit

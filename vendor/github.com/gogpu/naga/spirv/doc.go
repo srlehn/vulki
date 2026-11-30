@@ -10,31 +10,23 @@
 //
 // # IR to SPIR-V Backend
 //
-// The Backend translates naga IR modules to SPIR-V binary format:
+// Compile translates naga IR modules to SPIR-V binary format:
 //
-//	backend := spirv.NewBackend(spirv.DefaultOptions())
-//	binary, err := backend.Compile(irModule)
+//	binary, info, err := spirv.Compile(irModule, spirv.Options{})
 //	if err != nil {
 //		log.Fatal(err)
 //	}
 //
-// # Binary Writer
-//
-// The package also provides a low-level binary writer for constructing
-// SPIR-V modules programmatically using ModuleBuilder:
-//
-//	builder := spirv.NewModuleBuilder(spirv.Version1_3)
-//	builder.AddCapability(spirv.CapabilityShader)
-//	builder.SetMemoryModel(spirv.AddressingModelLogical, spirv.MemoryModelGLSL450)
-//
-//	// Add types
-//	floatType := builder.AddTypeFloat(32)
-//	vec4Type := builder.AddTypeVector(floatType, 4)
-//
-//	// Build binary
-//	binary := builder.Build()
+// The binary writer, opcodes and the other SPIR-V enumerations are internal,
+// as in Rust naga (back::spv); the public surface is Compile, its Options and
+// TranslationInfo, Version, Capability and the binding map types.
 //
 // # References
 //
 // SPIR-V Specification: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
+//
+// # Concurrency
+//
+// Every exported function is safe for concurrent use. Compile never modifies
+// its input module, so one module can be compiled for several targets at once.
 package spirv

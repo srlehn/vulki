@@ -2,7 +2,7 @@
 
 > **Pure Go Shader Compiler — WGSL to SPIR-V, MSL, GLSL, HLSL, and DXIL. Zero CGO.**
 >
-> Current: **v0.18.0** (July 2026) · Target: **v1.0.0** (December 2026)
+> Current: **v0.22.7** (November 2026) · Target: **v1.0.0** (December 2026)
 
 ---
 
@@ -18,7 +18,7 @@ Our goal: **the most complete, most tested, most portable shader compiler availa
 2. **Six Backends** — SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL), HLSL (DirectX 11/12), DXIL (DirectX 12 SM 6.x)
 3. **Spec Compliant** — W3C WGSL, Khronos SPIR-V, Metal Shading Language, HLSL, DXIL specifications
 4. **Production-Ready** — Tested on real hardware (Intel, AMD, Apple Silicon), verified by external contributors
-5. **Rust Naga Parity** — Structural golden-file parity with [Rust naga](https://github.com/gfx-rs/naga) across all text backends
+5. **Rust Naga Parity** — Structural golden-file parity with [Rust naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga) across all text backends
 
 ### Who Uses naga
 
@@ -32,18 +32,20 @@ Our goal: **the most complete, most tested, most portable shader compiler availa
 
 ---
 
-## Where We Are (v0.18.0)
+## Where We Are (v0.22.7)
 
-**~323K LOC, 6 backends, 100% Rust parity on all text backends, 172/172 SPIR-V validation.**
+**~373K lines of Go (scc), 6 backends. Every IR, SPIR-V, MSL, GLSL and HLSL output is compared with Rust naga's on its
+172-shader WGSL corpus (gfx-rs/wgpu 14328f49); differences are recorded per output with a reason.**
 
-| Backend | Parity | Validation | Status |
-|---------|--------|------------|--------|
-| SPIR-V | 87/87 golden | 172/172 spirv-val | Production |
-| MSL | 91/91 golden | M3 Max Metal 3.1 verified | Production |
-| GLSL | 68/68 golden | Version-aware binding (GL 3.3–4.6, ES 3.0–3.2) | Production |
-| HLSL | 72/72 golden | SM 5.0 / SM 6.0 | Production |
-| DXIL | 161/170 IDxcValidator (94.7%) | 105/208 DXC golden (55.1%) | Experimental |
-| IR | 144/144 golden | — | Production |
+| Backend | Rust comparison | Validation | Status |
+|---------|-----------------|------------|--------|
+| SPIR-V | instruction counts (exact comparison planned) | spirv-val in CI | Production |
+| MSL | exact text | M3 Max Metal 3.1 verified | Production |
+| GLSL | exact text | Version-aware binding (GL 3.3–4.6, ES 3.0–3.2) | Production |
+| HLSL | exact text | SM 5.0 / SM 6.0 | Production |
+| DXIL | — (Rust naga has no DXIL backend) | 236/267 entry points IDxcValidator, 113/177 DXC golden (Rust naga corpus at gfx-rs/wgpu 14328f49 and own corpus) | Experimental |
+| Go Native SIMD | — (no Rust counterpart) | — | Planned pre-v1.0 (ADR-004, FEAT-GOSIMD-001): IR → generated Go code using `goexperiment.simd` (SoA, a scalar fallback under `//go:build !goexperiment.simd`) as the fast path of the Pure Go software backend, which keeps its SPIR-V interpreter as the fallback; the runtime lives in gogpu/wgpu, the codegen here |
+| IR | types, expressions, statements | — | Production |
 
 ---
 
@@ -55,9 +57,9 @@ Our goal: **the most complete, most tested, most portable shader compiler availa
 
 | Task | Priority | Status | Description |
 |------|----------|--------|-------------|
-| ARCH-001: Internal packages | P1 | In Progress | Move implementations to `internal/`, reduce public API 398→~118 symbols |
-| API review + freeze | P1 | Planned | Review all public types/functions, document stability guarantees |
-| Deprecation pass | P1 | Planned | Mark unstable APIs as deprecated, provide migration paths |
+| ARCH-001: Internal packages | P1 | ✅ Done (v0.21.0) | Implementations in `internal/`; one `Compile` per backend, shared `backend` options, public `valid` package |
+| API review + freeze | P1 | Review done (v0.21.0) | One API in Rust naga's shape with safe zero values; the freeze is v1.0 |
+| Deprecation pass | P1 | Superseded | Breaking changes before v1.0 ship directly, with a migration table (CHANGELOG 0.21.0) |
 | `go doc` audit | P2 | Planned | Every exported symbol has clear godoc, every package has doc.go |
 
 ### Phase 2: Test Coverage (August–September 2026)
@@ -67,7 +69,7 @@ Our goal: **the most complete, most tested, most portable shader compiler availa
 | Task | Priority | Status | Description |
 |------|----------|--------|-------------|
 | Coverage wave 5+ | P1 | Planned | wgsl 65%→80%, msl 64%→80%, hlsl 71%→80% |
-| DXIL downstream corpus | P2 | Planned | Real-world shader corpus from gg/ui/born production |
+| DXIL downstream corpus | P2 | In Progress | gg's production shaders vendored and validated in CI; born and ui next |
 | DXIL differential testing | P2 | Planned | naga WGSL→DXIL vs naga WGSL→HLSL→DXC→DXIL roundtrip |
 | Native Go fuzzing | P2 | Planned | `testing/F` fuzzing for WGSL parser and all backends |
 | WebGPU CTS integration | P3 | Planned | Test against WebGPU Conformance Test Suite shaders |
@@ -78,11 +80,11 @@ Our goal: **the most complete, most tested, most portable shader compiler availa
 
 | Task | Priority | Status | Description |
 |------|----------|--------|-------------|
-| IDxcValidator 170/170 | P1 | 161/170 | Remaining 9: ray tracing, image atomics, subgroups (compile_fail) |
-| DXC golden parity 80%+ | P1 | 105/208 (55%) | Structural match with DXC roundtrip output |
+| IDxcValidator: whole corpus | P1 | 236/267 | 13 entry points fail validation, 17 do not compile yet (counted per entry point of the Rust and own corpora) |
+| DXC golden parity 80%+ | P1 | 113/177 (64%) | Structural match with DXC roundtrip output |
 | DXIL optimization passes | P2 | Done (5 passes) | DCE, SROA, mem2reg, inlining, strength reduction |
-| Microsoft IDxcValidator AV issue | P2 | Draft ready | File upstream issue for validator crash on malformed input |
-| SM 7.0 SPIR-V readiness | P3 | Monitoring | Microsoft adopting SPIR-V for SM 7.0 — our SPIR-V backend (172/172) is the long-term path |
+| Microsoft IDxcValidator AV issue | P2 | On hold | Re-check before filing: P1-DXIL-101 (v0.21.3) found a crash source in our own validator wrapper (blob on a moving goroutine stack) |
+| SM 7.0 SPIR-V readiness | P3 | Monitoring | Microsoft adopting SPIR-V for SM 7.0 — our SPIR-V backend is the long-term path |
 
 ### Phase 4: Hardening & Polish (November 2026)
 
@@ -93,7 +95,17 @@ Our goal: **the most complete, most tested, most portable shader compiler availa
 | SPIR-V structural parity | P2 | 87/93 | 6 allow-listed (3 ahead of Rust: workgroup layout-free types) |
 | SPV-008 runtime residual | P2 | Workaround in gg | Nested for-loops/if-else incorrect runtime results despite valid SPIR-V |
 | Shared optimization passes | P3 | DXIL-only now | Lift DCE/SROA/mem2reg to IR level for all backends |
-| Documentation finalization | P1 | In Progress | ARCHITECTURE.md, CONTRIBUTING.md, pkg.go.dev, migration guide |
+| Documentation finalization | P1 | In Progress | ARCHITECTURE.md, CONTRIBUTING.md and the migration table updated for v0.21.0; `go doc` audit next |
+
+### Input Frontends (in the v1.0 scope)
+
+**Goal: any input, any output — the frontends share one IR and one combined-sampler / binding model.**
+
+| Frontend | Priority | Status | Description |
+|----------|----------|--------|-------------|
+| SPIR-V input | P1 | Phases 1-3 complete in v0.22.0; stores through a row-major member translated (P3-SPVIN-007) | `spirv.Parse` reads a binary into IR: types, constants, decorations, globals, control flow, calls, images and sampling, atomics, subgroups, the combined image sampler split, entry-point wrappers, row-major matrix members with their reads and stores, and the Coherent/Volatile memory decorations. `nagac -from-spirv` turns a binary into SPIR-V, MSL, HLSL or GLSL. Ported from Rust naga's `front/spv` |
+| GLSL input | P2 | Phases 0–5, `textureQueryLod`, the subgroup built-in variables and the subgroup elect and all-equal builtins shipped; the declaration rules of P2-GLSLIN-023..026 enforced (preview: some subgroup forms refused) | `glsl.Parse` reads GLSL into IR: Vulkan GLSL 440/450/460 and the GL 3.30 core / ES 3.00 dialects — its own preprocessor and parser, interface blocks with std140/std430 layouts, storage images, specialization constants, the builtin catalogue with the image and sampling surface (texture gather, image queries, the level-of-detail query `textureQueryLod`), the barrier family, the atomic families (memory and image atomics, compare-exchange included) and the subgroup builtins (the vote, ballot, elect, shuffle, quad and arithmetic families), the combined image sampler split, and for a source without `layout(binding)` one binding counter per group with `ParseOptions.ResourceBindings`; a GL 3.30 core or ES 3.00 source's plain uniforms are collected into one generated std140 block reported by `ParseInfo.DefaultBlock`; each dialect's feature gates, ES precision rules and `#extension` matrix follow the Khronos specifications with glslang as the recorded cross-check. MSL and HLSL output matches Rust naga's `naga-cli` on the vendored corpus with every difference recorded (NAGA-FEAT-002) |
+| Slang input | P2 | Planned (Phase 1 pre-v1.0) | HLSL subset ("HLSL with import", ~80% of real Slang shaders), a native Pure Go parser — no C++ FFI, no `slangc` dependency — 30–40K lines (ADR-075); Slang adoption 34% in the Khronos 2026 survey. It reuses the GLSL frontend's C-like parser, overload resolution and preprocessor. Phase 2 (generics monomorphization) is additive after v1.0 |
 
 ### v1.0.0 Release (December 2026)
 
@@ -101,12 +113,12 @@ Our goal: **the most complete, most tested, most portable shader compiler availa
 
 | Milestone | Status | Notes |
 |-----------|--------|-------|
-| Complete Rust naga parity | ✅ Done | All 5 text backends at 100% |
-| SPIR-V binary validation 100% | ✅ Done | 172/172 pass spirv-val |
-| DXIL backend production-ready | In Progress | 94.7% IDxcValidator, target 100% |
+| Complete Rust naga parity | In Progress | Corpus synced to gfx-rs/wgpu 14328f49; every difference recorded per output with a reason |
+| SPIR-V binary validation 100% | In Progress | spirv-val in CI, also in the Vulkan environments; 5 corpus shaders do not compile to SPIR-V yet (recorded as unsupported) |
+| DXIL backend production-ready | In Progress | 236/267 entry points IDxcValidator, GPU readback on Intel and NVIDIA; target: whole corpus |
 | API stability guarantee | Planned | Semantic versioning contract, Phase 1 |
 | Test coverage 80%+ | Planned | awesome-go requirement, Phase 2 |
-| Performance benchmarks published | ✅ Done | 68 benchmarks, −32% allocs, −34% bytes |
+| Performance benchmarks published | ✅ Done | 46 benchmarks, −32% allocs, −34% bytes |
 | Comprehensive documentation | In Progress | ARCHITECTURE.md, CONTRIBUTING.md, pkg.go.dev |
 | Real-world validation | ✅ Done | gg, ui, born-ml, Quake (ironwail-go), Flutter embedding |
 
@@ -118,9 +130,9 @@ Our goal: **the most complete, most tested, most portable shader compiler availa
 
 | Frontend | Priority | Description |
 |----------|----------|-------------|
-| **SPIR-V input** | Medium | SPIR-V → IR decompiler. Enables roundtrip testing and SPIR-V → MSL/GLSL/HLSL cross-compilation |
-| **GLSL input** | Low | GLSL → IR parser. Legacy OpenGL shader migration to modern backends |
 | **WGSL output** | Medium | IR → WGSL printer. Roundtrip testing, shader formatting/normalization |
+
+The SPIR-V and GLSL input frontends are in the v1.0 scope: see "Input frontends" above.
 
 ### Tooling & Developer Experience
 

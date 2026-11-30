@@ -1,5 +1,7 @@
 package codegen
 
+import "github.com/gogpu/naga/spirv/internal/spvenums"
+
 // Block represents a SPIR-V basic block under construction.
 // Instructions are appended via Push; the block is not yet terminated.
 type Block struct {
@@ -83,7 +85,7 @@ func (f *FunctionBuilder) ToInstructions() []Instruction {
 // appending it to any list.
 func makeLabelInstruction(labelID uint32) Instruction {
 	return Instruction{
-		Opcode: OpLabel,
+		Opcode: spvenums.OpLabel,
 		Words:  []uint32{labelID},
 	}
 }
@@ -93,7 +95,7 @@ func makeLabelInstruction(labelID uint32) Instruction {
 // appending it to any list.
 func makeFunctionEndInstruction() Instruction {
 	return Instruction{
-		Opcode: OpFunctionEnd,
+		Opcode: spvenums.OpFunctionEnd,
 		Words:  nil,
 	}
 }

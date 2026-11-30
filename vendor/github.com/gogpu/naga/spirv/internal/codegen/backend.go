@@ -1,10 +1,17 @@
 package codegen
 
 import (
+	"errors"
 	"fmt"
 	"math"
 
+	"github.com/gogpu/naga/backend"
+	"github.com/gogpu/naga/internal/entrypoint"
+	"github.com/gogpu/naga/internal/irutil"
+	"github.com/gogpu/naga/internal/typifier"
+	"github.com/gogpu/naga/internal/unsupported"
 	"github.com/gogpu/naga/ir"
+	"github.com/gogpu/naga/spirv/internal/spvenums"
 )
 
 // entryPointInput describes how an entry point input argument is structured.
@@ -43,14 +50,38 @@ type Backend struct {
 	builder *ModuleBuilder
 	options Options
 
+	// typifiers holds the type of every expression of each function of
+	// module (typify); globalExprFn is the global expression arena as a
+	// function, typed into globalTypes on first use.
+	typifiers    *typifier.Module
+	globalExprFn *ir.Function
+	globalTypes  *typifier.Typifier
+
+	// epIndex is the entry point Options.EntryPoint selects, or
+	// entrypoint.All; filter, set with one selected, leaves out the globals
+	// and functions that entry point can't use (Rust naga's ep_index).
+	epIndex int
+	filter  *entrypoint.Filter
+
+	// versionErr is the first feature the module needs a newer SPIR-V
+	// version for than Options.Version (requireVersion).
+	versionErr error
+
 	// Type cache (IR TypeHandle → SPIR-V ID)
 	typeIDs map[ir.TypeHandle]uint32
 
 	// Constant cache (IR ConstantHandle → SPIR-V ID)
 	constantIDs map[ir.ConstantHandle]uint32
 
+	// Module-scope expressions (Module.GlobalExpressions handle → SPIR-V ID),
+	// written by emitGlobalExpressions.
+	globalExprs []globalExprConst
+
 	// Global variable cache
 	globalIDs map[ir.GlobalVariableHandle]uint32
+
+	// Binding array types sized by Options.BindingMap (remappedBindingArrayType)
+	bindingArrayTypes map[bindingArrayKey]uint32
 
 	// Function cache
 	functionIDs map[ir.FunctionHandle]uint32
@@ -92,7 +123,7 @@ type Backend struct {
 	matrixTypeIDs map[uint32]uint32
 
 	// Track used capabilities (to avoid duplicates)
-	usedCapabilities map[Capability]bool
+	usedCapabilities map[spvenums.Capability]bool
 
 	// Track used extensions (to avoid duplicates)
 	usedExtensions map[string]bool
@@ -134,6 +165,9 @@ type Backend struct {
 	// the SampleMask BuiltIn must be typed as array<u32, 1>, not scalar u32.
 	// These variables need AccessChain[0] when loading/storing.
 	sampleMaskVars map[uint32]bool
+	// sampleMaskArrayType is the layout-free array<u32, 1> those variables
+	// share, 0 until the first is declared.
+	sampleMaskArrayType uint32
 
 	// Shared instruction builder reused across emit methods that don't call
 	// other emit functions between Reset() and Build().
@@ -151,9 +185,34 @@ type Backend struct {
 	// Cached OpTypeSampler ID (only one sampler type allowed in SPIR-V).
 	samplerTypeID uint32
 
-	// Set of struct type handles whose global variables use Uniform address space.
-	// Used to apply std140 MatrixStride rules (column stride >= 16 for f32).
-	uniformStructTypes map[ir.TypeHandle]bool
+	// std140Types holds the std140-compatible type of each type uniform
+	// buffers hold that needs one, std140ConvertIDs the functions converting
+	// them to the regular types, and matCx2ColumnIDs the functions returning
+	// a column of a std140Matrix by a dynamic index (std140.go).
+	std140Types      map[ir.TypeHandle]*std140Type
+	std140ConvertIDs map[ir.TypeHandle]uint32
+	// layoutCopyIDs are the functions copying a value between the
+	// layout-free type of Workgroup memory and the decorated one below
+	// SPIR-V 1.4 (copyLayout).
+	layoutCopyIDs   map[layoutCopyKey]uint32
+	matCx2ColumnIDs map[ir.TypeHandle]uint32
+
+	// OpConstantNull per SPIR-V type ID, the zero initializer of function
+	// and private variables (constantNull).
+	nullConstantIDs map[uint32]uint32
+	// fragDepthVars are the FragDepth output variables, and fragDepthRanges
+	// where the range of their clamp is (Options.ClampFragDepth).
+	// fragDepthRange is the push constant block of the range of entry points
+	// without push constants of their own, fragDepthRangeEPs the entry points
+	// that use it, and fragDepthRangeGlobals the push constant globals that
+	// carry the range of the entry points that have them.
+	fragDepthVars map[uint32]bool
+	// positionVars are the Position output variables (flipPositionY).
+	positionVars          map[uint32]bool
+	fragDepthRanges       map[uint32]fragDepthRangeAt
+	fragDepthRange        uint32
+	fragDepthRangeEPs     map[int]bool
+	fragDepthRangeGlobals map[ir.GlobalVariableHandle]bool
 }
 
 // wrappedBinaryOp is the dedup key for wrapped binary operation functions.
@@ -166,34 +225,46 @@ type wrappedBinaryOp struct {
 
 // NewBackend creates a new SPIR-V backend.
 func NewBackend(options Options) *Backend {
+	if options.Version == (Version{}) {
+		options.Version = Version1_0
+	}
 	return &Backend{
-		options:             options,
-		typeIDs:             make(map[ir.TypeHandle]uint32, 16),
-		constantIDs:         make(map[ir.ConstantHandle]uint32, 16),
-		globalIDs:           make(map[ir.GlobalVariableHandle]uint32, 4),
-		functionIDs:         make(map[ir.FunctionHandle]uint32, 4),
-		entryInputVars:      make(map[int][]*entryPointInput, 2),
-		entryOutputVars:     make(map[int]*entryPointOutput, 2),
-		entryPointFuncIDs:   make(map[int]uint32, 2),
-		sampledImageTypeIDs: make(map[uint64]uint32, 4),
-		imageTypeIDs:        make(map[uint64]uint32, 4),
-		scalarTypeIDs:       make(map[uint32]uint32, 8),
-		pointerTypeIDs:      make(map[uint32]uint32, 8),
-		vectorTypeIDs:       make(map[uint32]uint32, 8),
-		matrixTypeIDs:       make(map[uint32]uint32, 4),
-		usedCapabilities:    make(map[Capability]bool, 4),
-		usedExtensions:      make(map[string]bool, 2),
-		funcTypeIDs:         make(map[string]uint32, 4),
-		wrappedStorageVars:  make(map[ir.GlobalVariableHandle]bool, 2),
-		blockDecoratedTypes: make(map[uint32]bool, 4),
-		layoutFreeTypeIDs:   make(map[ir.TypeHandle]uint32, 4),
-		forcePointSizeVars:  make(map[int]uint32, 2),
-		workgroupInitVars:   make(map[int]uint32, 2),
-		wrappedFuncIDs:      make(map[wrappedBinaryOp]uint32, 4),
-		f16PolyfillVars:     make(map[uint32]uint32, 4),
-		sampleMaskVars:      make(map[uint32]bool, 2),
-		rayQueryFuncIDs:     make(map[rayQueryFuncKind]uint32, 6),
-		uniformStructTypes:  make(map[ir.TypeHandle]bool, 4),
+		options:               options,
+		typeIDs:               make(map[ir.TypeHandle]uint32, 16),
+		constantIDs:           make(map[ir.ConstantHandle]uint32, 16),
+		globalIDs:             make(map[ir.GlobalVariableHandle]uint32, 4),
+		functionIDs:           make(map[ir.FunctionHandle]uint32, 4),
+		entryInputVars:        make(map[int][]*entryPointInput, 2),
+		entryOutputVars:       make(map[int]*entryPointOutput, 2),
+		entryPointFuncIDs:     make(map[int]uint32, 2),
+		sampledImageTypeIDs:   make(map[uint64]uint32, 4),
+		imageTypeIDs:          make(map[uint64]uint32, 4),
+		scalarTypeIDs:         make(map[uint32]uint32, 8),
+		pointerTypeIDs:        make(map[uint32]uint32, 8),
+		vectorTypeIDs:         make(map[uint32]uint32, 8),
+		matrixTypeIDs:         make(map[uint32]uint32, 4),
+		usedCapabilities:      make(map[spvenums.Capability]bool, 4),
+		usedExtensions:        make(map[string]bool, 2),
+		funcTypeIDs:           make(map[string]uint32, 4),
+		wrappedStorageVars:    make(map[ir.GlobalVariableHandle]bool, 2),
+		blockDecoratedTypes:   make(map[uint32]bool, 4),
+		layoutFreeTypeIDs:     make(map[ir.TypeHandle]uint32, 4),
+		forcePointSizeVars:    make(map[int]uint32, 2),
+		workgroupInitVars:     make(map[int]uint32, 2),
+		wrappedFuncIDs:        make(map[wrappedBinaryOp]uint32, 4),
+		f16PolyfillVars:       make(map[uint32]uint32, 4),
+		sampleMaskVars:        make(map[uint32]bool, 2),
+		rayQueryFuncIDs:       make(map[rayQueryFuncKind]uint32, 6),
+		std140Types:           make(map[ir.TypeHandle]*std140Type),
+		std140ConvertIDs:      make(map[ir.TypeHandle]uint32),
+		layoutCopyIDs:         make(map[layoutCopyKey]uint32),
+		matCx2ColumnIDs:       make(map[ir.TypeHandle]uint32),
+		nullConstantIDs:       make(map[uint32]uint32, 4),
+		fragDepthVars:         make(map[uint32]bool),
+		positionVars:          make(map[uint32]bool),
+		fragDepthRanges:       make(map[uint32]fragDepthRangeAt),
+		fragDepthRangeEPs:     make(map[int]bool),
+		fragDepthRangeGlobals: make(map[ir.GlobalVariableHandle]bool),
 	}
 }
 
@@ -206,11 +277,13 @@ func NewBackend(options Options) *Backend {
 // do not need to call it explicitly.
 func (b *Backend) Reset() {
 	b.module = nil
+	b.versionErr = nil
 
 	// Clear maps — Go 1.21+ clear() keeps capacity, removes all entries
 	clear(b.typeIDs)
 	clear(b.constantIDs)
 	clear(b.globalIDs)
+	clear(b.bindingArrayTypes)
 	clear(b.functionIDs)
 	clear(b.entryInputVars)
 	clear(b.entryOutputVars)
@@ -232,8 +305,19 @@ func (b *Backend) Reset() {
 	clear(b.wrappedFuncIDs)
 	clear(b.f16PolyfillVars)
 	clear(b.sampleMaskVars)
+	b.sampleMaskArrayType = 0
 	clear(b.rayQueryFuncIDs)
-	clear(b.uniformStructTypes)
+	clear(b.std140Types)
+	clear(b.std140ConvertIDs)
+	clear(b.layoutCopyIDs)
+	clear(b.matCx2ColumnIDs)
+	clear(b.nullConstantIDs)
+	clear(b.fragDepthVars)
+	clear(b.positionVars)
+	clear(b.fragDepthRanges)
+	clear(b.fragDepthRangeEPs)
+	clear(b.fragDepthRangeGlobals)
+	b.fragDepthRange = 0
 
 	// Reset scalar IDs
 	b.glslExtID = 0
@@ -294,13 +378,58 @@ func (b *Backend) newIB() *InstructionBuilder {
 	}
 }
 
+// writesEntryPoint reports whether the module written holds entry point i
+// (the mesh and task stages, which the backend never writes, aside).
+func (b *Backend) writesEntryPoint(i int) bool {
+	return b.epIndex == entrypoint.All || i == b.epIndex
+}
+
+// writesGlobal reports whether the module written declares global h.
+func (b *Backend) writesGlobal(h int) bool {
+	return b.filter == nil || b.filter.Globals[h]
+}
+
+// writesFunction reports whether the module written holds function h.
+func (b *Backend) writesFunction(h int) bool {
+	return b.filter == nil || b.filter.Functions[h]
+}
+
 // Compile translates an IR module to SPIR-V binary.
 // The Backend is automatically reset before each compilation, so
 // a single Backend instance can be reused across multiple Compile calls.
 func (b *Backend) Compile(module *ir.Module) ([]byte, error) {
+	if m := b.options.ZeroInitializeWorkgroupMemory; m > backend.ZeroInitWorkgroupNone {
+		return nil, unsupported.Errorf("spirv: ZeroInitializeWorkgroupMemory %v is not supported", m)
+	}
+	epIndex, err := entrypoint.Index(module, b.options.EntryPoint, false)
+	if err != nil {
+		return nil, fmt.Errorf("spirv: %w", err)
+	}
+	p := b.options.BoundsCheckPolicies
+	for _, policy := range []backend.BoundsCheckPolicy{p.Index, p.Buffer, p.ImageLoad, p.BindingArray} {
+		if policy > backend.BoundsCheckUnchecked {
+			return nil, unsupported.Errorf("spirv: BoundsCheckPolicies: %v is not supported", policy)
+		}
+	}
+	if err := irutil.CheckWorkgroupSizesResolved(module); err != nil {
+		return nil, fmt.Errorf("spirv: %w", err)
+	}
+	module, err = irutil.ResolvePendingArraySizes(module)
+	if err != nil {
+		return nil, fmt.Errorf("spirv: %w", err)
+	}
 	// Reset all per-compilation state (maps cleared, slices truncated).
 	b.Reset()
 	b.module = module
+	b.globalExprFn = nil
+	if err := b.typify(); err != nil {
+		return nil, err
+	}
+	b.epIndex, b.filter = epIndex, nil
+	if epIndex != entrypoint.All {
+		f := entrypoint.NewFilter(module, epIndex)
+		b.filter = &f
+	}
 
 	// Reuse or create the ModuleBuilder.
 	if b.builder != nil {
@@ -325,7 +454,7 @@ func (b *Backend) Compile(module *ir.Module) ([]byte, error) {
 	b.glslExtID = b.builder.AddExtInstImport("GLSL.std.450")
 
 	// 4. Memory model
-	b.builder.SetMemoryModel(AddressingModelLogical, MemoryModelGLSL450)
+	b.builder.SetMemoryModel(spvenums.AddressingModelLogical, spvenums.MemoryModelGLSL450)
 
 	// 5. Entry points (deferred until we know function IDs)
 	// Will be added after emitting functions
@@ -333,16 +462,19 @@ func (b *Backend) Compile(module *ir.Module) ([]byte, error) {
 	// 6. Execution modes (deferred)
 	// Will be added after entry points
 
-	// 7. Debug names (if debug enabled)
-	if b.options.Debug {
-		b.emitDebugNames()
-	}
+	// 7. Debug names are emitted after every declaration: the emission needs
+	// the type, constant, global and function IDs (Rust naga writes them at
+	// the end of the module; the builder serializes them as their own section).
 
 	// 8. Types and constants
 	// Must be emitted before decorations because decorations need type IDs.
 	if err := b.emitTypes(); err != nil {
 		return nil, err
 	}
+	if err := b.declareStd140Types(); err != nil {
+		return nil, err
+	}
+	b.emitGlobalExpressions()
 	if err := b.emitConstants(); err != nil {
 		return nil, err
 	}
@@ -357,6 +489,9 @@ func (b *Backend) Compile(module *ir.Module) ([]byte, error) {
 	}
 
 	// 10.5. Entry point interface variables (builtins, locations)
+	if err := b.checkBuiltins(); err != nil {
+		return nil, err
+	}
 	if err := b.emitEntryPointInterfaceVars(); err != nil {
 		return nil, err
 	}
@@ -371,16 +506,25 @@ func (b *Backend) Compile(module *ir.Module) ([]byte, error) {
 		return nil, err
 	}
 
+	// 12.5. Debug names, now that every declaration has an ID (Rust naga's
+	// write_debug_names runs at the end of the module).
+	if b.options.Debug {
+		b.emitDebugNames()
+	}
+
 	// 13. Linkage capability for modules without compilable entry points
 	// Count non-mesh/task entry points (mesh/task are skipped in SPIR-V)
 	compilableEPs := 0
-	for _, ep := range b.module.EntryPoints {
-		if ep.Stage != ir.StageTask && ep.Stage != ir.StageMesh {
+	for i, ep := range b.module.EntryPoints {
+		if b.writesEntryPoint(i) && ep.Stage != ir.StageTask && ep.Stage != ir.StageMesh {
 			compilableEPs++
 		}
 	}
 	if compilableEPs == 0 {
-		b.addCapability(CapabilityLinkage)
+		b.addCapability(spvenums.CapabilityLinkage)
+	}
+	if b.versionErr != nil {
+		return nil, b.versionErr
 	}
 
 	return b.builder.Build(), nil
@@ -389,10 +533,10 @@ func (b *Backend) Compile(module *ir.Module) ([]byte, error) {
 // emitCapabilities adds required SPIR-V capabilities.
 func (b *Backend) emitCapabilities() {
 	// Shader capability is required for all shader stages
-	b.addCapability(CapabilityShader)
+	b.addCapability(spvenums.CapabilityShader)
 
 	// Add user-requested capabilities
-	for _, cap := range b.options.Capabilities {
+	for _, cap := range b.options.ExtraCapabilities {
 		b.addCapability(cap)
 	}
 }
@@ -403,7 +547,7 @@ func (b *Backend) langVersion() uint32 {
 	return (uint32(b.options.Version.Major) << 16) | (uint32(b.options.Version.Minor) << 8)
 }
 
-func (b *Backend) addCapability(capability Capability) {
+func (b *Backend) addCapability(capability spvenums.Capability) {
 	if !b.usedCapabilities[capability] {
 		b.usedCapabilities[capability] = true
 		b.builder.AddCapability(capability)
@@ -411,20 +555,20 @@ func (b *Backend) addCapability(capability Capability) {
 }
 
 // capabilityAvailable checks whether a capability may be used.
-// When CapabilitiesAvailable is nil (the default), all capabilities are
+// When AllowedCapabilities is nil (the default), all capabilities are
 // available. Otherwise, the capability must be present in the set.
-func (b *Backend) capabilityAvailable(capability Capability) bool {
-	if b.options.CapabilitiesAvailable == nil {
+func (b *Backend) capabilityAvailable(capability spvenums.Capability) bool {
+	if b.options.AllowedCapabilities == nil {
 		return true
 	}
-	_, ok := b.options.CapabilitiesAvailable[capability]
+	_, ok := b.options.AllowedCapabilities[capability]
 	return ok
 }
 
 // requireAllCapabilities checks whether all listed capabilities are available.
 // Returns true if they are (and adds them to used set). Returns false if any
 // capability is not available (adds nothing). Matches Rust naga's require_all.
-func (b *Backend) requireAllCapabilities(caps ...Capability) bool {
+func (b *Backend) requireAllCapabilities(caps ...spvenums.Capability) bool {
 	for _, cap := range caps {
 		if !b.capabilityAvailable(cap) {
 			return false
@@ -436,9 +580,21 @@ func (b *Backend) requireAllCapabilities(caps ...Capability) bool {
 	return true
 }
 
-// requireVersion bumps the SPIR-V module version to at least minVersion.
-func (b *Backend) requireVersion(minVersion Version) {
-	b.builder.RequireVersion(minVersion)
+// requireVersion records a *backend.VersionError when the module's version
+// is older than minVersion, which feature needs; Compile returns the first
+// one. As Rust naga does for mesh and ray-tracing shaders
+// (Error::SpirvVersionTooLow), the backend never raises the version the
+// caller asked for: a module newer than the device takes fails only at
+// pipeline creation.
+func (b *Backend) requireVersion(minVersion Version, feature string) {
+	if versionLess(b.options.Version, minVersion) && b.versionErr == nil {
+		b.versionErr = fmt.Errorf("spirv: %w", &backend.VersionError{
+			Space:     backend.VersionSPIRV,
+			Feature:   feature,
+			Required:  backend.Version{Major: minVersion.Major, Minor: minVersion.Minor},
+			Requested: backend.Version{Major: b.options.Version.Major, Minor: b.options.Version.Minor},
+		})
+	}
 }
 
 // addExtension adds a SPIR-V extension without duplicates.
@@ -453,16 +609,16 @@ func (b *Backend) addExtension(name string) {
 // the SPV_EXT_descriptor_indexing extension, and a NonUniform decoration to id.
 // Matches Rust naga's decorate_non_uniform_binding_array_access.
 func (b *Backend) decorateNonUniformBindingArrayAccess(id uint32) {
-	b.addCapability(CapabilityShaderNonUniform)
+	b.addCapability(spvenums.CapabilityShaderNonUniform)
 	b.addExtension("SPV_EXT_descriptor_indexing")
-	b.builder.AddDecorate(id, DecorationNonUniform)
+	b.builder.AddDecorate(id, spvenums.DecorationNonUniform)
 }
 
 // emitDebugNames adds debug names for types, constants, globals, and functions.
 func (b *Backend) emitDebugNames() {
 	// Type names
 	for handle, typ := range b.module.Types {
-		if typ.Name != "" {
+		if emitName(typ.Name, typ.NamePresent) {
 			if id, ok := b.typeIDs[ir.TypeHandle(handle)]; ok {
 				b.builder.AddName(id, typ.Name)
 			}
@@ -471,7 +627,7 @@ func (b *Backend) emitDebugNames() {
 
 	// Constant names
 	for handle, constant := range b.module.Constants {
-		if constant.Name != "" {
+		if emitName(constant.Name, constant.NamePresent) {
 			if id, ok := b.constantIDs[ir.ConstantHandle(handle)]; ok {
 				b.builder.AddName(id, constant.Name)
 			}
@@ -480,7 +636,7 @@ func (b *Backend) emitDebugNames() {
 
 	// Global variable names
 	for handle, global := range b.module.GlobalVariables {
-		if global.Name != "" {
+		if emitName(global.Name, global.NamePresent) {
 			if id, ok := b.globalIDs[ir.GlobalVariableHandle(handle)]; ok {
 				b.builder.AddName(id, global.Name)
 			}
@@ -490,7 +646,7 @@ func (b *Backend) emitDebugNames() {
 	// Function names
 	for handle := range b.module.Functions {
 		fn := &b.module.Functions[handle]
-		if fn.Name != "" {
+		if emitName(fn.Name, fn.NamePresent) {
 			if id, ok := b.functionIDs[ir.FunctionHandle(handle)]; ok {
 				b.builder.AddName(id, fn.Name)
 			}
@@ -500,7 +656,7 @@ func (b *Backend) emitDebugNames() {
 	// Entry point function names
 	for epIdx := range b.module.EntryPoints {
 		ep := &b.module.EntryPoints[epIdx]
-		if ep.Function.Name != "" {
+		if emitName(ep.Function.Name, ep.Function.NamePresent) {
 			if id, ok := b.entryPointFuncIDs[epIdx]; ok {
 				b.builder.AddName(id, ep.Function.Name)
 			}
@@ -524,38 +680,35 @@ func (b *Backend) emitStructMemberDecorations() {
 		}
 
 		for memberIndex, member := range structType.Members {
-			b.builder.AddMemberDecorate(structID, uint32(memberIndex), DecorationOffset, member.Offset)
-
-			// Matrices and (potentially nested) arrays of matrices both require decorations,
-			// so "see through" any arrays to determine if they're needed.
-			// Matches Rust naga's decorate_struct_member (writer.rs ~line 2479-2505).
-			memberInner := b.module.Types[member.Type].Inner
-			for {
-				if arr, ok := memberInner.(ir.ArrayType); ok {
-					memberInner = b.module.Types[arr.Base].Inner
-				} else {
-					break
-				}
-			}
-			if mat, ok := memberInner.(ir.MatrixType); ok {
-				b.builder.AddMemberDecorate(structID, uint32(memberIndex), DecorationColMajor)
-				// Column stride: vec2=2*width, vec3/vec4=4*width (WGSL alignment rules).
-				var rowMul uint32
-				switch mat.Rows {
-				case ir.Vec2:
-					rowMul = 2
-				default:
-					rowMul = 4
-				}
-				stride := rowMul * uint32(mat.Scalar.Width)
-				b.builder.AddMemberDecorate(structID, uint32(memberIndex), DecorationMatrixStride, stride)
-			}
-
-			// Add member names if debug enabled
-			if b.options.Debug && member.Name != "" {
-				b.builder.AddMemberName(structID, uint32(memberIndex), member.Name)
-			}
+			b.decorateStructMember(structID, uint32(memberIndex), member)
 		}
+	}
+}
+
+// decorateStructMember writes the offset of member index of a struct, the
+// layout of a matrix member or (nested) array of matrices, and the member's
+// name (Rust naga's decorate_struct_member).
+func (b *Backend) decorateStructMember(structID, index uint32, member ir.StructMember) {
+	b.builder.AddMemberDecorate(structID, index, spvenums.DecorationOffset, member.Offset)
+	memberInner := b.module.Types[member.Type].Inner
+	for {
+		arr, ok := memberInner.(ir.ArrayType)
+		if !ok {
+			break
+		}
+		memberInner = b.module.Types[arr.Base].Inner
+	}
+	if mat, ok := memberInner.(ir.MatrixType); ok {
+		b.builder.AddMemberDecorate(structID, index, spvenums.DecorationColMajor)
+		// Column stride: vec2=2*width, vec3/vec4=4*width (WGSL alignment rules).
+		rowMul := uint32(4)
+		if mat.Rows == ir.Vec2 {
+			rowMul = 2
+		}
+		b.builder.AddMemberDecorate(structID, index, spvenums.DecorationMatrixStride, rowMul*uint32(mat.Scalar.Width))
+	}
+	if b.options.Debug && emitName(member.Name, member.NamePresent) {
+		b.builder.AddMemberName(structID, index, member.Name)
 	}
 }
 
@@ -631,7 +784,7 @@ func (b *Backend) emitType(handle ir.TypeHandle) (uint32, error) {
 
 		// Add ArrayStride decoration if stride > 0
 		if inner.Stride > 0 {
-			b.builder.AddDecorate(id, DecorationArrayStride, inner.Stride)
+			b.builder.AddDecorate(id, spvenums.DecorationArrayStride, inner.Stride)
 		}
 
 	case ir.StructType:
@@ -657,17 +810,18 @@ func (b *Backend) emitType(handle ir.TypeHandle) (uint32, error) {
 		// Structs with runtime arrays get Block decoration during type emission.
 		// Matches Rust naga writer.rs:1556-1558.
 		if hasRuntimeArray {
-			b.builder.AddDecorate(id, DecorationBlock)
+			b.builder.AddDecorate(id, spvenums.DecorationBlock)
 			b.blockDecoratedTypes[id] = true
 		}
 
 	case ir.PointerType:
-		baseID, err := b.emitType(inner.Base)
+		storageClass, err := addressSpaceToStorageClass(inner.Space)
 		if err != nil {
 			return 0, err
 		}
-
-		storageClass, err := addressSpaceToStorageClass(inner.Space)
+		// A pointer into a layout-free variable points to its layout-free
+		// type (a ptr<function> parameter takes a local's pointer).
+		baseID, err := b.layoutTypeID(inner.Base, !b.layoutFree(storageClass))
 		if err != nil {
 			return 0, err
 		}
@@ -683,7 +837,7 @@ func (b *Backend) emitType(handle ir.TypeHandle) (uint32, error) {
 		id = b.builder.AllocID()
 		builder := b.newIB()
 		builder.AddWord(id)
-		b.builder.types = append(b.builder.types, builder.Build(OpTypeSampler))
+		b.builder.types = append(b.builder.types, builder.Build(spvenums.OpTypeSampler))
 		b.samplerTypeID = id
 
 	case ir.ImageType:
@@ -715,10 +869,10 @@ func (b *Backend) emitType(handle ir.TypeHandle) (uint32, error) {
 		// Atomic types in SPIR-V are just the underlying scalar type
 		// The atomicity is expressed through OpAtomic* instructions
 		if inner.Scalar.Width == 8 {
-			b.addCapability(CapabilityInt64Atomics)
+			b.addCapability(spvenums.CapabilityInt64Atomics)
 		}
 		if inner.Scalar.Kind == ir.ScalarFloat && inner.Scalar.Width == 4 {
-			b.addCapability(CapabilityAtomicFloat32AddEXT)
+			b.addCapability(spvenums.CapabilityAtomicFloat32AddEXT)
 			b.addExtension("SPV_EXT_shader_atomic_float_add")
 		}
 		var err error
@@ -750,17 +904,17 @@ func (b *Backend) emitType(handle ir.TypeHandle) (uint32, error) {
 		id = b.builder.AllocID()
 		builder := b.newIB()
 		builder.AddWord(id)
-		b.builder.types = append(b.builder.types, builder.Build(OpTypeAccelerationStructureKHR))
+		b.builder.types = append(b.builder.types, builder.Build(spvenums.OpTypeAccelerationStructureKHR))
 
 	case ir.RayQueryType:
 		// OpTypeRayQueryKHR
 		id = b.builder.AllocID()
 		builder := b.newIB()
 		builder.AddWord(id)
-		b.builder.types = append(b.builder.types, builder.Build(OpTypeRayQueryKHR))
+		b.builder.types = append(b.builder.types, builder.Build(spvenums.OpTypeRayQueryKHR))
 
 	default:
-		return 0, fmt.Errorf("unsupported type: %T", inner)
+		return 0, unsupported.Errorf("unsupported type: %T", inner)
 	}
 
 	// Cache the result
@@ -853,7 +1007,7 @@ func (b *Backend) emitTypeWithoutLayout(handle ir.TypeHandle) (uint32, error) {
 // Uses cache to ensure type deduplication (SPIR-V requires unique types).
 func (b *Backend) emitScalarType(scalar ir.ScalarType) (uint32, error) {
 	// Concretize abstract types — they should have been removed by compact,
-	// but may survive in ExpressionTypes. AbstractInt→I32, AbstractFloat→F32.
+	// but an abstract literal is still typed abstract. AbstractInt→I32, AbstractFloat→F32.
 	switch scalar.Kind {
 	case ir.ScalarAbstractInt:
 		scalar = ir.ScalarType{Kind: ir.ScalarSint, Width: 4}
@@ -880,15 +1034,15 @@ func (b *Backend) emitScalarType(scalar ir.ScalarType) (uint32, error) {
 		// Add required capabilities for non-32-bit floats
 		switch widthBits {
 		case 16:
-			b.addCapability(CapabilityFloat16)
-			b.addCapability(CapabilityStorageBuffer16BitAccess)
-			b.addCapability(CapabilityUniformAndStorageBuffer16BitAccess)
+			b.addCapability(spvenums.CapabilityFloat16)
+			b.addCapability(spvenums.CapabilityStorageBuffer16BitAccess)
+			b.addCapability(spvenums.CapabilityUniformAndStorageBuffer16BitAccess)
 			b.addExtension("SPV_KHR_16bit_storage")
 			if b.options.UseStorageInputOutput16 {
-				b.addCapability(CapabilityStorageInputOutput16)
+				b.addCapability(spvenums.CapabilityStorageInputOutput16)
 			}
 		case 64:
-			b.addCapability(CapabilityFloat64)
+			b.addCapability(spvenums.CapabilityFloat64)
 		}
 		id = b.builder.AddTypeFloat(widthBits)
 
@@ -897,11 +1051,11 @@ func (b *Backend) emitScalarType(scalar ir.ScalarType) (uint32, error) {
 		// Add required capabilities for non-32-bit integers
 		switch widthBits {
 		case 8:
-			b.addCapability(CapabilityInt8)
+			b.addCapability(spvenums.CapabilityInt8)
 		case 16:
-			b.addCapability(CapabilityInt16)
+			b.addInt16Capabilities()
 		case 64:
-			b.addCapability(CapabilityInt64)
+			b.addCapability(spvenums.CapabilityInt64)
 		}
 		id = b.builder.AddTypeInt(widthBits, true)
 
@@ -910,11 +1064,11 @@ func (b *Backend) emitScalarType(scalar ir.ScalarType) (uint32, error) {
 		// Add required capabilities for non-32-bit integers
 		switch widthBits {
 		case 8:
-			b.addCapability(CapabilityInt8)
+			b.addCapability(spvenums.CapabilityInt8)
 		case 16:
-			b.addCapability(CapabilityInt16)
+			b.addInt16Capabilities()
 		case 64:
-			b.addCapability(CapabilityInt64)
+			b.addCapability(spvenums.CapabilityInt64)
 		}
 		id = b.builder.AddTypeInt(widthBits, false)
 
@@ -925,6 +1079,21 @@ func (b *Backend) emitScalarType(scalar ir.ScalarType) (uint32, error) {
 	// Cache and return
 	b.scalarTypeIDs[key] = id
 	return id, nil
+}
+
+// addInt16Capabilities declares what a 16-bit integer type needs, as Rust
+// naga's Writer::make_scalar and request_type_capabilities do: Int16, the
+// 16-bit storage capabilities (a value may live in a uniform or storage
+// buffer) with SPV_KHR_16bit_storage, and StorageInputOutput16 when the
+// option asks for it.
+func (b *Backend) addInt16Capabilities() {
+	b.addCapability(spvenums.CapabilityInt16)
+	b.addCapability(spvenums.CapabilityStorageBuffer16BitAccess)
+	b.addCapability(spvenums.CapabilityUniformAndStorageBuffer16BitAccess)
+	b.addExtension("SPV_KHR_16bit_storage")
+	if b.options.UseStorageInputOutput16 {
+		b.addCapability(spvenums.CapabilityStorageInputOutput16)
+	}
 }
 
 // getVoidType returns the cached void type ID, creating it if needed.
@@ -954,7 +1123,7 @@ func (b *Backend) getFuncType(returnTypeID uint32, paramTypeIDs []uint32) uint32
 
 // emitPointerType emits a pointer type and returns its SPIR-V ID.
 // Uses cache to ensure type deduplication.
-func (b *Backend) emitPointerType(storageClass StorageClass, baseTypeID uint32) uint32 {
+func (b *Backend) emitPointerType(storageClass spvenums.StorageClass, baseTypeID uint32) uint32 {
 	// Create cache key: (storageClass << 24) | baseTypeID
 	// This works for baseTypeID up to 16M which is plenty
 	key := (uint32(storageClass) << 24) | baseTypeID
@@ -1034,16 +1203,16 @@ func (b *Backend) emitImageType(sampledTypeID uint32, img ir.ImageType) uint32 {
 	switch img.Dim {
 	case ir.Dim1D:
 		if isSampled {
-			b.addCapability(CapabilitySampled1D)
+			b.addCapability(spvenums.CapabilitySampled1D)
 		} else {
-			b.addCapability(CapabilityImage1D)
+			b.addCapability(spvenums.CapabilityImage1D)
 		}
 	case ir.DimCube:
 		if img.Arrayed {
 			if isSampled {
-				b.addCapability(CapabilitySampledCubeArray)
+				b.addCapability(spvenums.CapabilitySampledCubeArray)
 			} else {
-				b.addCapability(CapabilityImageCubeArray)
+				b.addCapability(spvenums.CapabilityImageCubeArray)
 			}
 		}
 	}
@@ -1101,13 +1270,13 @@ func (b *Backend) emitImageType(sampledTypeID uint32, img ir.ImageType) uint32 {
 	builder.AddWord(sampled)
 
 	// Image format (for storage images; Unknown for sampled)
-	var imageFormat ImageFormat
+	var imageFormat spvenums.ImageFormat
 	if img.Class == ir.ImageClassStorage {
 		imageFormat = StorageFormatToImageFormat(img.StorageFormat)
 	}
 	builder.AddWord(uint32(imageFormat))
 
-	b.builder.types = append(b.builder.types, builder.Build(OpTypeImage))
+	b.builder.types = append(b.builder.types, builder.Build(spvenums.OpTypeImage))
 
 	// Cache the type for reuse
 	b.imageTypeIDs[cacheKey] = id
@@ -1135,9 +1304,9 @@ func (b *Backend) requestImageFormatCapabilities(format ir.StorageFormat) {
 	case ir.StorageFormatR64Uint, ir.StorageFormatR64Sint:
 		// 64-bit integer storage image formats require extension and capability
 		b.addExtension("SPV_EXT_shader_image_int64")
-		b.addCapability(CapabilityInt64ImageEXT)
+		b.addCapability(spvenums.CapabilityInt64ImageEXT)
 	default:
-		b.addCapability(CapabilityStorageImageExtendedFormats)
+		b.addCapability(spvenums.CapabilityStorageImageExtendedFormats)
 	}
 }
 
@@ -1175,29 +1344,334 @@ func (b *Backend) entryPointWritesFragDepth(ep ir.EntryPoint) bool {
 }
 
 // addressSpaceToStorageClass converts IR AddressSpace to SPIR-V StorageClass.
-func addressSpaceToStorageClass(space ir.AddressSpace) (StorageClass, error) {
+func addressSpaceToStorageClass(space ir.AddressSpace) (spvenums.StorageClass, error) {
 	switch space {
 	case ir.SpaceFunction:
-		return StorageClassFunction, nil
+		return spvenums.StorageClassFunction, nil
 	case ir.SpacePrivate:
-		return StorageClassPrivate, nil
+		return spvenums.StorageClassPrivate, nil
 	case ir.SpaceWorkGroup:
-		return StorageClassWorkgroup, nil
+		return spvenums.StorageClassWorkgroup, nil
 	case ir.SpaceUniform:
-		return StorageClassUniform, nil
+		return spvenums.StorageClassUniform, nil
 	case ir.SpaceStorage:
-		return StorageClassStorageBuffer, nil
-	case ir.SpacePushConstant:
-		return StorageClassPushConstant, nil
+		return spvenums.StorageClassStorageBuffer, nil
 	case ir.SpaceHandle:
-		return StorageClassUniformConstant, nil
+		return spvenums.StorageClassUniformConstant, nil
 	case ir.SpaceImmediate:
-		return StorageClassPushConstant, nil
+		return spvenums.StorageClassPushConstant, nil
 	case ir.SpaceTaskPayload:
-		return StorageClassTaskPayloadWorkgroupEXT, nil
+		return spvenums.StorageClassTaskPayloadWorkgroupEXT, nil
 	default:
 		return 0, fmt.Errorf("spirv: unknown address space: %v", space)
 	}
+}
+
+// emitLiteralConstant emits a literal value as a module-scope SPIR-V constant.
+// Constants live in the types/constants section, so the same instruction serves
+// both in-function literals and module-scope initializers.
+func (b *Backend) emitLiteralConstant(value ir.LiteralValue) (uint32, error) {
+	switch v := value.(type) {
+	case ir.LiteralF32:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 4})
+		if err != nil {
+			return 0, err
+		}
+		return b.builder.AddConstantFloat32(typeID, float32(v)), nil
+
+	case ir.LiteralF64:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 8})
+		if err != nil {
+			return 0, err
+		}
+		return b.builder.AddConstantFloat64(typeID, float64(v)), nil
+
+	case ir.LiteralU32:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
+		if err != nil {
+			return 0, err
+		}
+		return b.builder.AddConstant(typeID, uint32(v)), nil
+
+	case ir.LiteralI32:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 4})
+		if err != nil {
+			return 0, err
+		}
+		return b.builder.AddConstant(typeID, uint32(v)), nil
+
+	case ir.LiteralAbstractInt:
+		// Abstract integers default to i32 in SPIR-V
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 4})
+		if err != nil {
+			return 0, err
+		}
+		return b.builder.AddConstant(typeID, uint32(int32(v))), nil
+
+	case ir.LiteralAbstractFloat:
+		// Abstract floats default to f32 in SPIR-V
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 4})
+		if err != nil {
+			return 0, err
+		}
+		return b.builder.AddConstantFloat32(typeID, float32(v)), nil
+
+	case ir.LiteralF16:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 2})
+		if err != nil {
+			return 0, err
+		}
+		// F16 is stored as a 32-bit word with the 16-bit float in the low bits.
+		// Convert float32 value to float16 bit representation (IEEE 754 half-precision).
+		return b.builder.AddConstant(typeID, float32ToF16Bits(float32(v))), nil
+
+	case ir.LiteralU16:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 2})
+		if err != nil {
+			return 0, err
+		}
+		return b.builder.AddConstant(typeID, uint32(v)), nil
+
+	case ir.LiteralI16:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 2})
+		if err != nil {
+			return 0, err
+		}
+		// A signed type narrower than 32 bits is sign-extended into its word
+		// (SPIR-V 2.2.1 "Literal"; Rust: value as i32 as u32).
+		return b.builder.AddConstant(typeID, uint32(int32(v))), nil
+
+	case ir.LiteralI64:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 8})
+		if err != nil {
+			return 0, err
+		}
+		bits := uint64(v)
+		return b.builder.AddConstant(typeID, uint32(bits&0xFFFFFFFF), uint32(bits>>32)), nil
+
+	case ir.LiteralU64:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 8})
+		if err != nil {
+			return 0, err
+		}
+		bits := uint64(v)
+		return b.builder.AddConstant(typeID, uint32(bits&0xFFFFFFFF), uint32(bits>>32)), nil
+
+	case ir.LiteralBool:
+		typeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarBool, Width: 1})
+		if err != nil {
+			return 0, err
+		}
+		if v {
+			// OpConstantTrue
+			resultID := b.builder.AllocID()
+			builder := b.newIB()
+			builder.AddWord(typeID)
+			builder.AddWord(resultID)
+			b.builder.types = append(b.builder.types, builder.Build(spvenums.OpConstantTrue))
+			return resultID, nil
+		}
+		// OpConstantFalse
+		resultID := b.builder.AllocID()
+		builder := b.newIB()
+		builder.AddWord(typeID)
+		builder.AddWord(resultID)
+		b.builder.types = append(b.builder.types, builder.Build(spvenums.OpConstantFalse))
+		return resultID, nil
+
+	default:
+		return 0, unsupported.Errorf("unsupported literal type: %T", v)
+	}
+}
+
+// errInitNotFolded marks a module-scope initializer the WGSL front-end left as
+// a Unary or Binary expression instead of folding it to a constant, such as the
+// negated suffixed literal in `var<private> v = vec2<f16>(-1.0h, 2.0h)`. The
+// shader is valid, so rejecting it would be wrong; until the front-end folds
+// these, a constant built from one is OpConstantNull and a variable starts
+// without an initializer, as before this backend read GlobalExpressions.
+var errInitNotFolded = errors.New("initializer is not folded to a constant")
+
+// errGlobalExprCycle is what an expression reports while it is being written,
+// so an expression that reaches itself through its operands fails instead of
+// recursing.
+var errGlobalExprCycle = errors.New("global expression refers to itself")
+
+// globalExprConst is the constant written for one module-scope expression.
+type globalExprConst struct {
+	id      uint32
+	err     error // why the expression is not a constant; id is 0 when set
+	written bool
+}
+
+// emitGlobalExpressions writes every module-scope expression as a SPIR-V
+// constant, in arena order, into globalExprs.
+//
+// This is Rust naga's "write all const-expressions as constants" pass. The arena
+// lists operands first (naga.ProcessOverrides rebuilds it in order, as Rust
+// does); an operand the pass has not reached yet is still written on demand, so
+// an arena in another order also works.
+//
+// An expression that cannot be a constant is not an error here: its error is
+// kept and reported only if a constant or global variable takes the expression
+// as its initializer.
+//
+// A constant has no value of its own: it is the constant written for its Init
+// expression (Rust's constant_ids[constant.init]), so every constant's value
+// is written here, in arena order, as Rust's writer does.
+func (b *Backend) emitGlobalExpressions() {
+	b.globalExprs = append(b.globalExprs[:0], make([]globalExprConst, len(b.module.GlobalExpressions))...)
+	for handle := range b.module.GlobalExpressions {
+		_, _ = b.globalExpr(ir.ExpressionHandle(handle))
+	}
+}
+
+// globalExpr returns the constant written for a module-scope expression,
+// writing it first if the pass has not reached it yet.
+func (b *Backend) globalExpr(handle ir.ExpressionHandle) (uint32, error) {
+	if int(handle) >= len(b.globalExprs) {
+		return 0, fmt.Errorf("global expression %d out of range (%d global expressions)", handle, len(b.globalExprs))
+	}
+	if !b.globalExprs[handle].written {
+		b.globalExprs[handle] = globalExprConst{err: errGlobalExprCycle, written: true}
+		id, err := b.emitGlobalExpression(handle)
+		b.globalExprs[handle] = globalExprConst{id: id, err: err, written: true}
+	}
+	return b.globalExprs[handle].id, b.globalExprs[handle].err
+}
+
+// emitGlobalExpression writes one module-scope expression as a SPIR-V constant.
+// It mirrors Rust naga's write_constant_expr.
+func (b *Backend) emitGlobalExpression(handle ir.ExpressionHandle) (uint32, error) {
+	switch kind := b.module.GlobalExpressions[handle].Kind.(type) {
+	case ir.Literal:
+		return b.emitLiteralConstant(kind.Value)
+
+	case ir.ExprConstant:
+		return b.emitConstant(kind.Constant)
+
+	case ir.ExprZeroValue:
+		typeID, err := b.emitType(kind.Type)
+		if err != nil {
+			return 0, err
+		}
+		return b.builder.AddConstantNull(typeID), nil
+
+	case ir.ExprCompose:
+		return b.emitGlobalCompose(kind)
+
+	case ir.ExprSplat:
+		valueID, err := b.globalExpr(kind.Value)
+		if err != nil {
+			return 0, err
+		}
+		res, err := b.exprType(b.globalExpressions(), handle)
+		if err != nil {
+			return 0, err
+		}
+		typeID, err := b.resolveTypeResolution(res)
+		if err != nil {
+			return 0, err
+		}
+		componentIDs := make([]uint32, kind.Size)
+		for i := range componentIDs {
+			componentIDs[i] = valueID
+		}
+		return b.builder.AddConstantComposite(typeID, componentIDs...), nil
+
+	case ir.ExprOverride:
+		return 0, fmt.Errorf("override %d used as a constant initializer: %w", kind.Override, ir.ErrUnresolvedOverride)
+
+	case ir.ExprUnary, ir.ExprBinary:
+		return 0, errInitNotFolded
+
+	default:
+		return 0, fmt.Errorf("%T is not a constant expression", kind)
+	}
+}
+
+// emitGlobalCompose writes a module-scope Compose as OpConstantComposite.
+//
+// SPIR-V wants a vector's constituents to be exactly its scalars, but
+// vec3<f32>(vec2<f32>(1, 2), 3) is a Compose of two components, so a vector's
+// components are flattened first.
+func (b *Backend) emitGlobalCompose(compose ir.ExprCompose) (uint32, error) {
+	typeID, err := b.emitType(compose.Type)
+	if err != nil {
+		return 0, err
+	}
+	vector, isVector := b.module.Types[compose.Type].Inner.(ir.VectorType)
+
+	components := irutil.FlattenCompose(b.module, compose.Type, compose.Components)
+	componentIDs := make([]uint32, 0, len(components))
+	for _, component := range components {
+		if isVector && int(component) < len(b.module.GlobalExpressions) {
+			// A vector ZeroValue has no scalar expressions to flatten into.
+			if zero, ok := b.module.GlobalExpressions[component].Kind.(ir.ExprZeroValue); ok {
+				if zeroVector, ok := b.module.Types[zero.Type].Inner.(ir.VectorType); ok {
+					scalarID, err := b.emitScalarType(zeroVector.Scalar)
+					if err != nil {
+						return 0, err
+					}
+					nullID := b.builder.AddConstantNull(scalarID)
+					for range zeroVector.Size {
+						componentIDs = append(componentIDs, nullID)
+					}
+					continue
+				}
+			}
+		}
+		id, err := b.globalExpr(component)
+		if err != nil {
+			return 0, err
+		}
+		componentIDs = append(componentIDs, id)
+	}
+
+	if isVector && len(componentIDs) != int(vector.Size) {
+		return 0, fmt.Errorf("vector constant has %d components, want %d", len(componentIDs), vector.Size)
+	}
+	return b.builder.AddConstantComposite(typeID, componentIDs...), nil
+}
+
+// globalVarInitID resolves a global variable's initializer to a SPIR-V constant ID.
+//
+// A scalar init reaches us as a Constant handle, but a composite one — the
+// `var<private> K: vec3<f32> = vec3<f32>(...)` form — only ever sets InitExpr,
+// pointing into Module.GlobalExpressions. Reading Init alone dropped those
+// initializers, leaving the variable zeroed with nothing to say so.
+func (b *Backend) globalVarInitID(global *ir.GlobalVariable) (uint32, bool, error) {
+	if global.Init != nil {
+		id, err := b.emitConstant(*global.Init)
+		if err != nil {
+			return 0, false, err
+		}
+		return id, true, nil
+	}
+	if global.InitExpr == nil {
+		return 0, false, nil
+	}
+	id, err := b.globalExpr(*global.InitExpr)
+	if errors.Is(err, errInitNotFolded) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("global variable %q: %w", global.Name, err)
+	}
+	return id, true, nil
+}
+
+// constantNull returns the OpConstantNull of a type, written once per type.
+// A function or private variable declared without an initializer starts as
+// the zero value of its type (WGSL "var Declarations"), so it gets this as
+// its OpVariable initializer, as Rust naga's writer does.
+func (b *Backend) constantNull(typeID uint32) uint32 {
+	if id, ok := b.nullConstantIDs[typeID]; ok {
+		return id
+	}
+	id := b.builder.AddConstantNull(typeID)
+	b.nullConstantIDs[typeID] = id
+	return id
 }
 
 // emitConstants emits all IR constants to SPIR-V.
@@ -1210,199 +1684,45 @@ func (b *Backend) emitConstants() error {
 	return nil
 }
 
-// emitConstant emits a single IR constant and returns its SPIR-V ID.
+// emitConstant returns the SPIR-V ID of an IR constant: the constant written
+// for its Init expression, as Rust naga's constant_ids[constant.init]. The
+// initializer the front-end left unfolded (errInitNotFolded) is the zero value
+// of the constant's type.
 func (b *Backend) emitConstant(handle ir.ConstantHandle) (uint32, error) {
-	// Check cache
 	if id, ok := b.constantIDs[handle]; ok {
 		return id, nil
 	}
-
 	constant := &b.module.Constants[handle]
-
-	// Get type ID
 	typeID, err := b.emitType(constant.Type)
 	if err != nil {
 		return 0, err
 	}
-
-	var id uint32
-
-	switch value := constant.Value.(type) {
-	case ir.ScalarValue:
-		scalarID, err := b.emitScalarConstant(typeID, value)
-		if err != nil {
-			return 0, err
-		}
-		id = scalarID
-
-	case ir.CompositeValue:
-		// Emit all component constants first
-		componentIDs := make([]uint32, len(value.Components))
-		for i, componentHandle := range value.Components {
-			componentID, err := b.emitConstant(componentHandle)
-			if err != nil {
-				return 0, err
-			}
-			componentIDs[i] = componentID
-		}
-
-		id = b.builder.AddConstantComposite(typeID, componentIDs...)
-
-	case ir.ZeroConstantValue:
-		// Zero-initialized constant -> OpConstantNull
+	id, err := b.globalExpr(constant.Init)
+	switch {
+	case errors.Is(err, errInitNotFolded):
 		id = b.builder.AddConstantNull(typeID)
-
-	case nil:
-		// Constant with no inline value — emit OpConstantNull as fallback.
-		// In Rust naga, the init expression in GlobalExpressions would be used,
-		// but our backend doesn't yet process GlobalExpressions fully.
-		id = b.builder.AddConstantNull(typeID)
-
-	default:
-		return 0, fmt.Errorf("unsupported constant value type: %T", value)
+	case err != nil:
+		return 0, fmt.Errorf("constant %q: %w", constant.Name, err)
 	}
-
-	// Cache the result
 	b.constantIDs[handle] = id
 	return id, nil
 }
 
-// emitScalarConstant emits a scalar constant.
-func (b *Backend) emitScalarConstant(typeID uint32, value ir.ScalarValue) (uint32, error) {
-	switch value.Kind {
-	case ir.ScalarBool:
-		if value.Bits != 0 {
-			// OpConstantTrue
-			id := b.builder.AllocID()
-			builder := b.newIB()
-			builder.AddWord(typeID)
-			builder.AddWord(id)
-			b.builder.types = append(b.builder.types, builder.Build(OpConstantTrue))
-			return id, nil
-		}
-		// OpConstantFalse
-		id := b.builder.AllocID()
-		builder := b.newIB()
-		builder.AddWord(typeID)
-		builder.AddWord(id)
-		b.builder.types = append(b.builder.types, builder.Build(OpConstantFalse))
-		return id, nil
-
-	case ir.ScalarFloat:
-		// Determine width from type
-		scalarType, err := b.resolveScalarType(typeID)
-		if err != nil {
-			return 0, fmt.Errorf("spirv: emitScalarConstant float: %w", err)
-		}
-		switch scalarType.Width {
-		case 2:
-			// 16-bit float: bits contain f16 bit pattern in low 16 bits,
-			// stored in a single 32-bit literal word
-			return b.builder.AddConstant(typeID, uint32(value.Bits)&0xFFFF), nil
-		case 4:
-			// 32-bit float
-			return b.builder.AddConstantFloat32(typeID, math.Float32frombits(uint32(value.Bits))), nil
-		default:
-			// 64-bit float
-			return b.builder.AddConstantFloat64(typeID, math.Float64frombits(value.Bits)), nil
-		}
-
-	case ir.ScalarSint, ir.ScalarUint, ir.ScalarAbstractInt:
-		// Concretize abstract int to i32 for SPIR-V
-		if value.Kind == ir.ScalarAbstractInt {
-			return b.builder.AddConstant(typeID, uint32(value.Bits)), nil
-		}
-		// For integers, just pass the bits directly
-		// Handle 64-bit integers (need two words)
-		scalarType, err := b.resolveScalarType(typeID)
-		if err != nil {
-			return 0, fmt.Errorf("spirv: emitScalarConstant int: %w", err)
-		}
-		if scalarType.Width == 8 {
-			// 64-bit integer
-			lowBits := uint32(value.Bits & 0xFFFFFFFF)
-			highBits := uint32(value.Bits >> 32)
-			return b.builder.AddConstant(typeID, lowBits, highBits), nil
-		}
-		// 32-bit or smaller integer
-		return b.builder.AddConstant(typeID, uint32(value.Bits)), nil
-
-	case ir.ScalarAbstractFloat:
-		// Concretize abstract float to f32 for SPIR-V
-		return b.builder.AddConstantFloat32(typeID, math.Float32frombits(uint32(value.Bits))), nil
-
-	default:
-		return 0, fmt.Errorf("spirv: unknown scalar kind: %v", value.Kind)
-	}
-}
-
-// resolveScalarType finds the ScalarType for a SPIR-V type ID, unwrapping AtomicType if needed.
-func (b *Backend) resolveScalarType(typeID uint32) (ir.ScalarType, error) {
-	handle, err := b.findTypeHandleByID(typeID)
-	if err != nil {
-		return ir.ScalarType{}, fmt.Errorf("spirv: resolveScalarType: %w", err)
-	}
-	typ := &b.module.Types[handle]
-	switch inner := typ.Inner.(type) {
-	case ir.ScalarType:
-		return inner, nil
-	case ir.AtomicType:
-		return inner.Scalar, nil
-	default:
-		return ir.ScalarType{}, fmt.Errorf("spirv: expected ScalarType or AtomicType, got %T", typ.Inner)
-	}
-}
-
-// findTypeHandleByID finds the IR TypeHandle for a given SPIR-V type ID.
-func (b *Backend) findTypeHandleByID(id uint32) (ir.TypeHandle, error) {
-	for handle, typeID := range b.typeIDs {
-		if typeID == id {
-			return handle, nil
-		}
-	}
-	return 0, fmt.Errorf("spirv: type ID %d not found in cache", id)
-}
-
-// OpConstantTrue represents OpConstantTrue opcode.
-const OpConstantTrue OpCode = 41
-
-// OpConstantFalse represents OpConstantFalse opcode.
-const OpConstantFalse OpCode = 42
-
-// OpTypeSampler represents OpTypeSampler opcode.
-const OpTypeSampler OpCode = 26
-
-// OpTypeImage represents OpTypeImage opcode.
-const OpTypeImage OpCode = 25
-
-// OpTypeAccelerationStructureKHR represents OpTypeAccelerationStructureKHR.
-const OpTypeAccelerationStructureKHR OpCode = 5341
-
-// OpTypeRayQueryKHR represents OpTypeRayQueryKHR.
-const OpTypeRayQueryKHR OpCode = 4472
-
-// OpArrayLength gets the length of a runtime-sized array in a storage buffer struct.
-// Result type must be u32. Operands: struct pointer, member index.
-const OpArrayLength OpCode = 68
-
-// OpCopyLogical performs a logical copy between composite types with different
-// decorations (e.g., layout-free Workgroup type → decorated Storage type).
-// Requires SPIR-V 1.4+. Both types must be logically equivalent (same structure).
-const OpCopyLogical OpCode = 400
-
 // emitGlobals emits all global variables to SPIR-V.
 func (b *Backend) emitGlobals() error {
 	for handle, global := range b.module.GlobalVariables {
+		if !b.writesGlobal(handle) {
+			continue // Rust writes a dummy: no OpVariable, the handles stay
+		}
 		// Skip TaskPayload globals — mesh/task shaders not supported in SPIR-V (matches Rust naga)
 		if global.Space == ir.SpaceTaskPayload {
 			continue
 		}
 
-		// Get the variable type.
-		// Workgroup variables must NOT have layout decorations (ArrayStride, Offset,
-		// MatrixStride) per VUID-StandaloneSpirv-None-10684. Use layout-free types.
+		// Get the variable type: layout-free where Vulkan forbids layout
+		// decorations (layoutFree).
 		var varType uint32
-		if global.Space == ir.SpaceWorkGroup {
+		if sc, scErr := addressSpaceToStorageClass(global.Space); scErr == nil && b.layoutFree(sc) {
 			var err error
 			varType, err = b.emitTypeWithoutLayout(global.Type)
 			if err != nil {
@@ -1416,22 +1736,61 @@ func (b *Backend) emitGlobals() error {
 			}
 		}
 
+		// Resolve the binding first: its BindingMap entry may resize a
+		// binding array (Rust naga write_global_variable).
+		var bindTarget BindingInfo
+		if global.Binding != nil {
+			var err error
+			bindTarget, err = b.resolveResourceBinding(*global.Binding)
+			if err != nil {
+				return err
+			}
+			if id, ok, err := b.remappedBindingArrayType(&global, bindTarget); err != nil {
+				return err
+			} else if ok {
+				varType = id
+			}
+		}
+
 		// Determine if this variable needs a wrapper struct (matching Rust naga's
 		// global_needs_wrapper logic). In SPIR-V, Uniform/Storage variables must be
 		// typed as OpTypeStruct with Block decoration.
-		needsWrap := b.globalNeedsWrapper(global)
+		carriesRange, err := b.carriesFragDepthRange(ir.GlobalVariableHandle(handle))
+		if err != nil {
+			return err
+		}
+		needsWrap := b.globalNeedsWrapper(global) || carriesRange
 		if needsWrap {
-			wrapperStruct := b.builder.AddTypeStruct(varType)
-			b.builder.AddDecorate(wrapperStruct, DecorationBlock)
-			b.builder.AddMemberDecorate(wrapperStruct, 0, DecorationOffset, 0)
-			// Add matrix layout decorations if member is a matrix type
-			b.addMatrixLayoutIfNeeded(wrapperStruct, 0, global.Type)
+			std140, isStd140 := b.std140Types[global.Type]
+			isStd140 = isStd140 && global.Space == ir.SpaceUniform
+			if isStd140 {
+				varType = std140.id
+			}
+			members := []uint32{varType}
+			if carriesRange {
+				f32TypeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 4})
+				if err != nil {
+					return err
+				}
+				members = append(members, f32TypeID, f32TypeID)
+				b.fragDepthRangeGlobals[ir.GlobalVariableHandle(handle)] = true
+			}
+			wrapperStruct := b.builder.AddTypeStruct(members...)
+			b.builder.AddDecorate(wrapperStruct, spvenums.DecorationBlock)
+			b.builder.AddMemberDecorate(wrapperStruct, 0, spvenums.DecorationOffset, 0)
+			if carriesRange {
+				b.builder.AddMemberDecorate(wrapperStruct, 1, spvenums.DecorationOffset, b.options.ClampFragDepth.Offset)
+				b.builder.AddMemberDecorate(wrapperStruct, 2, spvenums.DecorationOffset, b.options.ClampFragDepth.Offset+4)
+			}
+			if !isStd140 {
+				b.addMatrixLayoutIfNeeded(wrapperStruct, 0, global.Type)
+			}
 			varType = wrapperStruct
 			b.wrappedStorageVars[ir.GlobalVariableHandle(handle)] = true
 		} else if b.needsBlockDecoration(global.Space, global.Type) && !b.blockDecoratedTypes[varType] {
 			// Struct that doesn't need wrapping (e.g., has dynamic array as last member)
 			// still needs Block decoration directly.
-			b.builder.AddDecorate(varType, DecorationBlock)
+			b.builder.AddDecorate(varType, spvenums.DecorationBlock)
 			b.blockDecoratedTypes[varType] = true
 		} else if global.Space == ir.SpaceStorage {
 			// For Storage BindingArray globals, the base type needs Block decoration.
@@ -1455,7 +1814,7 @@ func (b *Backend) emitGlobals() error {
 						return err
 					}
 					if !b.blockDecoratedTypes[baseTypeID] {
-						b.builder.AddDecorate(baseTypeID, DecorationBlock)
+						b.builder.AddDecorate(baseTypeID, spvenums.DecorationBlock)
 						b.blockDecoratedTypes[baseTypeID] = true
 					}
 				}
@@ -1471,7 +1830,7 @@ func (b *Backend) emitGlobals() error {
 		// StorageBuffer storage class is core in SPIR-V 1.3+.
 		// For earlier versions, declare the required extension.
 		// Matches Rust naga writer.rs:2580.
-		if storageClass == StorageClassStorageBuffer && b.langVersion() < 0x00010300 {
+		if storageClass == spvenums.StorageClassStorageBuffer && b.langVersion() < 0x00010300 {
 			b.addExtension("SPV_KHR_storage_buffer_storage_class")
 		}
 
@@ -1479,12 +1838,21 @@ func (b *Backend) emitGlobals() error {
 
 		// Emit the variable
 		var varID uint32
-		if global.Init != nil {
-			// Variable with initializer
-			initID, err := b.emitConstant(*global.Init)
-			if err != nil {
-				return err
+		initID, hasInit, err := b.globalVarInitID(&global)
+		if err != nil {
+			return err
+		}
+		if hasInit && b.layoutFree(storageClass) {
+			if initID, err = b.layoutFreeConstant(global.Type, initID); err != nil {
+				return fmt.Errorf("global variable %q: %w", global.Name, err)
 			}
+		}
+		zeroed := global.Space == ir.SpacePrivate ||
+			(global.Space == ir.SpaceWorkGroup && b.options.ZeroInitializeWorkgroupMemory == backend.ZeroInitWorkgroupNative)
+		if !hasInit && zeroed && global.Init == nil && global.InitExpr == nil {
+			initID, hasInit = b.constantNull(varType), true
+		}
+		if hasInit {
 			varID = b.builder.AddVariableWithInit(ptrType, storageClass, initID)
 		} else {
 			// Variable without initializer
@@ -1497,8 +1865,8 @@ func (b *Backend) emitGlobals() error {
 		// Add decorations for resource bindings (@group, @binding)
 		// Must be done here because we now have the varID
 		if global.Binding != nil {
-			b.builder.AddDecorate(varID, DecorationDescriptorSet, global.Binding.Group)
-			b.builder.AddDecorate(varID, DecorationBinding, global.Binding.Binding)
+			b.builder.AddDecorate(varID, spvenums.DecorationDescriptorSet, bindTarget.DescriptorSet)
+			b.builder.AddDecorate(varID, spvenums.DecorationBinding, bindTarget.Binding)
 		}
 
 		// Add NonReadable/NonWritable decorations for storage images and storage buffers.
@@ -1508,14 +1876,30 @@ func (b *Backend) emitGlobals() error {
 		hasLoad, hasStore, applicable := b.getStorageAccessFlags(global)
 		if applicable {
 			if !hasLoad {
-				b.builder.AddDecorate(varID, DecorationNonReadable)
+				b.builder.AddDecorate(varID, spvenums.DecorationNonReadable)
 			}
 			if !hasStore {
-				b.builder.AddDecorate(varID, DecorationNonWritable)
+				b.builder.AddDecorate(varID, spvenums.DecorationNonWritable)
 			}
+		}
+
+		// Coherent/Volatile travel with the variable (Rust naga writes both
+		// from GlobalVariable::memory_decorations, back/spv/writer.rs:3470).
+		if global.MemoryDecorations.Contains(ir.MemoryCoherent) {
+			b.builder.AddDecorate(varID, spvenums.DecorationCoherent)
+		}
+		if global.MemoryDecorations.Contains(ir.MemoryVolatile) {
+			b.builder.AddDecorate(varID, spvenums.DecorationVolatile)
 		}
 	}
 	return nil
+}
+
+// emitName reports whether an entity's name is written: any present name,
+// empty included (Rust naga writes OpName for Some("") and skips None).
+func emitName(name string, present bool) bool {
+	_, ok := ir.NamePresence(name, present)
+	return ok
 }
 
 // getStorageAccessFlags returns (hasLoad, hasStore) for a global variable.
@@ -1524,29 +1908,13 @@ func (b *Backend) emitGlobals() error {
 func (b *Backend) getStorageAccessFlags(global ir.GlobalVariable) (hasLoad bool, hasStore bool, applicable bool) {
 	// Check Storage address space first (mirrors Rust: Storage { access })
 	if global.Space == ir.SpaceStorage {
-		switch global.Access {
-		case ir.StorageRead:
-			return true, false, true // LOAD only
-		case ir.StorageReadWrite:
-			return true, true, true // LOAD | STORE
-		default:
-			return true, true, true // default read_write
-		}
+		return global.Access.Contains(ir.StorageAccessLoad), global.Access.Contains(ir.StorageAccessStore), true
 	}
 	// Check storage image types
 	if int(global.Type) < len(b.module.Types) {
 		if img, ok := b.module.Types[global.Type].Inner.(ir.ImageType); ok {
 			if img.Class == ir.ImageClassStorage {
-				switch img.StorageAccess {
-				case ir.StorageAccessRead:
-					return true, false, true
-				case ir.StorageAccessWrite:
-					return false, true, true
-				case ir.StorageAccessReadWrite:
-					return true, true, true
-				default:
-					return true, true, true
-				}
+				return img.StorageAccess.Contains(ir.StorageAccessLoad), img.StorageAccess.Contains(ir.StorageAccessStore), true
 			}
 		}
 	}
@@ -1557,7 +1925,7 @@ func (b *Backend) getStorageAccessFlags(global ir.GlobalVariable) (hasLoad bool,
 // needs the Block decoration per Vulkan SPIR-V requirements.
 func (b *Backend) needsBlockDecoration(space ir.AddressSpace, typeHandle ir.TypeHandle) bool {
 	switch space {
-	case ir.SpaceUniform, ir.SpaceStorage, ir.SpacePushConstant, ir.SpaceImmediate:
+	case ir.SpaceUniform, ir.SpaceStorage, ir.SpaceImmediate:
 		return b.isStructType(typeHandle)
 	default:
 		return false
@@ -1620,7 +1988,7 @@ func (b *Backend) addMatrixLayoutIfNeeded(structID uint32, memberIdx uint32, typ
 		}
 	}
 	if mat, ok := inner.(ir.MatrixType); ok {
-		b.builder.AddMemberDecorate(structID, memberIdx, DecorationColMajor)
+		b.builder.AddMemberDecorate(structID, memberIdx, spvenums.DecorationColMajor)
 		// Column stride: each column is a vector, stride = alignment of that vector.
 		// vec2 stride = 2*width, vec3/vec4 stride = 4*width (vec3 padded to vec4 alignment).
 		// Matches WGSL spec and Rust naga MatrixStride decoration.
@@ -1632,7 +2000,7 @@ func (b *Backend) addMatrixLayoutIfNeeded(structID uint32, memberIdx uint32, typ
 			rowMultiplier = 4
 		}
 		stride := rowMultiplier * uint32(mat.Scalar.Width)
-		b.builder.AddMemberDecorate(structID, memberIdx, DecorationMatrixStride, stride)
+		b.builder.AddMemberDecorate(structID, memberIdx, spvenums.DecorationMatrixStride, stride)
 	}
 }
 
@@ -1641,6 +2009,9 @@ func (b *Backend) addMatrixLayoutIfNeeded(structID uint32, memberIdx uint32, typ
 // Instead, builtins are global variables with Input/Output storage class.
 func (b *Backend) emitEntryPointInterfaceVars() error {
 	for epIdx := range b.module.EntryPoints {
+		if !b.writesEntryPoint(epIdx) {
+			continue
+		}
 		entryPoint := &b.module.EntryPoints[epIdx]
 		// Rust naga does not support mesh/task shaders in SPIR-V backend
 		// (marked unreachable! in write_entry_point). Skip them gracefully.
@@ -1679,8 +2050,8 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 						return err
 					}
 				}
-				ptrType := b.emitPointerType(StorageClassInput, ioTypeID)
-				varID := b.builder.AddVariable(ptrType, StorageClassInput)
+				ptrType := b.emitPointerType(spvenums.StorageClassInput, ioTypeID)
+				varID := b.builder.AddVariable(ptrType, spvenums.StorageClassInput)
 				input.singleVarID = varID
 				if isSampleMaskBinding(arg.Binding) {
 					b.sampleMaskVars[varID] = true
@@ -1692,21 +2063,24 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 				switch binding := (*arg.Binding).(type) {
 				case ir.BuiltinBinding:
 					b.addBuiltinCapabilities(binding.Builtin)
-					spirvBuiltin := builtinToSPIRV(binding.Builtin, StorageClassInput)
-					b.builder.AddDecorate(varID, DecorationBuiltIn, uint32(spirvBuiltin))
+					spirvBuiltin := builtinToSPIRV(binding.Builtin, spvenums.StorageClassInput)
+					b.builder.AddDecorate(varID, spvenums.DecorationBuiltIn, uint32(spirvBuiltin))
+					if binding.Invariant {
+						b.builder.AddDecorate(varID, spvenums.DecorationInvariant) // Rust naga: Position { invariant }
+					}
 					// Per Vulkan VUID-StandaloneSpirv-Flat-04744:
 					// Integer/bool Input variables in fragment shaders must be Flat.
 					if entryPoint.Stage == ir.StageFragment {
 						if b.typeNeedsFlat(arg.Type) {
-							b.builder.AddDecorate(varID, DecorationFlat)
+							b.builder.AddDecorate(varID, spvenums.DecorationFlat)
 						}
 					}
 				case ir.LocationBinding:
-					b.builder.AddDecorate(varID, DecorationLocation, binding.Location)
-					b.addInterpolationDecorations(varID, binding, entryPoint.Stage, StorageClassInput)
+					b.builder.AddDecorate(varID, spvenums.DecorationLocation, binding.Location)
+					b.addInterpolationDecorations(varID, binding, entryPoint.Stage, spvenums.StorageClassInput)
 				}
 
-				if b.options.Debug && arg.Name != "" {
+				if b.options.Debug && emitName(arg.Name, arg.NamePresent) {
 					b.builder.AddName(varID, arg.Name)
 				}
 			} else {
@@ -1750,8 +2124,8 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 									return err
 								}
 							}
-							ptrType := b.emitPointerType(StorageClassInput, ioMemberTypeID)
-							varID := b.builder.AddVariable(ptrType, StorageClassInput)
+							ptrType := b.emitPointerType(spvenums.StorageClassInput, ioMemberTypeID)
+							varID := b.builder.AddVariable(ptrType, spvenums.StorageClassInput)
 							input.memberVarIDs[j] = varID
 							if isSM {
 								b.sampleMaskVars[varID] = true
@@ -1760,25 +2134,28 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 								b.f16PolyfillVars[varID] = ioMemberTypeID
 							}
 
-							if b.options.Debug && member.Name != "" {
+							if b.options.Debug && emitName(member.Name, member.NamePresent) {
 								b.builder.AddName(varID, member.Name)
 							}
 
 							switch binding := (*member.Binding).(type) {
 							case ir.BuiltinBinding:
 								b.addBuiltinCapabilities(binding.Builtin)
-								spirvBuiltin := builtinToSPIRV(binding.Builtin, StorageClassInput)
-								b.builder.AddDecorate(varID, DecorationBuiltIn, uint32(spirvBuiltin))
+								spirvBuiltin := builtinToSPIRV(binding.Builtin, spvenums.StorageClassInput)
+								b.builder.AddDecorate(varID, spvenums.DecorationBuiltIn, uint32(spirvBuiltin))
+								if binding.Invariant {
+									b.builder.AddDecorate(varID, spvenums.DecorationInvariant) // Rust naga: Position { invariant }
+								}
 								// Per Vulkan VUID-StandaloneSpirv-Flat-04744:
 								// Integer/bool Input variables in fragment shaders must be Flat.
 								if entryPoint.Stage == ir.StageFragment {
 									if b.typeNeedsFlat(member.Type) {
-										b.builder.AddDecorate(varID, DecorationFlat)
+										b.builder.AddDecorate(varID, spvenums.DecorationFlat)
 									}
 								}
 							case ir.LocationBinding:
-								b.builder.AddDecorate(varID, DecorationLocation, binding.Location)
-								b.addInterpolationDecorations(varID, binding, entryPoint.Stage, StorageClassInput)
+								b.builder.AddDecorate(varID, spvenums.DecorationLocation, binding.Location)
+								b.addInterpolationDecorations(varID, binding, entryPoint.Stage, spvenums.StorageClassInput)
 							}
 						}
 					}
@@ -1820,8 +2197,8 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 						return err
 					}
 				}
-				ptrType := b.emitPointerType(StorageClassOutput, ioResultTypeID)
-				varID := b.builder.AddVariable(ptrType, StorageClassOutput)
+				ptrType := b.emitPointerType(spvenums.StorageClassOutput, ioResultTypeID)
+				varID := b.builder.AddVariable(ptrType, spvenums.StorageClassOutput)
 				output.singleVarID = varID
 				if isSampleMaskBinding(fn.Result.Binding) {
 					b.sampleMaskVars[varID] = true
@@ -1833,11 +2210,16 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 				switch binding := (*fn.Result.Binding).(type) {
 				case ir.BuiltinBinding:
 					b.addBuiltinCapabilities(binding.Builtin)
-					spirvBuiltin := builtinToSPIRV(binding.Builtin, StorageClassOutput)
-					b.builder.AddDecorate(varID, DecorationBuiltIn, uint32(spirvBuiltin))
+					spirvBuiltin := builtinToSPIRV(binding.Builtin, spvenums.StorageClassOutput)
+					b.builder.AddDecorate(varID, spvenums.DecorationBuiltIn, uint32(spirvBuiltin))
+					if binding.Invariant {
+						b.builder.AddDecorate(varID, spvenums.DecorationInvariant) // Rust naga: Position { invariant }
+					}
+					b.fragDepthVars[varID] = binding.Builtin == ir.BuiltinFragDepth
+					b.positionVars[varID] = binding.Builtin == ir.BuiltinPosition
 				case ir.LocationBinding:
-					b.builder.AddDecorate(varID, DecorationLocation, binding.Location)
-					b.addInterpolationDecorations(varID, binding, entryPoint.Stage, StorageClassOutput)
+					b.builder.AddDecorate(varID, spvenums.DecorationLocation, binding.Location)
+					b.addInterpolationDecorations(varID, binding, entryPoint.Stage, spvenums.StorageClassOutput)
 				}
 			} else {
 				// Check if it's a struct with member bindings
@@ -1871,8 +2253,8 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 								return err
 							}
 						}
-						ptrType := b.emitPointerType(StorageClassOutput, ioMemberTypeID)
-						varID := b.builder.AddVariable(ptrType, StorageClassOutput)
+						ptrType := b.emitPointerType(spvenums.StorageClassOutput, ioMemberTypeID)
+						varID := b.builder.AddVariable(ptrType, spvenums.StorageClassOutput)
 						output.memberVarIDs[i] = varID
 						if isSM {
 							b.sampleMaskVars[varID] = true
@@ -1882,7 +2264,7 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 						}
 
 						// Add debug name if enabled
-						if b.options.Debug && member.Name != "" {
+						if b.options.Debug && emitName(member.Name, member.NamePresent) {
 							b.builder.AddName(varID, member.Name)
 						}
 
@@ -1890,17 +2272,25 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 						switch binding := (*member.Binding).(type) {
 						case ir.BuiltinBinding:
 							b.addBuiltinCapabilities(binding.Builtin)
-							spirvBuiltin := builtinToSPIRV(binding.Builtin, StorageClassOutput)
-							b.builder.AddDecorate(varID, DecorationBuiltIn, uint32(spirvBuiltin))
+							spirvBuiltin := builtinToSPIRV(binding.Builtin, spvenums.StorageClassOutput)
+							b.builder.AddDecorate(varID, spvenums.DecorationBuiltIn, uint32(spirvBuiltin))
+							if binding.Invariant {
+								b.builder.AddDecorate(varID, spvenums.DecorationInvariant) // Rust naga: Position { invariant }
+							}
+							b.fragDepthVars[varID] = binding.Builtin == ir.BuiltinFragDepth
+							b.positionVars[varID] = binding.Builtin == ir.BuiltinPosition
 						case ir.LocationBinding:
-							b.builder.AddDecorate(varID, DecorationLocation, binding.Location)
-							b.addInterpolationDecorations(varID, binding, entryPoint.Stage, StorageClassOutput)
+							b.builder.AddDecorate(varID, spvenums.DecorationLocation, binding.Location)
+							b.addInterpolationDecorations(varID, binding, entryPoint.Stage, spvenums.StorageClassOutput)
 						}
 					}
 				}
 			}
 
 			b.entryOutputVars[epIdx] = output
+			if err := b.declareFragDepthRange(epIdx, entryPoint, output); err != nil {
+				return err
+			}
 		}
 
 		// ForcePointSize: add BuiltIn PointSize output variable for vertex shaders
@@ -1936,9 +2326,9 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 				if err != nil {
 					return err
 				}
-				ptrType := b.emitPointerType(StorageClassOutput, f32TypeID)
-				varID := b.builder.AddVariable(ptrType, StorageClassOutput)
-				b.builder.AddDecorate(varID, DecorationBuiltIn, uint32(BuiltInPointSize))
+				ptrType := b.emitPointerType(spvenums.StorageClassOutput, f32TypeID)
+				varID := b.builder.AddVariable(ptrType, spvenums.StorageClassOutput)
+				b.builder.AddDecorate(varID, spvenums.DecorationBuiltIn, uint32(spvenums.BuiltInPointSize))
 				b.forcePointSizeVars[epIdx] = varID
 			}
 		}
@@ -1950,37 +2340,44 @@ func (b *Backend) emitEntryPointInterfaceVars() error {
 // Per Vulkan VUIDs, Flat/NoPerspective/Sample/Centroid decorations must NOT be used on:
 // - Input variables in vertex shaders (VUID-StandaloneSpirv-Flat-06202)
 // - Output variables in fragment shaders (VUID-StandaloneSpirv-Flat-06201)
-func (b *Backend) addInterpolationDecorations(varID uint32, loc ir.LocationBinding, stage ir.ShaderStage, class StorageClass) {
+func (b *Backend) addInterpolationDecorations(varID uint32, loc ir.LocationBinding, stage ir.ShaderStage, class spvenums.StorageClass) {
 	// Per Vulkan VUIDs, skip interpolation decorations in these cases
-	noDecorations := (class == StorageClassInput && stage == ir.StageVertex) ||
-		(class == StorageClassOutput && stage == ir.StageFragment)
+	noDecorations := (class == spvenums.StorageClassInput && stage == ir.StageVertex) ||
+		(class == spvenums.StorageClassOutput && stage == ir.StageFragment)
 
-	if !noDecorations && loc.Interpolation != nil {
-		// Interpolation kind
-		switch loc.Interpolation.Kind {
-		case ir.InterpolationFlat:
-			b.builder.AddDecorate(varID, DecorationFlat)
-		case ir.InterpolationLinear:
-			b.builder.AddDecorate(varID, DecorationNoPerspective)
-		case ir.InterpolationPerspective:
-			// Perspective is the default, no decoration needed
+	// Rust naga's map_binding (back/spv/writer.rs).
+	if !noDecorations {
+		if loc.Interpolation != nil {
+			switch *loc.Interpolation {
+			case ir.InterpolationPerspective:
+				// Perspective-correct interpolation is the default in SPIR-V.
+			case ir.InterpolationFlat:
+				b.builder.AddDecorate(varID, spvenums.DecorationFlat)
+			case ir.InterpolationLinear:
+				b.builder.AddDecorate(varID, spvenums.DecorationNoPerspective)
+			case ir.InterpolationPerVertex:
+				b.builder.AddDecorate(varID, spvenums.DecorationPerVertexKHR)
+				b.addCapability(spvenums.CapabilityFragmentBarycentricKHR)
+				b.addExtension("SPV_KHR_fragment_shader_barycentric")
+			}
 		}
-
-		// Sampling
-		switch loc.Interpolation.Sampling {
-		case ir.SamplingCentroid:
-			b.builder.AddDecorate(varID, DecorationCentroid)
-		case ir.SamplingSample:
-			b.addCapability(CapabilitySampleRateShading)
-			b.builder.AddDecorate(varID, DecorationSample)
-		case ir.SamplingCenter:
-			// Center is the default, no decoration needed
+		if loc.Sampling != nil {
+			switch *loc.Sampling {
+			case ir.SamplingCenter, ir.SamplingFirst, ir.SamplingEither:
+				// Center sampling is the default in SPIR-V; the vertex a flat
+				// value comes from has no decoration.
+			case ir.SamplingCentroid:
+				b.builder.AddDecorate(varID, spvenums.DecorationCentroid)
+			case ir.SamplingSample:
+				b.addCapability(spvenums.CapabilitySampleRateShading)
+				b.builder.AddDecorate(varID, spvenums.DecorationSample)
+			}
 		}
 	}
 
 	// Dual-source blending
 	if loc.BlendSrc != nil {
-		b.builder.AddDecorate(varID, DecorationIndex, *loc.BlendSrc)
+		b.builder.AddDecorate(varID, spvenums.DecorationIndex, *loc.BlendSrc)
 	}
 }
 
@@ -2013,35 +2410,60 @@ func isSampleMaskBinding(binding *ir.Binding) bool {
 // emitSampleMaskArrayType returns the SPIR-V type ID for array<u32, 1>,
 // which is required for SampleMask BuiltIn variables per the Vulkan spec.
 func (b *Backend) emitSampleMaskArrayType() (uint32, error) {
+	if b.sampleMaskArrayType != 0 {
+		return b.sampleMaskArrayType, nil
+	}
 	u32TypeID, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
 	if err != nil {
 		return 0, err
 	}
 	sizeID := b.builder.AddConstant(u32TypeID, 1)
-	return b.builder.AddTypeArray(u32TypeID, sizeID), nil
+	b.sampleMaskArrayType = b.builder.AddTypeArray(u32TypeID, sizeID)
+	return b.sampleMaskArrayType, nil
 }
 
 // addBuiltinCapabilities adds required capabilities for specific builtins.
 func (b *Backend) addBuiltinCapabilities(builtin ir.BuiltinValue) {
 	switch builtin {
 	case ir.BuiltinSampleIndex, ir.BuiltinSampleMask:
-		b.addCapability(CapabilitySampleRateShading)
+		b.addCapability(spvenums.CapabilitySampleRateShading)
 	case ir.BuiltinViewIndex:
-		b.addCapability(CapabilityMultiView)
+		b.addCapability(spvenums.CapabilityMultiView)
 		b.addExtension("SPV_KHR_multiview")
-	case ir.BuiltinBarycentric:
-		b.addCapability(CapabilityFragmentBarycentricKHR)
+	case ir.BuiltinBarycentric, ir.BuiltinBarycentricNoPerspective:
+		b.addCapability(spvenums.CapabilityFragmentBarycentricKHR)
 		b.addExtension("SPV_KHR_fragment_shader_barycentric")
-	case ir.BuiltinClipDistance:
-		b.addCapability(CapabilityClipDistance)
+	case ir.BuiltinDrawIndex:
+		// Rust naga: SPV_KHR_shader_draw_parameters + DrawParameters.
+		b.addCapability(spvenums.CapabilityDrawParameters)
+		b.addExtension("SPV_KHR_shader_draw_parameters")
+	case ir.BuiltinClipDistances:
+		b.addCapability(spvenums.CapabilityClipDistance)
+	case ir.BuiltinCullDistance:
+		b.addCapability(spvenums.CapabilityCullDistance)
+	case ir.BuiltinBaseVertex, ir.BuiltinBaseInstance:
+		// DrawParameters comes from SPV_KHR_shader_draw_parameters (core in
+		// SPIR-V 1.3); declare the extension, as DrawIndex does. Rust naga
+		// maps these two without the extension call, but its module already
+		// targets a version where the capability is valid.
+		b.addCapability(spvenums.CapabilityDrawParameters)
+		b.addExtension("SPV_KHR_shader_draw_parameters")
 	case ir.BuiltinPrimitiveIndex:
-		b.addCapability(CapabilityGeometry)
+		b.addCapability(spvenums.CapabilityGeometry)
 	case ir.BuiltinNumSubgroups, ir.BuiltinSubgroupID,
 		ir.BuiltinSubgroupSize, ir.BuiltinSubgroupInvocationID:
 		// Rust require_any picks first from [GroupNonUniform, SubgroupBallotKHR]
 		// when capabilities_available is None (default), so only GroupNonUniform.
-		b.addCapability(CapabilityGroupNonUniform)
-		b.requireVersion(Version1_3)
+		b.addCapability(spvenums.CapabilityGroupNonUniform)
+		b.requireVersion(Version1_3, "a subgroup built-in")
+	case ir.BuiltinSubgroupEqMask, ir.BuiltinSubgroupGeMask, ir.BuiltinSubgroupGtMask,
+		ir.BuiltinSubgroupLeMask, ir.BuiltinSubgroupLtMask:
+		// The ballot-mask BuiltIns need GroupNonUniformBallot (SPIR-V 1.1
+		// grammar lists the capability on every one of the five), SPIR-V 1.3
+		// like the rest of the subgroup surface. Rust naga has none of them
+		// (card P2-IR-041, ADR-014 D5).
+		b.addCapability(spvenums.CapabilityGroupNonUniformBallot)
+		b.requireVersion(Version1_3, "a subgroup built-in")
 	}
 }
 
@@ -2051,59 +2473,150 @@ func (b *Backend) addBuiltinCapabilities(builtin ir.BuiltinValue) {
 // In particular, ir.BuiltinPosition maps to:
 //   - BuiltInPosition (SPIR-V 0) when used as a vertex shader output (StorageClassOutput)
 //   - BuiltInFragCoord (SPIR-V 15) when used as a fragment shader input (StorageClassInput)
-func builtinToSPIRV(builtin ir.BuiltinValue, storageClass StorageClass) BuiltIn {
+func builtinToSPIRV(builtin ir.BuiltinValue, storageClass spvenums.StorageClass) spvenums.BuiltIn {
 	switch builtin {
 	case ir.BuiltinPosition:
-		if storageClass == StorageClassOutput {
-			return BuiltInPosition
+		if storageClass == spvenums.StorageClassOutput {
+			return spvenums.BuiltInPosition
 		}
-		return BuiltInFragCoord
+		return spvenums.BuiltInFragCoord
 	case ir.BuiltinVertexIndex:
-		return BuiltInVertexIndex
+		return spvenums.BuiltInVertexIndex
 	case ir.BuiltinInstanceIndex:
-		return BuiltInInstanceIndex
+		return spvenums.BuiltInInstanceIndex
 	case ir.BuiltinFrontFacing:
-		return BuiltInFrontFacing
+		return spvenums.BuiltInFrontFacing
 	case ir.BuiltinFragDepth:
-		return BuiltInFragDepth
+		return spvenums.BuiltInFragDepth
 	case ir.BuiltinSampleIndex:
-		return BuiltInSampleID
+		return spvenums.BuiltInSampleId
 	case ir.BuiltinSampleMask:
-		return BuiltInSampleMask
+		return spvenums.BuiltInSampleMask
 	case ir.BuiltinLocalInvocationID:
-		return BuiltInLocalInvocationID
+		return spvenums.BuiltInLocalInvocationId
 	case ir.BuiltinLocalInvocationIndex:
-		return BuiltInLocalInvocationIndex
+		return spvenums.BuiltInLocalInvocationIndex
 	case ir.BuiltinGlobalInvocationID:
-		return BuiltInGlobalInvocationID
+		return spvenums.BuiltInGlobalInvocationId
 	case ir.BuiltinWorkGroupID:
-		return BuiltInWorkgroupID
+		return spvenums.BuiltInWorkgroupId
 	case ir.BuiltinNumWorkGroups:
-		return BuiltInNumWorkgroups
+		return spvenums.BuiltInNumWorkgroups
 	case ir.BuiltinNumSubgroups:
-		return BuiltInNumSubgroups
+		return spvenums.BuiltInNumSubgroups
 	case ir.BuiltinSubgroupID:
-		return BuiltInSubgroupID
+		return spvenums.BuiltInSubgroupId
 	case ir.BuiltinSubgroupSize:
-		return BuiltInSubgroupSize
+		return spvenums.BuiltInSubgroupSize
 	case ir.BuiltinSubgroupInvocationID:
-		return BuiltInSubgroupLocalInvID
-	case ir.BuiltinClipDistance:
-		return BuiltInClipDistance
+		return spvenums.BuiltInSubgroupLocalInvocationId
+	case ir.BuiltinSubgroupEqMask:
+		return spvenums.BuiltInSubgroupEqMask
+	case ir.BuiltinSubgroupGeMask:
+		return spvenums.BuiltInSubgroupGeMask
+	case ir.BuiltinSubgroupGtMask:
+		return spvenums.BuiltInSubgroupGtMask
+	case ir.BuiltinSubgroupLeMask:
+		return spvenums.BuiltInSubgroupLeMask
+	case ir.BuiltinSubgroupLtMask:
+		return spvenums.BuiltInSubgroupLtMask
+	case ir.BuiltinClipDistances:
+		return spvenums.BuiltInClipDistance
+	case ir.BuiltinCullDistance:
+		return spvenums.BuiltInCullDistance
+	case ir.BuiltinPointCoord:
+		return spvenums.BuiltInPointCoord
+	case ir.BuiltinBaseVertex:
+		return spvenums.BuiltInBaseVertex
+	case ir.BuiltinBaseInstance:
+		return spvenums.BuiltInBaseInstance
+	case ir.BuiltinPointSize:
+		return spvenums.BuiltInPointSize
 	case ir.BuiltinPrimitiveIndex:
-		return BuiltInPrimitiveID
+		return spvenums.BuiltInPrimitiveId
 	case ir.BuiltinBarycentric:
-		return BuiltInBaryCoordKHR
+		return spvenums.BuiltInBaryCoordKHR
+	case ir.BuiltinBarycentricNoPerspective:
+		return spvenums.BuiltInBaryCoordNoPerspKHR
+	case ir.BuiltinDrawIndex:
+		return spvenums.BuiltInDrawIndex
 	case ir.BuiltinViewIndex:
-		return BuiltInViewIndex
+		return spvenums.BuiltInViewIndex
 	default:
-		return BuiltInPosition // Fallback
+		// Never a silent stand-in (it was Position): checkBuiltins refuses
+		// an entry point that uses a built-in without a mapping.
+		return builtInUnmapped
 	}
+}
+
+// builtInUnmapped is builtinToSPIRV's result for a built-in it cannot write.
+const builtInUnmapped spvenums.BuiltIn = ^spvenums.BuiltIn(0)
+
+// checkBuiltins refuses an entry point the backend writes whose interface
+// uses a built-in builtinToSPIRV cannot map, or a per-primitive location:
+// Rust decorates it PerPrimitiveEXT for mesh shading, which this backend
+// does not write (no MeshShadingEXT).
+func (b *Backend) checkBuiltins() error {
+	check := func(ep *ir.EntryPoint, binding *ir.Binding, sc spvenums.StorageClass) error {
+		if binding == nil {
+			return nil
+		}
+		if bi, ok := (*binding).(ir.BuiltinBinding); ok {
+			// SPIR-V decorates WorkgroupSize on a constant, never on an
+			// interface variable, which is all this backend writes. Rust naga
+			// writes the variable form, and spirv-val rejects it on every
+			// target environment.
+			if bi.Builtin == ir.BuiltinWorkGroupSize {
+				return unsupported.Errorf("spirv: entry point %q: @builtin(workgroup_size) is not supported: SPIR-V decorates the workgroup size on a constant, and this backend does not write that form", ep.Name)
+			}
+			if builtinToSPIRV(bi.Builtin, sc) == builtInUnmapped {
+				return unsupported.Errorf("spirv: entry point %q: built-in %s is not supported", ep.Name, bi.Builtin)
+			}
+		}
+		if loc, ok := (*binding).(ir.LocationBinding); ok && loc.PerPrimitive {
+			return unsupported.Errorf("spirv: entry point %q: location %d: per_primitive is not supported", ep.Name, loc.Location)
+		}
+		return nil
+	}
+	for i := range b.module.EntryPoints {
+		ep := &b.module.EntryPoints[i]
+		if !b.writesEntryPoint(i) || ep.Stage == ir.StageMesh || ep.Stage == ir.StageTask {
+			continue
+		}
+		for _, arg := range ep.Function.Arguments {
+			if err := check(ep, arg.Binding, spvenums.StorageClassInput); err != nil {
+				return err
+			}
+			if st, ok := b.module.Types[arg.Type].Inner.(ir.StructType); ok {
+				for _, m := range st.Members {
+					if err := check(ep, m.Binding, spvenums.StorageClassInput); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if res := ep.Function.Result; res != nil {
+			if err := check(ep, res.Binding, spvenums.StorageClassOutput); err != nil {
+				return err
+			}
+			if st, ok := b.module.Types[res.Type].Inner.(ir.StructType); ok {
+				for _, m := range st.Members {
+					if err := check(ep, m.Binding, spvenums.StorageClassOutput); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // emitEntryPoints emits all entry points with their execution modes.
 func (b *Backend) emitEntryPoints() error {
 	for epIdx, entryPoint := range b.module.EntryPoints {
+		if !b.writesEntryPoint(epIdx) {
+			continue
+		}
 		// Skip mesh/task entry points — not supported in SPIR-V (matches Rust naga)
 		if entryPoint.Stage == ir.StageTask || entryPoint.Stage == ir.StageMesh {
 			continue
@@ -2116,16 +2629,16 @@ func (b *Backend) emitEntryPoints() error {
 		}
 
 		// Determine execution model
-		var execModel ExecutionModel
+		var execModel spvenums.ExecutionModel
 		switch entryPoint.Stage {
 		case ir.StageVertex:
-			execModel = ExecutionModelVertex
+			execModel = spvenums.ExecutionModelVertex
 		case ir.StageFragment:
-			execModel = ExecutionModelFragment
+			execModel = spvenums.ExecutionModelFragment
 		case ir.StageCompute:
-			execModel = ExecutionModelGLCompute
+			execModel = spvenums.ExecutionModelGLCompute
 		default:
-			return fmt.Errorf("unsupported shader stage: %v", entryPoint.Stage)
+			return unsupported.Errorf("unsupported shader stage: %v", entryPoint.Stage)
 		}
 
 		// Collect interface variables (inputs/outputs used by entry point)
@@ -2194,6 +2707,9 @@ func (b *Backend) emitEntryPoints() error {
 		if wgVarID, ok := b.workgroupInitVars[epIdx]; ok {
 			interfaces = append(interfaces, wgVarID)
 		}
+		if b.fragDepthRangeEPs[epIdx] && spvVersionWord >= 0x10400 {
+			interfaces = append(interfaces, b.fragDepthRange)
+		}
 
 		// Add entry point
 		b.builder.AddEntryPoint(execModel, funcID, entryPoint.Name, interfaces)
@@ -2202,16 +2718,30 @@ func (b *Backend) emitEntryPoints() error {
 		switch entryPoint.Stage {
 		case ir.StageFragment:
 			// Fragment shaders need OriginUpperLeft
-			b.builder.AddExecutionMode(funcID, ExecutionModeOriginUpperLeft)
+			b.builder.AddExecutionMode(funcID, spvenums.ExecutionModeOriginUpperLeft)
+			// Rust back/spv/writer.rs:1821-1842, before DepthReplacing.
+			switch edt := entryPoint.EarlyDepthTest.(type) {
+			case ir.EarlyDepthForce:
+				b.builder.AddExecutionMode(funcID, spvenums.ExecutionModeEarlyFragmentTests)
+			case ir.EarlyDepthAllow:
+				switch edt.Conservative {
+				case ir.ConservativeDepthGreaterEqual:
+					b.builder.AddExecutionMode(funcID, spvenums.ExecutionModeDepthGreater)
+				case ir.ConservativeDepthLessEqual:
+					b.builder.AddExecutionMode(funcID, spvenums.ExecutionModeDepthLess)
+				default:
+					b.builder.AddExecutionMode(funcID, spvenums.ExecutionModeDepthUnchanged)
+				}
+			}
 			// DepthReplacing is required when fragment shader writes FragDepth.
 			// Matches Rust naga writer.rs execution mode emission.
 			if b.entryPointWritesFragDepth(entryPoint) {
-				b.builder.AddExecutionMode(funcID, ExecutionModeDepthReplacing)
+				b.builder.AddExecutionMode(funcID, spvenums.ExecutionModeDepthReplacing)
 			}
 
 		case ir.StageCompute:
 			// Compute shaders need LocalSize
-			b.builder.AddExecutionMode(funcID, ExecutionModeLocalSize,
+			b.builder.AddExecutionMode(funcID, spvenums.ExecutionModeLocalSize,
 				entryPoint.Workgroup[0],
 				entryPoint.Workgroup[1],
 				entryPoint.Workgroup[2])
@@ -2351,9 +2881,9 @@ func (b *Backend) emitWorkgroupInitPolyfill(epIdx int, fn *ir.Function, emitter 
 
 	if !hasLocalInvocIDArg {
 		// Create a new Input variable for LocalInvocationId
-		ptrType := b.emitPointerType(StorageClassInput, vec3uType)
-		varyingID := b.builder.AddVariable(ptrType, StorageClassInput)
-		b.builder.AddDecorate(varyingID, DecorationBuiltIn, uint32(BuiltInLocalInvocationID))
+		ptrType := b.emitPointerType(spvenums.StorageClassInput, vec3uType)
+		varyingID := b.builder.AddVariable(ptrType, spvenums.StorageClassInput)
+		b.builder.AddDecorate(varyingID, spvenums.DecorationBuiltIn, uint32(spvenums.BuiltInLocalInvocationId))
 
 		// Track this variable for the entry point interface
 		if _, ok := b.workgroupInitVars[epIdx]; !ok {
@@ -2392,7 +2922,7 @@ func (b *Backend) emitWorkgroupInitPolyfill(epIdx int, fn *ir.Function, emitter 
 		ib.AddWord(eqID)
 		ib.AddWord(localInvocID)
 		ib.AddWord(zeroVec3u)
-		emitter.currentBlock.Body = append(emitter.currentBlock.Body, ib.Build(OpIEqual))
+		emitter.currentBlock.Body = append(emitter.currentBlock.Body, ib.Build(spvenums.OpIEqual))
 	}
 
 	// All: reduce vec3<bool> to bool
@@ -2402,7 +2932,7 @@ func (b *Backend) emitWorkgroupInitPolyfill(epIdx int, fn *ir.Function, emitter 
 		ib.AddWord(boolType)
 		ib.AddWord(condID)
 		ib.AddWord(eqID)
-		emitter.currentBlock.Body = append(emitter.currentBlock.Body, ib.Build(OpAll))
+		emitter.currentBlock.Body = append(emitter.currentBlock.Body, ib.Build(spvenums.OpAll))
 	}
 
 	// Allocate block IDs
@@ -2414,7 +2944,7 @@ func (b *Backend) emitWorkgroupInitPolyfill(epIdx int, fn *ir.Function, emitter 
 		ib := b.newIB()
 		ib.AddWord(mergeBlockID)
 		ib.AddWord(0) // SelectionControl::None
-		emitter.currentBlock.Body = append(emitter.currentBlock.Body, ib.Build(OpSelectionMerge))
+		emitter.currentBlock.Body = append(emitter.currentBlock.Body, ib.Build(spvenums.OpSelectionMerge))
 	}
 
 	// Consume current block with OpBranchConditional
@@ -2423,7 +2953,7 @@ func (b *Backend) emitWorkgroupInitPolyfill(epIdx int, fn *ir.Function, emitter 
 		ib.AddWord(condID)
 		ib.AddWord(acceptBlockID)
 		ib.AddWord(mergeBlockID)
-		terminator := ib.Build(OpBranchConditional)
+		terminator := ib.Build(spvenums.OpBranchConditional)
 		fb.Consume(*emitter.currentBlock, terminator)
 		emitter.currentBlock = nil
 		b.builder.funcSink = nil
@@ -2436,12 +2966,12 @@ func (b *Backend) emitWorkgroupInitPolyfill(epIdx int, fn *ir.Function, emitter 
 		storeIB := b.newIB()
 		storeIB.AddWord(wv.varID)
 		storeIB.AddWord(nullID)
-		acceptBlock.Body = append(acceptBlock.Body, storeIB.Build(OpStore))
+		acceptBlock.Body = append(acceptBlock.Body, storeIB.Build(spvenums.OpStore))
 	}
 	{
 		ib := b.newIB()
 		ib.AddWord(mergeBlockID)
-		fb.Consume(acceptBlock, ib.Build(OpBranch))
+		fb.Consume(acceptBlock, ib.Build(spvenums.OpBranch))
 	}
 
 	// Merge block: control barrier + branch to main body
@@ -2457,7 +2987,7 @@ func (b *Backend) emitWorkgroupInitPolyfill(epIdx int, fn *ir.Function, emitter 
 		ib.AddWord(workgroupScopeID) // execution scope
 		ib.AddWord(workgroupScopeID) // memory scope
 		ib.AddWord(semanticsID)      // memory semantics
-		mergeBlock.Body = append(mergeBlock.Body, ib.Build(OpControlBarrier))
+		mergeBlock.Body = append(mergeBlock.Body, ib.Build(spvenums.OpControlBarrier))
 	}
 
 	// Branch to next block (which will be the main body)
@@ -2465,7 +2995,7 @@ func (b *Backend) emitWorkgroupInitPolyfill(epIdx int, fn *ir.Function, emitter 
 	{
 		ib := b.newIB()
 		ib.AddWord(mainBodyID)
-		fb.Consume(mergeBlock, ib.Build(OpBranch))
+		fb.Consume(mergeBlock, ib.Build(spvenums.OpBranch))
 	}
 
 	// Set up the new current block for the main body
@@ -2479,6 +3009,9 @@ func (b *Backend) emitWorkgroupInitPolyfill(epIdx int, fn *ir.Function, emitter 
 // Matches Rust naga's write_wrapped_functions behavior.
 func (b *Backend) emitWrappedFunctions(fn *ir.Function) error {
 	for _, expr := range fn.Expressions {
+		if err := b.emitStd140Wrappers(fn, expr.Kind); err != nil {
+			return err
+		}
 		binary, ok := expr.Kind.(ir.ExprBinary)
 		if !ok {
 			continue
@@ -2487,11 +3020,11 @@ func (b *Backend) emitWrappedFunctions(fn *ir.Function) error {
 			continue
 		}
 		// Resolve left operand type to get scalar kind
-		leftType, err := ir.ResolveExpressionType(b.module, fn, binary.Left)
+		leftType, err := b.exprType(fn, binary.Left)
 		if err != nil {
 			continue
 		}
-		rightType, err := ir.ResolveExpressionType(b.module, fn, binary.Right)
+		rightType, err := b.exprType(fn, binary.Right)
 		if err != nil {
 			continue
 		}
@@ -2508,6 +3041,9 @@ func (b *Backend) emitWrappedFunctions(fn *ir.Function) error {
 		if scalarKind != ir.ScalarSint && scalarKind != ir.ScalarUint {
 			continue // float div/mod doesn't need wrappers
 		}
+		if !b.intDivNeedsHelper(binary.Op, scalarKind) {
+			continue
+		}
 		leftTypeID, err := b.resolveTypeResolution(leftType)
 		if err != nil {
 			return err
@@ -2521,6 +3057,17 @@ func (b *Backend) emitWrappedFunctions(fn *ir.Function) error {
 		}
 	}
 	return nil
+}
+
+// intDivNeedsHelper reports whether an integer Divide or Modulo of the given
+// scalar kind goes through a wrapped helper function. Always, unless
+// Options.SkipIntDivChecks is set; signed Modulo keeps its helper even then,
+// because OpSRem is poison for a negative operand in Vulkan without
+// VK_KHR_maintenance8 and the helper writes the remainder as a - b * (a / b).
+// Matches Rust naga write_wrapped_functions (back/spv/writer.rs, the
+// `emit_int_div_checks || (Modulo, Sint)` guard).
+func (b *Backend) intDivNeedsHelper(op ir.BinaryOperator, kind ir.ScalarKind) bool {
+	return !b.options.SkipIntDivChecks || (op == ir.BinaryModulo && kind == ir.ScalarSint)
 }
 
 // emitWrappedBinaryOp emits a single wrapped binary operation helper function.
@@ -2548,7 +3095,7 @@ func (b *Backend) emitWrappedBinaryOp(op ir.BinaryOperator, returnTypeInner ir.T
 		isVector = true
 		vecSize = uint32(t.Size)
 	default:
-		return fmt.Errorf("emitWrappedBinaryOp: unsupported type %T", returnTypeInner)
+		return unsupported.Errorf("emitWrappedBinaryOp: unsupported type %T", returnTypeInner)
 	}
 
 	// Allocate the function ID and register in cache
@@ -2573,8 +3120,8 @@ func (b *Backend) emitWrappedBinaryOp(op ir.BinaryOperator, returnTypeInner ir.T
 	funcTypeID := b.getFuncType(returnTypeID, []uint32{leftTypeID, rightTypeID})
 	// OpFunction signature
 	fb.Signature = Instruction{
-		Opcode: OpFunction,
-		Words:  []uint32{returnTypeID, functionID, uint32(FunctionControlNone), funcTypeID},
+		Opcode: spvenums.OpFunction,
+		Words:  []uint32{returnTypeID, functionID, uint32(spvenums.FunctionControlNone), funcTypeID},
 	}
 
 	// Parameters
@@ -2585,8 +3132,8 @@ func (b *Backend) emitWrappedBinaryOp(op ir.BinaryOperator, returnTypeInner ir.T
 		b.builder.AddName(rhsID, "rhs")
 	}
 	fb.Parameters = []Instruction{
-		{Opcode: OpFunctionParameter, Words: []uint32{leftTypeID, lhsID}},
-		{Opcode: OpFunctionParameter, Words: []uint32{rightTypeID, rhsID}},
+		{Opcode: spvenums.OpFunctionParameter, Words: []uint32{leftTypeID, lhsID}},
+		{Opcode: spvenums.OpFunctionParameter, Words: []uint32{rightTypeID, rhsID}},
 	}
 
 	// Entry block
@@ -2633,7 +3180,7 @@ func (b *Backend) emitWrappedBinaryOp(op ir.BinaryOperator, returnTypeInner ir.T
 	// rhs == 0
 	rhsEqZeroID := b.builder.AllocID()
 	block.Body = append(block.Body, Instruction{
-		Opcode: OpIEqual,
+		Opcode: spvenums.OpIEqual,
 		Words:  []uint32{boolTypeID, rhsEqZeroID, rhsID, compositeZeroID},
 	})
 
@@ -2646,7 +3193,11 @@ func (b *Backend) emitWrappedBinaryOp(op ir.BinaryOperator, returnTypeInner ir.T
 		if err != nil {
 			return err
 		}
-		if scalar.Width == 4 {
+		if scalar.Width == 2 {
+			// i16: INT_MIN = -0x8000 and -1, sign-extended into their words.
+			constMinID = b.builder.AddConstant(scalarTypeID, uint32(0xFFFF8000))
+			constNegOneID = b.builder.AddConstant(scalarTypeID, uint32(0xFFFFFFFF))
+		} else if scalar.Width == 4 {
 			// i32: INT_MIN = 0x80000000
 			constMinID = b.builder.AddConstant(scalarTypeID, uint32(0x80000000))
 			constNegOneID = b.builder.AddConstant(scalarTypeID, uint32(0xFFFFFFFF))
@@ -2655,7 +3206,7 @@ func (b *Backend) emitWrappedBinaryOp(op ir.BinaryOperator, returnTypeInner ir.T
 			constMinID = b.builder.AddConstant(scalarTypeID, 0, 0x80000000)
 			constNegOneID = b.builder.AddConstant(scalarTypeID, 0xFFFFFFFF, 0xFFFFFFFF)
 		} else {
-			return fmt.Errorf("emitWrappedBinaryOp: unsupported scalar width %d", scalar.Width)
+			return unsupported.Errorf("emitWrappedBinaryOp: unsupported scalar width %d", scalar.Width)
 		}
 		compositeMinID := maybeSplat(constMinID)
 		compositeNegOneID := maybeSplat(constNegOneID)
@@ -2663,28 +3214,28 @@ func (b *Backend) emitWrappedBinaryOp(op ir.BinaryOperator, returnTypeInner ir.T
 		// lhs == INT_MIN
 		lhsEqMinID := b.builder.AllocID()
 		block.Body = append(block.Body, Instruction{
-			Opcode: OpIEqual,
+			Opcode: spvenums.OpIEqual,
 			Words:  []uint32{boolTypeID, lhsEqMinID, lhsID, compositeMinID},
 		})
 
 		// rhs == -1
 		rhsEqNegOneID := b.builder.AllocID()
 		block.Body = append(block.Body, Instruction{
-			Opcode: OpIEqual,
+			Opcode: spvenums.OpIEqual,
 			Words:  []uint32{boolTypeID, rhsEqNegOneID, rhsID, compositeNegOneID},
 		})
 
 		// lhs == INT_MIN && rhs == -1
 		overflowID := b.builder.AllocID()
 		block.Body = append(block.Body, Instruction{
-			Opcode: OpLogicalAnd,
+			Opcode: spvenums.OpLogicalAnd,
 			Words:  []uint32{boolTypeID, overflowID, lhsEqMinID, rhsEqNegOneID},
 		})
 
 		// rhs == 0 || (lhs == INT_MIN && rhs == -1)
 		divisorSelectorID = b.builder.AllocID()
 		block.Body = append(block.Body, Instruction{
-			Opcode: OpLogicalOr,
+			Opcode: spvenums.OpLogicalOr,
 			Words:  []uint32{boolTypeID, divisorSelectorID, rhsEqZeroID, overflowID},
 		})
 	} else {
@@ -2703,32 +3254,44 @@ func (b *Backend) emitWrappedBinaryOp(op ir.BinaryOperator, returnTypeInner ir.T
 	// select(should_replace, 1, rhs) — if should_replace is true, use 1; else use rhs
 	divisorID := b.builder.AllocID()
 	block.Body = append(block.Body, Instruction{
-		Opcode: OpSelect,
+		Opcode: spvenums.OpSelect,
 		Words:  []uint32{rightTypeID, divisorID, divisorSelectorID, compositeOneID, rhsID},
 	})
 
 	// Perform the actual operation with safe divisor
-	var divOpcode OpCode
-	switch {
-	case op == ir.BinaryDivide && scalar.Kind == ir.ScalarSint:
-		divOpcode = OpSDiv
-	case op == ir.BinaryDivide && scalar.Kind == ir.ScalarUint:
-		divOpcode = OpUDiv
-	case op == ir.BinaryModulo && scalar.Kind == ir.ScalarSint:
-		divOpcode = OpSRem // Rust uses OpSRem, not OpSMod
-	case op == ir.BinaryModulo && scalar.Kind == ir.ScalarUint:
-		divOpcode = OpUMod
+	var returnID uint32
+	if op == ir.BinaryModulo && scalar.Kind == ir.ScalarSint {
+		// OpSRem is undefined for negative operands in the Vulkan environment
+		// without VK_KHR_maintenance8, so the remainder is lhs - (lhs / d) * d,
+		// as Rust naga writes it.
+		quotientID := b.builder.AllocID()
+		productID := b.builder.AllocID()
+		returnID = b.builder.AllocID()
+		block.Body = append(block.Body,
+			Instruction{Opcode: spvenums.OpSDiv, Words: []uint32{returnTypeID, quotientID, lhsID, divisorID}},
+			Instruction{Opcode: spvenums.OpIMul, Words: []uint32{returnTypeID, productID, quotientID, divisorID}},
+			Instruction{Opcode: spvenums.OpISub, Words: []uint32{returnTypeID, returnID, lhsID, productID}},
+		)
+	} else {
+		var divOpcode spvenums.Op
+		switch {
+		case op == ir.BinaryDivide && scalar.Kind == ir.ScalarSint:
+			divOpcode = spvenums.OpSDiv
+		case op == ir.BinaryDivide && scalar.Kind == ir.ScalarUint:
+			divOpcode = spvenums.OpUDiv
+		case op == ir.BinaryModulo && scalar.Kind == ir.ScalarUint:
+			divOpcode = spvenums.OpUMod
+		}
+		returnID = b.builder.AllocID()
+		block.Body = append(block.Body, Instruction{
+			Opcode: divOpcode,
+			Words:  []uint32{returnTypeID, returnID, lhsID, divisorID},
+		})
 	}
-
-	returnID := b.builder.AllocID()
-	block.Body = append(block.Body, Instruction{
-		Opcode: divOpcode,
-		Words:  []uint32{returnTypeID, returnID, lhsID, divisorID},
-	})
 
 	// Terminate with OpReturnValue
 	fb.Consume(block, Instruction{
-		Opcode: OpReturnValue,
+		Opcode: spvenums.OpReturnValue,
 		Words:  []uint32{returnID},
 	})
 
@@ -2745,6 +3308,9 @@ func (b *Backend) emitFunctions() error {
 	// any regular functions, matching Rust naga's write_wrapped_functions
 	// which is called at the start of each write_function.
 	for handle := range b.module.Functions {
+		if !b.writesFunction(handle) {
+			continue
+		}
 		fn := &b.module.Functions[handle]
 		if err := b.emitWrappedFunctions(fn); err != nil {
 			return err
@@ -2752,7 +3318,7 @@ func (b *Backend) emitFunctions() error {
 	}
 	for epIdx := range b.module.EntryPoints {
 		// Skip mesh/task entry points — not supported in SPIR-V (matches Rust naga)
-		if b.module.EntryPoints[epIdx].Stage == ir.StageTask || b.module.EntryPoints[epIdx].Stage == ir.StageMesh {
+		if !b.writesEntryPoint(epIdx) || b.module.EntryPoints[epIdx].Stage == ir.StageTask || b.module.EntryPoints[epIdx].Stage == ir.StageMesh {
 			continue
 		}
 		fn := &b.module.EntryPoints[epIdx].Function
@@ -2763,6 +3329,9 @@ func (b *Backend) emitFunctions() error {
 
 	// Emit regular functions
 	for handle := range b.module.Functions {
+		if !b.writesFunction(handle) {
+			continue
+		}
 		fn := &b.module.Functions[handle]
 		if err := b.emitRegularFunction(ir.FunctionHandle(handle), fn); err != nil {
 			return err
@@ -2771,7 +3340,7 @@ func (b *Backend) emitFunctions() error {
 	// Emit entry point functions (stored inline in EntryPoints, not in Functions[])
 	for epIdx := range b.module.EntryPoints {
 		// Skip mesh/task entry points — not supported in SPIR-V (matches Rust naga)
-		if b.module.EntryPoints[epIdx].Stage == ir.StageTask || b.module.EntryPoints[epIdx].Stage == ir.StageMesh {
+		if !b.writesEntryPoint(epIdx) || b.module.EntryPoints[epIdx].Stage == ir.StageTask || b.module.EntryPoints[epIdx].Stage == ir.StageMesh {
 			continue
 		}
 		fn := &b.module.EntryPoints[epIdx].Function
@@ -2843,9 +3412,9 @@ func (b *Backend) emitFunctionImpl(fn *ir.Function, isEntryPoint bool, handle ir
 		ib := b.newIB()
 		ib.AddWord(returnTypeID)
 		ib.AddWord(funcID)
-		ib.AddWord(uint32(FunctionControlNone))
+		ib.AddWord(uint32(spvenums.FunctionControlNone))
 		ib.AddWord(funcTypeID)
-		fb.Signature = ib.Build(OpFunction)
+		fb.Signature = ib.Build(spvenums.OpFunction)
 	}
 
 	// Build function parameters (only for non-entry-point functions)
@@ -2855,11 +3424,11 @@ func (b *Backend) emitFunctionImpl(fn *ir.Function, isEntryPoint bool, handle ir
 			ib := b.newIB()
 			ib.AddWord(paramTypeIDs[i])
 			ib.AddWord(paramID)
-			fb.Parameters = append(fb.Parameters, ib.Build(OpFunctionParameter))
+			fb.Parameters = append(fb.Parameters, ib.Build(spvenums.OpFunctionParameter))
 			paramIDs[i] = paramID
 
 			// Add debug name if enabled
-			if b.options.Debug && arg.Name != "" {
+			if b.options.Debug && emitName(arg.Name, arg.NamePresent) {
 				b.builder.AddName(paramID, arg.Name)
 			}
 		}
@@ -2879,26 +3448,30 @@ func (b *Backend) emitFunctionImpl(fn *ir.Function, isEntryPoint bool, handle ir
 	// Populated for local vars whose type is RayQuery.
 	rayQueryLocalTrackers := make(map[int]rayQueryTrackerIDs)
 	for i, localVar := range fn.LocalVars {
-		varType, err := b.emitType(localVar.Type)
+		varType, err := b.layoutTypeID(localVar.Type, !b.layoutFree(spvenums.StorageClassFunction))
 		if err != nil {
 			return err
 		}
 
 		// Create pointer to function storage class
-		ptrType := b.emitPointerType(StorageClassFunction, varType)
+		ptrType := b.emitPointerType(spvenums.StorageClassFunction, varType)
 
 		// Allocate variable (OpVariable for function builder)
 		varID := b.builder.AllocID()
 		ib := b.newIB()
 		ib.AddWord(ptrType)
 		ib.AddWord(varID)
-		ib.AddWord(uint32(StorageClassFunction))
-		fb.Variables = append(fb.Variables, ib.Build(OpVariable))
+		ib.AddWord(uint32(spvenums.StorageClassFunction))
+		_, isRayQuery := b.module.Types[localVar.Type].Inner.(ir.RayQueryType)
+		if localVar.Init == nil && !isRayQuery {
+			ib.AddWord(b.constantNull(varType))
+		}
+		fb.Variables = append(fb.Variables, ib.Build(spvenums.OpVariable))
 
 		localVarIDs[i] = varID
 
 		// Add debug name if enabled
-		if b.options.Debug && localVar.Name != "" {
+		if b.options.Debug && emitName(localVar.Name, localVar.NamePresent) {
 			b.builder.AddName(varID, localVar.Name)
 		}
 
@@ -3085,11 +3658,11 @@ func (b *Backend) emitFunctionImpl(fn *ir.Function, isEntryPoint bool, handle ir
 						b.ib.AddWord(memberTypeID) // f16 result type
 						b.ib.AddWord(convertedID)
 						b.ib.AddWord(f32Value)
-						b.builder.funcAppend(b.ib.Build(OpFConvert))
+						b.builder.funcAppend(b.ib.Build(spvenums.OpFConvert))
 						memberIDs[j] = convertedID
 					} else if b.sampleMaskVars[memberVarID] {
 						// SampleMask: variable is array<u32, 1>, need AccessChain[0]
-						elemPtrType := b.emitPointerType(StorageClassInput, memberTypeID)
+						elemPtrType := b.emitPointerType(spvenums.StorageClassInput, memberTypeID)
 						u32Type, err := b.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
 						if err != nil {
 							return err
@@ -3236,7 +3809,9 @@ func (b *Backend) emitFunctionImpl(fn *ir.Function, isEntryPoint bool, handle ir
 			if err != nil {
 				return fmt.Errorf("local var %q init: %w", localVar.Name, err)
 			}
-			b.builder.AddStore(localVarIDs[i], initID)
+			if err := emitter.storeToLocal(localVarIDs[i], *localVar.Init, initID); err != nil {
+				return fmt.Errorf("local var %q init: %w", localVar.Name, err)
+			}
 			continue
 		}
 		if varInfo[i].isDirectCall {
@@ -3256,14 +3831,16 @@ func (b *Backend) emitFunctionImpl(fn *ir.Function, isEntryPoint bool, handle ir
 		if err != nil {
 			return fmt.Errorf("local var %q init: %w", localVar.Name, err)
 		}
-		b.builder.AddStore(localVarIDs[i], initID)
+		if err := emitter.storeToLocal(localVarIDs[i], *localVar.Init, initID); err != nil {
+			return fmt.Errorf("local var %q init: %w", localVar.Name, err)
+		}
 	}
 
 	// 5b. Workgroup variable zero-initialization polyfill.
 	// For compute entry points, generate code that zero-initializes all workgroup
 	// variables when local_invocation_id == (0,0,0), followed by a barrier.
 	// This matches Rust naga's ZeroInitializeWorkgroupMemoryMode::Polyfill.
-	if isEntryPoint && epIdx >= 0 {
+	if isEntryPoint && epIdx >= 0 && b.options.ZeroInitializeWorkgroupMemory == backend.ZeroInitWorkgroupPolyfill {
 		entryPoint := &b.module.EntryPoints[epIdx]
 		if entryPoint.Stage == ir.StageCompute {
 			if err := b.emitWorkgroupInitPolyfill(epIdx, fn, emitter, &fb); err != nil {
@@ -3286,7 +3863,7 @@ func (b *Backend) emitFunctionImpl(fn *ir.Function, isEntryPoint bool, handle ir
 			// Non-void function without explicit return — should not happen in valid WGSL
 			return fmt.Errorf("non-void function missing return statement")
 		}
-		emitter.consumeBlock(Instruction{Opcode: OpReturn})
+		emitter.consumeBlock(Instruction{Opcode: spvenums.OpReturn})
 	}
 
 	// Deactivate block model
@@ -3320,6 +3897,14 @@ type ExpressionEmitter struct {
 	// Loop context using value-semantic LoopContext (replaces loopStack/breakStack).
 	// Passed by value to ensure nested loops get isolated copies.
 	loopCtx LoopContext
+
+	// switchMergeID is the merge label of the innermost switch being emitted
+	// (0 outside a switch), and switchMergeReached records whether a break
+	// has branched to it. A break in a switch case leaves only that switch,
+	// so its merge block is reachable and the statements after the switch
+	// run; Rust naga always continues writing in the merge block.
+	switchMergeID      uint32
+	switchMergeReached bool
 
 	// Cached call result IDs (set by emitCall, read by ExprCallResult)
 	callResultIDs map[ir.ExpressionHandle]uint32
@@ -3474,7 +4059,7 @@ func (e *ExpressionEmitter) consumeBlock(terminator Instruction) {
 // makeBranchInstruction creates an OpBranch instruction to the given target.
 func makeBranchInstruction(target uint32) Instruction {
 	return Instruction{
-		Opcode: OpBranch,
+		Opcode: spvenums.OpBranch,
 		Words:  []uint32{target},
 	}
 }
@@ -3511,9 +4096,14 @@ func (b *Backend) resolveTypeResolution(res ir.TypeResolution) (uint32, error) {
 
 // resolveTypeForStorageClass resolves a type resolution, using layout-free types
 // for Workgroup storage class per VUID-StandaloneSpirv-None-10684.
-func (b *Backend) resolveTypeForStorageClass(res ir.TypeResolution, storageClass StorageClass) (uint32, error) {
-	if storageClass == StorageClassWorkgroup && res.Handle != nil {
+func (b *Backend) resolveTypeForStorageClass(res ir.TypeResolution, storageClass spvenums.StorageClass) (uint32, error) {
+	if b.layoutFree(storageClass) && res.Handle != nil {
 		return b.emitTypeWithoutLayout(*res.Handle)
+	}
+	if storageClass == spvenums.StorageClassUniform && res.Handle != nil {
+		if info := b.std140Types[*res.Handle]; info != nil {
+			return info.id, nil
+		}
 	}
 	return b.resolveTypeResolution(res)
 }
@@ -3634,9 +4224,11 @@ func (e *ExpressionEmitter) emitExpression(handle ir.ExpressionHandle) (uint32, 
 	case ir.ExprSelect:
 		id, err = e.emitSelect(kind)
 	case ir.ExprMath:
-		id, err = e.emitMath(kind)
+		id, err = e.emitMath(handle, kind)
 	case ir.ExprDerivative:
 		id, err = e.emitDerivative(kind)
+	case ir.ExprRelational:
+		id, err = e.emitRelational(handle, kind)
 	case ir.ExprImageSample:
 		id, err = e.emitImageSample(kind)
 	case ir.ExprImageLoad:
@@ -3667,8 +4259,11 @@ func (e *ExpressionEmitter) emitExpression(handle ir.ExpressionHandle) (uint32, 
 			return cached, nil
 		}
 		return 0, fmt.Errorf("WorkGroupUniformLoadResult not yet cached for handle %d", handle)
+	case ir.ExprOverride:
+		// Rust Error::Override: naga.ProcessOverrides replaces them first.
+		return 0, fmt.Errorf("spirv: %w", ir.ErrUnresolvedOverride)
 	default:
-		return 0, fmt.Errorf("unsupported expression kind: %T", kind)
+		return 0, unsupported.Errorf("unsupported expression kind: %T", kind)
 	}
 
 	if err != nil {
@@ -3723,12 +4318,12 @@ func (e *ExpressionEmitter) emitConstExpression(handle ir.ExpressionHandle) (uin
 		id = e.backend.builder.AddConstantComposite(typeID, componentIDs...)
 	case ir.ExprSplat:
 		// Splat as constant composite
-		valueType, rErr := ir.ResolveExpressionType(e.backend.module, e.function, kind.Value)
+		valueType, rErr := e.backend.exprType(e.function, kind.Value)
 		if rErr != nil {
 			return 0, fmt.Errorf("splat value type: %w", rErr)
 		}
 		var scalar ir.ScalarType
-		inner := ir.TypeResInner(e.backend.module, valueType)
+		inner := valueType.Inner(e.backend.module.Types)
 		if s, ok := inner.(ir.ScalarType); ok {
 			scalar = s
 		} else {
@@ -3763,101 +4358,7 @@ func (e *ExpressionEmitter) emitConstExpression(handle ir.ExpressionHandle) (uin
 
 // emitLiteral emits a literal value.
 func (e *ExpressionEmitter) emitLiteral(value ir.LiteralValue) (uint32, error) {
-	switch v := value.(type) {
-	case ir.LiteralF32:
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 4})
-		if err != nil {
-			return 0, err
-		}
-		return e.backend.builder.AddConstantFloat32(typeID, float32(v)), nil
-
-	case ir.LiteralF64:
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 8})
-		if err != nil {
-			return 0, err
-		}
-		return e.backend.builder.AddConstantFloat64(typeID, float64(v)), nil
-
-	case ir.LiteralU32:
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
-		if err != nil {
-			return 0, err
-		}
-		return e.backend.builder.AddConstant(typeID, uint32(v)), nil
-
-	case ir.LiteralI32:
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 4})
-		if err != nil {
-			return 0, err
-		}
-		return e.backend.builder.AddConstant(typeID, uint32(v)), nil
-
-	case ir.LiteralAbstractInt:
-		// Abstract integers default to i32 in SPIR-V
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 4})
-		if err != nil {
-			return 0, err
-		}
-		return e.backend.builder.AddConstant(typeID, uint32(int32(v))), nil
-
-	case ir.LiteralAbstractFloat:
-		// Abstract floats default to f32 in SPIR-V
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 4})
-		if err != nil {
-			return 0, err
-		}
-		return e.backend.builder.AddConstantFloat32(typeID, float32(v)), nil
-
-	case ir.LiteralF16:
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 2})
-		if err != nil {
-			return 0, err
-		}
-		// F16 is stored as a 32-bit word with the 16-bit float in the low bits.
-		// Convert float32 value to float16 bit representation (IEEE 754 half-precision).
-		return e.backend.builder.AddConstant(typeID, float32ToF16Bits(float32(v))), nil
-
-	case ir.LiteralI64:
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 8})
-		if err != nil {
-			return 0, err
-		}
-		bits := uint64(v)
-		return e.backend.builder.AddConstant(typeID, uint32(bits&0xFFFFFFFF), uint32(bits>>32)), nil
-
-	case ir.LiteralU64:
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 8})
-		if err != nil {
-			return 0, err
-		}
-		bits := uint64(v)
-		return e.backend.builder.AddConstant(typeID, uint32(bits&0xFFFFFFFF), uint32(bits>>32)), nil
-
-	case ir.LiteralBool:
-		typeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarBool, Width: 1})
-		if err != nil {
-			return 0, err
-		}
-		if v {
-			// OpConstantTrue
-			resultID := e.backend.builder.AllocID()
-			builder := e.newIB()
-			builder.AddWord(typeID)
-			builder.AddWord(resultID)
-			e.backend.builder.types = append(e.backend.builder.types, builder.Build(OpConstantTrue))
-			return resultID, nil
-		}
-		// OpConstantFalse
-		resultID := e.backend.builder.AllocID()
-		builder := e.newIB()
-		builder.AddWord(typeID)
-		builder.AddWord(resultID)
-		e.backend.builder.types = append(e.backend.builder.types, builder.Build(OpConstantFalse))
-		return resultID, nil
-
-	default:
-		return 0, fmt.Errorf("unsupported literal type: %T", v)
-	}
+	return e.backend.emitLiteralConstant(value)
 }
 
 // emitConstantRef returns the SPIR-V ID for a module-level constant.
@@ -3908,6 +4409,13 @@ func (e *ExpressionEmitter) emitLocalVarValue(kind ir.ExprLocalVariable) (uint32
 		return 0, fmt.Errorf("local variable index out of range: %d", kind.Variable)
 	}
 	varType := e.function.LocalVars[kind.Variable].Type
+	if e.backend.layoutFree(spvenums.StorageClassFunction) && e.backend.typeNeedsLayoutDecoration(varType) {
+		layoutFreeID, err := e.backend.emitTypeWithoutLayout(varType)
+		if err != nil {
+			return 0, err
+		}
+		return e.backend.copyLayout(varType, e.backend.builder.AddLoad(layoutFreeID, ptrID), true)
+	}
 	typeID, err := e.backend.emitType(varType)
 	if err != nil {
 		return 0, err
@@ -3958,7 +4466,7 @@ func (e *ExpressionEmitter) emitGlobalVarValue(kind ir.ExprGlobalVariable) (uint
 	}
 	if e.backend.wrappedStorageVars[kind.Variable] {
 		// Wrapped variable: emit AccessChain to member 0 to get past wrapper struct
-		innerTypeID, err := e.backend.emitType(gv.Type)
+		innerTypeID, err := e.backend.std140DataTypeID(&gv)
 		if err != nil {
 			return 0, err
 		}
@@ -3985,17 +4493,24 @@ func (e *ExpressionEmitter) emitGlobalVarValue(kind ir.ExprGlobalVariable) (uint
 	// immediately, so all downstream uses (OpFunctionCall, OpStore, OpComposite*)
 	// see the correct decorated type. This is the single conversion point —
 	// all Workgroup layout-free values are converted to decorated on load.
-	if gv.Space == ir.SpaceWorkGroup && e.backend.typeNeedsLayoutDecoration(gv.Type) {
+	if sc, scErr := addressSpaceToStorageClass(gv.Space); scErr == nil && e.backend.layoutFree(sc) &&
+		e.backend.typeNeedsLayoutDecoration(gv.Type) {
 		layoutFreeTypeID, err := e.backend.emitTypeWithoutLayout(gv.Type)
 		if err != nil {
 			return 0, err
 		}
 		loadedID := e.backend.builder.AddLoad(layoutFreeTypeID, ptrID)
 
-		e.backend.requireSpirvVersion14()
-		return e.backend.builder.AddCopyLogical(typeID, loadedID), nil
+		return e.backend.copyLayout(gv.Type, loadedID, true)
 	}
 
+	if info := e.backend.std140Types[gv.Type]; info != nil && gv.Space == ir.SpaceUniform {
+		convert, err := e.backend.std140Convert(gv.Type)
+		if err != nil {
+			return 0, err
+		}
+		return e.emitFunctionCall(typeID, convert, e.backend.builder.AddLoad(info.id, ptrID)), nil
+	}
 	return e.backend.builder.AddLoad(typeID, ptrID), nil
 }
 
@@ -4032,7 +4547,7 @@ func (e *ExpressionEmitter) emitFunctionArgValue(kind ir.ExprFunctionArgument) (
 
 	// SampleMask: variable is array<u32, 1>, need AccessChain[0] to get u32 element
 	if e.backend.sampleMaskVars[ptrID] {
-		elemPtrType := e.backend.emitPointerType(StorageClassInput, typeID)
+		elemPtrType := e.backend.emitPointerType(spvenums.StorageClassInput, typeID)
 		u32Type, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
 		if err != nil {
 			return 0, err
@@ -4051,7 +4566,7 @@ func (e *ExpressionEmitter) emitFunctionArgValue(kind ir.ExprFunctionArgument) (
 		e.backend.ib.AddWord(typeID) // f16 result type
 		e.backend.ib.AddWord(convertedID)
 		e.backend.ib.AddWord(f32Value)
-		e.backend.builder.funcAppend(e.backend.ib.Build(OpFConvert))
+		e.backend.builder.funcAppend(e.backend.ib.Build(spvenums.OpFConvert))
 		return convertedID, nil
 	}
 
@@ -4098,12 +4613,12 @@ func (e *ExpressionEmitter) emitCompose(compose ir.ExprCompose) (uint32, error) 
 // In SPIR-V, this is OpCompositeConstruct with the same scalar ID repeated.
 func (e *ExpressionEmitter) emitSplat(splat ir.ExprSplat) (uint32, error) {
 	// Resolve the scalar type from the splat value
-	valueType, err := ir.ResolveExpressionType(e.backend.module, e.function, splat.Value)
+	valueType, err := e.backend.exprType(e.function, splat.Value)
 	if err != nil {
 		return 0, fmt.Errorf("splat value type: %w", err)
 	}
 	var scalar ir.ScalarType
-	inner := ir.TypeResInner(e.backend.module, valueType)
+	inner := valueType.Inner(e.backend.module.Types)
 	if s, ok := inner.(ir.ScalarType); ok {
 		scalar = s
 	} else {
@@ -4133,12 +4648,12 @@ func (e *ExpressionEmitter) emitSplat(splat ir.ExprSplat) (uint32, error) {
 
 // getExpressionStorageClass returns the SPIR-V storage class for an expression.
 // Returns StorageClassFunction as default for non-pointer expressions.
-func (e *ExpressionEmitter) getExpressionStorageClass(handle ir.ExpressionHandle) (StorageClass, error) {
+func (e *ExpressionEmitter) getExpressionStorageClass(handle ir.ExpressionHandle) (spvenums.StorageClass, error) {
 	expr := e.function.Expressions[handle]
 
 	switch k := expr.Kind.(type) {
 	case ir.ExprLocalVariable:
-		return StorageClassFunction, nil
+		return spvenums.StorageClassFunction, nil
 	case ir.ExprGlobalVariable:
 		gv := e.backend.module.GlobalVariables[k.Variable]
 		return addressSpaceToStorageClass(gv.Space)
@@ -4146,9 +4661,13 @@ func (e *ExpressionEmitter) getExpressionStorageClass(handle ir.ExpressionHandle
 		// Function arguments with bindings are typically Input
 		arg := e.function.Arguments[k.Index]
 		if arg.Binding != nil {
-			return StorageClassInput, nil
+			return spvenums.StorageClassInput, nil
 		}
-		return StorageClassFunction, nil
+		// A pointer argument points into its own address space.
+		if pt, ok := e.backend.module.Types[arg.Type].Inner.(ir.PointerType); ok {
+			return addressSpaceToStorageClass(pt.Space)
+		}
+		return spvenums.StorageClassFunction, nil
 	case ir.ExprAccess:
 		return e.getExpressionStorageClass(k.Base)
 	case ir.ExprAccessIndex:
@@ -4158,7 +4677,7 @@ func (e *ExpressionEmitter) getExpressionStorageClass(handle ir.ExpressionHandle
 		return e.getExpressionStorageClass(k.Pointer)
 	}
 
-	return StorageClassFunction, nil
+	return spvenums.StorageClassFunction, nil
 }
 
 // maybeCopyLogicalForStore inserts OpCopyLogical when a store crosses the Workgroup
@@ -4168,17 +4687,15 @@ func (e *ExpressionEmitter) getExpressionStorageClass(handle ir.ExpressionHandle
 // IDs differ even though the types are logically equivalent. OpCopyLogical (SPIR-V 1.4+)
 // converts between them. Returns the (possibly converted) value ID.
 func (e *ExpressionEmitter) maybeCopyLogicalForStore(pointerExpr, valueExpr ir.ExpressionHandle, valueID uint32) (uint32, error) {
-	valueSC, err := e.getExpressionStorageClass(valueExpr)
-	if err != nil {
-		return 0, err
-	}
 	pointerSC, err := e.getExpressionStorageClass(pointerExpr)
 	if err != nil {
 		return 0, err
 	}
 
-	valueIsWG := valueSC == StorageClassWorkgroup
-	pointerIsWG := pointerSC == StorageClassWorkgroup
+	// A value is always of the decorated type: a load through a layout-free
+	// pointer converts at once (emitLoad).
+	valueIsWG := false
+	pointerIsWG := e.backend.layoutFree(pointerSC)
 
 	// Only need conversion when crossing the Workgroup boundary.
 	if valueIsWG == pointerIsWG {
@@ -4186,7 +4703,7 @@ func (e *ExpressionEmitter) maybeCopyLogicalForStore(pointerExpr, valueExpr ir.E
 	}
 
 	// Resolve the value expression's IR type to check if it's a composite needing layout.
-	valueTypeRes, err := ir.ResolveExpressionType(e.backend.module, e.function, valueExpr)
+	valueTypeRes, err := e.backend.exprType(e.function, valueExpr)
 	if err != nil {
 		return valueID, err
 	}
@@ -4233,10 +4750,7 @@ func (e *ExpressionEmitter) maybeCopyLogicalForStore(pointerExpr, valueExpr ir.E
 		}
 	}
 
-	// Bump SPIR-V version to 1.4 (minimum for OpCopyLogical).
-	e.backend.requireSpirvVersion14()
-
-	return e.backend.builder.AddCopyLogical(targetTypeID, valueID), nil
+	return e.backend.copyLayout(*valueTypeHandle, valueID, valueIsWG)
 }
 
 // unwrapToValueTypeHandle resolves a TypeResolution to the underlying value
@@ -4257,6 +4771,22 @@ func (e *ExpressionEmitter) unwrapToValueTypeHandle(res ir.TypeResolution) *ir.T
 	return nil
 }
 
+// layoutFree reports whether variables of storage class sc take layout-free
+// types: Vulkan forbids ArrayStride, Offset and MatrixStride on the types of
+// Workgroup variables (without workgroupMemoryExplicitLayout), and from
+// SPIR-V 1.5 on those of Function and Private variables
+// (VUID-StandaloneSpirv-None-10684; the SPIR-V spec allows them there only
+// in 1.4 and earlier). Rust naga decorates them all (gfx-rs/wgpu#7696).
+func (b *Backend) layoutFree(sc spvenums.StorageClass) bool {
+	switch sc {
+	case spvenums.StorageClassWorkgroup:
+		return true
+	case spvenums.StorageClassFunction, spvenums.StorageClassPrivate:
+		return !versionLess(b.options.Version, Version1_5)
+	}
+	return false
+}
+
 // typeNeedsLayoutDecoration returns true if the type has layout decorations
 // (ArrayStride, Offset, MatrixStride) that differ between Workgroup and non-Workgroup.
 func (b *Backend) typeNeedsLayoutDecoration(handle ir.TypeHandle) bool {
@@ -4273,15 +4803,194 @@ func (b *Backend) typeNeedsLayoutDecoration(handle ir.TypeHandle) bool {
 	}
 }
 
-// requireSpirvVersion14 ensures the output SPIR-V version is at least 1.4.
-// Called when OpCopyLogical or other 1.4+ features are needed.
-func (b *Backend) requireSpirvVersion14() {
-	b.builder.RequireVersion(Version1_4)
-	// Also update options so emitEntryPoints sees the bumped version
-	// for SPIR-V 1.4+ interface variable requirements.
-	if b.options.Version.Major < 1 || (b.options.Version.Major == 1 && b.options.Version.Minor < 4) {
-		b.options.Version = Version1_4
+// copyLayout converts value, of IR type h, between the layout-free type of
+// Workgroup memory and the decorated type everything else uses (to the
+// decorated one when toDecorated): VUID-StandaloneSpirv-None-10684 forbids
+// explicit layout in Workgroup, and the two are distinct SPIR-V types. From
+// SPIR-V 1.4 on it is one OpCopyLogical; below, where that instruction does
+// not exist, the composite is taken apart and built again member by member,
+// recursively, as Tint's ForkExplicitLayoutTypes does, in one function per
+// type and direction that every use calls, as the std140 conversions are
+// written (Rust naga's convert-from-std140 functions). The module keeps the
+// caller's version either way.
+func (b *Backend) copyLayout(h ir.TypeHandle, value uint32, toDecorated bool) (uint32, error) {
+	dstID, err := b.layoutTypeID(h, toDecorated)
+	if err != nil {
+		return 0, err
 	}
+	if !versionLess(b.options.Version, Version1_4) {
+		return b.builder.AddCopyLogical(dstID, value), nil
+	}
+	function, err := b.layoutCopyFunction(h, toDecorated)
+	if err != nil {
+		return 0, err
+	}
+	id := b.builder.AllocID()
+	b.builder.funcAppend(Instruction{Opcode: spvenums.OpFunctionCall, Words: []uint32{dstID, id, function, value}})
+	return id, nil
+}
+
+// layoutCopyKey identifies a function copyLayout calls: the type and the
+// direction of the copy.
+type layoutCopyKey struct {
+	ty          ir.TypeHandle
+	toDecorated bool
+}
+
+// layoutCopyFunction returns the function copying a value of type h between
+// its two layouts member by member, which it writes the first time.
+func (b *Backend) layoutCopyFunction(h ir.TypeHandle, toDecorated bool) (uint32, error) {
+	key := layoutCopyKey{ty: h, toDecorated: toDecorated}
+	if id, ok := b.layoutCopyIDs[key]; ok {
+		return id, nil
+	}
+	srcID, err := b.layoutTypeID(h, !toDecorated)
+	if err != nil {
+		return 0, err
+	}
+	dstID, err := b.layoutTypeID(h, toDecorated)
+	if err != nil {
+		return 0, err
+	}
+	functionID := b.builder.AllocID()
+	b.layoutCopyIDs[key] = functionID
+	var fb FunctionBuilder
+	fb.Signature = Instruction{Opcode: spvenums.OpFunction, Words: []uint32{dstID, functionID, uint32(spvenums.FunctionControlNone),
+		b.getFuncType(dstID, []uint32{srcID})}}
+	paramID := b.builder.AllocID()
+	fb.Parameters = []Instruction{{Opcode: spvenums.OpFunctionParameter, Words: []uint32{srcID, paramID}}}
+	block := NewBlock(b.builder.AllocID())
+
+	// part copies member or element index of the parameter, of type member.
+	part := func(member ir.TypeHandle, index uint32) (uint32, error) {
+		memberSrcID, err := b.layoutTypeID(member, !toDecorated)
+		if err != nil {
+			return 0, err
+		}
+		v := b.builder.AllocID()
+		block.Push(Instruction{Opcode: spvenums.OpCompositeExtract, Words: []uint32{memberSrcID, v, paramID, index}})
+		if !b.typeNeedsLayoutDecoration(member) {
+			return v, nil
+		}
+		memberFunction, err := b.layoutCopyFunction(member, toDecorated)
+		if err != nil {
+			return 0, err
+		}
+		memberDstID, err := b.layoutTypeID(member, toDecorated)
+		if err != nil {
+			return 0, err
+		}
+		copied := b.builder.AllocID()
+		block.Push(Instruction{Opcode: spvenums.OpFunctionCall, Words: []uint32{memberDstID, copied, memberFunction, v}})
+		return copied, nil
+	}
+	var parts []uint32
+	switch t := b.module.Types[h].Inner.(type) {
+	case ir.StructType:
+		parts = make([]uint32, len(t.Members))
+		for i, m := range t.Members {
+			if parts[i], err = part(m.Type, uint32(i)); err != nil {
+				return 0, err
+			}
+		}
+	case ir.ArrayType:
+		if t.Size.Constant == nil {
+			return 0, fmt.Errorf("copying a runtime-sized array between layouts")
+		}
+		parts = make([]uint32, *t.Size.Constant)
+		for i := range parts {
+			if parts[i], err = part(t.Base, uint32(i)); err != nil {
+				return 0, err
+			}
+		}
+	default:
+		return 0, fmt.Errorf("copying type %T between layouts", t)
+	}
+	resultID := b.builder.AllocID()
+	block.Push(Instruction{Opcode: spvenums.OpCompositeConstruct, Words: append([]uint32{dstID, resultID}, parts...)})
+	fb.Consume(block, Instruction{Opcode: spvenums.OpReturnValue, Words: []uint32{resultID}})
+	b.builder.functions = append(b.builder.functions, fb.ToInstructions()...)
+	return functionID, nil
+}
+
+// decoratedHandle returns the IR type whose decorated SPIR-V type is id,
+// the smallest such handle so that the output does not depend on map order.
+func (b *Backend) decoratedHandle(id uint32) (ir.TypeHandle, bool) {
+	found, best := false, ir.TypeHandle(0)
+	for h, tid := range b.typeIDs {
+		if tid == id && (!found || h < best) {
+			found, best = true, h
+		}
+	}
+	return best, found
+}
+
+// layoutFreeConstant returns constant id, of the decorated type of h, written
+// again with h's layout-free type, for the initializer of a variable that
+// takes layout-free types (layoutFree): an OpVariable's initializer has the
+// variable's type.
+func (b *Backend) layoutFreeConstant(h ir.TypeHandle, id uint32) (uint32, error) {
+	if !b.typeNeedsLayoutDecoration(h) {
+		return id, nil
+	}
+	dst, err := b.emitTypeWithoutLayout(h)
+	if err != nil {
+		return 0, err
+	}
+	for _, null := range b.nullConstantIDs {
+		if null == id {
+			return b.constantNull(dst), nil
+		}
+	}
+	parts, ok := b.builder.compositeConstituents[id]
+	if !ok {
+		return 0, fmt.Errorf("constant %d of type %d is not a composite", id, h)
+	}
+	out := make([]uint32, len(parts))
+	for i, part := range parts {
+		var member ir.TypeHandle
+		switch t := b.module.Types[h].Inner.(type) {
+		case ir.ArrayType:
+			member = t.Base
+		case ir.StructType:
+			member = t.Members[i].Type
+		default:
+			return 0, fmt.Errorf("constant of type %T between layouts", t)
+		}
+		if out[i], err = b.layoutFreeConstant(member, part); err != nil {
+			return 0, err
+		}
+	}
+	return b.builder.AddConstantComposite(dst, out...), nil
+}
+
+// copyLayoutToDecorated converts value, loaded from Workgroup memory as the
+// layout-free SPIR-V type layoutFreeID, to its decorated type (copyLayout).
+func (b *Backend) copyLayoutToDecorated(layoutFreeID, value uint32) (uint32, error) {
+	// The smallest handle, so that the output does not depend on map order.
+	found, best := false, ir.TypeHandle(0)
+	for h, id := range b.layoutFreeTypeIDs {
+		if id == layoutFreeID && (!found || h < best) {
+			found, best = true, h
+		}
+	}
+	if !found {
+		return 0, fmt.Errorf("workgroup load: no IR type for layout-free type %d", layoutFreeID)
+	}
+	return b.copyLayout(best, value, true)
+}
+
+// layoutTypeID returns the decorated or the layout-free SPIR-V type of h.
+func (b *Backend) layoutTypeID(h ir.TypeHandle, decorated bool) (uint32, error) {
+	if decorated {
+		return b.emitType(h)
+	}
+	return b.emitTypeWithoutLayout(h)
+}
+
+// versionLess reports whether a is an older SPIR-V version than v.
+func versionLess(a, v Version) bool {
+	return a.Major < v.Major || (a.Major == v.Major && a.Minor < v.Minor)
 }
 
 // resolveAccessElementType determines the element type when indexing into a base type.
@@ -4330,7 +5039,7 @@ func (e *ExpressionEmitter) resolveAccessElementType(baseType ir.TypeResolution,
 			h := t.Members[index].Type
 			return ir.TypeResolution{Handle: &h}, nil
 		}
-		return ir.TypeResolution{}, fmt.Errorf("dynamic access on struct type is not supported")
+		return ir.TypeResolution{}, unsupported.Errorf("dynamic access on struct type is not supported")
 	case ir.BindingArrayType:
 		h := t.Base
 		return ir.TypeResolution{Handle: &h}, nil
@@ -4343,7 +5052,7 @@ func (e *ExpressionEmitter) resolveAccessElementType(baseType ir.TypeResolution,
 // Returns the VALUE at the indexed location (not a pointer).
 func (e *ExpressionEmitter) emitAccess(exprHandle ir.ExpressionHandle, access ir.ExprAccess) (uint32, error) {
 	// Get result type from type inference
-	baseType, err := ir.ResolveExpressionType(e.backend.module, e.function, access.Base)
+	baseType, err := e.backend.exprType(e.function, access.Base)
 	if err != nil {
 		return 0, fmt.Errorf("access base type: %w", err)
 	}
@@ -4370,12 +5079,16 @@ func (e *ExpressionEmitter) emitAccess(exprHandle ir.ExpressionHandle, access ir
 	}
 
 	if isPointerBase {
+		if id, ok, err := e.loadUniform(exprHandle); ok || err != nil {
+			return id, err
+		}
 		// Check if this is a non-uniform binding array access before emitting.
 		// Matches Rust naga's is_nonuniform_binding_array_access + decorate pattern.
 		isNonUniformBA := e.isNonUniformBindingArrayAccess(access.Base, access.Index)
 
-		// Base is a pointer - use emitPointerExpression to get SPIR-V pointer, then OpAccessChain
-		baseID, err := e.emitPointerExpression(access.Base)
+		// One access chain for the whole chain ending here; writePointerAccess
+		// decorates it NonUniform when needed (VUID-RuntimeSpirv-NonUniform-06274).
+		pointer, err := e.writePointerAccess(exprHandle)
 		if err != nil {
 			return 0, err
 		}
@@ -4390,26 +5103,10 @@ func (e *ExpressionEmitter) emitAccess(exprHandle ir.ExpressionHandle, access ir
 			return 0, err
 		}
 
-		// Create pointer type for OpAccessChain result
-		ptrType := e.backend.emitPointerType(storageClass, accessElementTypeID)
-
-		// OpAccessChain returns a pointer, then we auto-load
-		ptrID := e.backend.builder.AddAccessChain(ptrType, baseID, indexID)
-
-		// For non-uniform binding array access, decorate the pointer (AccessChain result)
-		// with NonUniform. See VUID-RuntimeSpirv-NonUniform-06274.
-		if isNonUniformBA {
-			e.backend.decorateNonUniformBindingArrayAccess(ptrID)
+		loadID, done, err := e.loadAccessedElement(pointer, elementType, accessElementTypeID)
+		if err != nil || done {
+			return loadID, err
 		}
-
-		// SPIR-V forbids OpLoad on runtime-sized arrays and types containing them.
-		// Return the pointer directly; downstream Access/AccessIndex will use
-		// OpAccessChain to reach individual elements.
-		if elementType.Handle != nil && e.backend.typeContainsRuntimeArray(*elementType.Handle) {
-			return ptrID, nil
-		}
-
-		loadID := e.backend.builder.AddLoad(accessElementTypeID, ptrID)
 
 		// For non-uniform binding array access, also decorate the load result.
 		// Subsequent image operations require the image/sampler to be decorated.
@@ -4419,9 +5116,10 @@ func (e *ExpressionEmitter) emitAccess(exprHandle ir.ExpressionHandle, access ir
 		}
 
 		// Convert layout-free → decorated after loading from Workgroup.
-		if storageClass == StorageClassWorkgroup && accessElementTypeID != elementTypeID {
-			e.backend.requireSpirvVersion14()
-			loadID = e.backend.builder.AddCopyLogical(elementTypeID, loadID)
+		if e.backend.layoutFree(storageClass) && accessElementTypeID != elementTypeID {
+			if loadID, err = e.backend.copyLayoutToDecorated(accessElementTypeID, loadID); err != nil {
+				return 0, err
+			}
 		}
 
 		return loadID, nil
@@ -4439,14 +5137,18 @@ func (e *ExpressionEmitter) emitAccess(exprHandle ir.ExpressionHandle, access ir
 
 	switch baseTypeInner.(type) {
 	case ir.VectorType:
-		// Vectors: use OpVectorExtractDynamic
-		baseID, err := e.emitExpression(access.Base)
-		if err != nil {
-			return 0, err
-		}
-		return e.backend.builder.AddVectorExtractDynamic(elementTypeID, baseID, indexID), nil
+		return e.writeVectorAccess(elementTypeID, access, indexID)
 
 	case ir.ArrayType, ir.MatrixType:
+		// A known index needs no check (validation rejects a constant
+		// out-of-bounds index), as in Rust naga.
+		if index := e.guardIndex(access.Index); index.known {
+			baseID, err := e.emitExpression(access.Base)
+			if err != nil {
+				return 0, err
+			}
+			return e.backend.builder.AddCompositeExtract(elementTypeID, baseID, index.value), nil
+		}
 		// Arrays/matrices with dynamic index: SPIR-V has no instructions for
 		// dynamic by-value indexing. Spill to a Function-space temporary variable,
 		// then use OpAccessChain + OpLoad.
@@ -4481,6 +5183,37 @@ func (e *ExpressionEmitter) isVariableReference(handle ir.ExpressionHandle) bool
 	}
 }
 
+// isPointerAccess reports whether handle is an Access or AccessIndex through a
+// pointer, which yields a pointer, not a value. Rust naga emits nothing for it
+// at Emit: the whole chain becomes one access chain where the pointer is used
+// (back/spv/block.rs cache_expression_value). Materializing it here as an
+// access chain plus a load left dead instructions, and on atomic data a
+// non-atomic read.
+func (e *ExpressionEmitter) isPointerAccess(handle ir.ExpressionHandle) bool {
+	var base ir.ExpressionHandle
+	switch k := e.function.Expressions[handle].Kind.(type) {
+	case ir.ExprAccess:
+		base = k.Base
+	case ir.ExprAccessIndex:
+		base = k.Base
+	default:
+		return false
+	}
+	res, err := e.backend.exprType(e.function, base)
+	if err != nil {
+		return false
+	}
+	inner := res.Value
+	if res.Handle != nil {
+		inner = e.backend.module.Types[*res.Handle].Inner
+	}
+	switch inner.(type) {
+	case ir.PointerType, ir.ValuePointerType:
+		return true
+	}
+	return false
+}
+
 // isPointerExpression recursively checks if an expression returns a SPIR-V pointer.
 // This includes variable references and access chains on pointer bases.
 func (e *ExpressionEmitter) isPointerExpression(handle ir.ExpressionHandle) bool {
@@ -4512,20 +5245,77 @@ func (e *ExpressionEmitter) isPointerExpression(handle ir.ExpressionHandle) bool
 		return e.isPointerExpression(k.Base)
 	case ir.ExprAccess:
 		return e.isPointerExpression(k.Base)
-	case ir.ExprLoad:
-		// ExprLoad dereferences a pointer. If the pointer source is a pointer expression
-		// (e.g., a function argument with pointer type), then the load result can be
-		// treated as a pointer for access chain purposes. In SPIR-V, we skip the load
-		// and use OpAccessChain directly on the underlying pointer.
-		return e.isPointerExpression(k.Pointer)
 	}
+	// A Load is a value, never a pointer: indexing it must read the loaded
+	// value, not the memory behind it, which may have changed since
+	// (BUG-SPV-LOAD-PASSTHROUGH-001).
 	return false
 }
 
-// emitPointerExpression emits an expression as a SPIR-V pointer without loading.
-// This is used for store destinations and other pointer contexts.
-// Returns error if the expression is not a pointer expression.
+// emitPointerExpression emits an expression as a SPIR-V pointer without loading,
+// for a use that needs the pointer itself (a call argument, a ray query); see
+// writePointerAccess. A pointer under a ReadZeroSkipWrite check cannot be
+// handed out: SPIR-V's logical addressing has no pointer-valued OpPhi or
+// OpSelect to substitute one, so such a use is an error. (Rust naga's WGSL
+// front end only passes whole variables as pointer arguments.)
 func (e *ExpressionEmitter) emitPointerExpression(handle ir.ExpressionHandle) (uint32, error) {
+	p, err := e.writePointerAccess(handle)
+	if err != nil {
+		return 0, err
+	}
+	if p.condition != 0 {
+		return 0, fmt.Errorf("a pointer into an array element cannot be passed on with the ReadZeroSkipWrite " +
+			"bounds-check policy; use Restrict or Unchecked")
+	}
+	return p.id, nil
+}
+
+// accessChainResultType returns the pointer type of the access chain whose
+// tip is the Access or AccessIndex expression tip: a pointer, in the storage
+// class of the chain's root, to the element the tip selects (layout-free for
+// Workgroup, VUID-StandaloneSpirv-None-10684).
+func (e *ExpressionEmitter) accessChainResultType(tip ir.ExpressionHandle) (uint32, error) {
+	var base ir.ExpressionHandle
+	index := -1
+	switch k := e.function.Expressions[tip].Kind.(type) {
+	case ir.ExprAccess:
+		base = k.Base
+	case ir.ExprAccessIndex:
+		base, index = k.Base, int(k.Index)
+	default:
+		return 0, fmt.Errorf("access chain tip %T is not an access", k)
+	}
+	baseType, err := e.backend.exprType(e.function, base)
+	if err != nil {
+		return 0, fmt.Errorf("access base type: %w", err)
+	}
+	elementType, err := e.resolveAccessElementType(baseType, index)
+	if err != nil {
+		return 0, fmt.Errorf("access element type: %w", err)
+	}
+	storageClass, err := e.getExpressionStorageClass(base)
+	if err != nil {
+		return 0, err
+	}
+	elementTypeID, err := e.backend.resolveTypeForStorageClass(elementType, storageClass)
+	if err != nil {
+		return 0, err
+	}
+	return e.backend.emitPointerType(storageClass, elementTypeID), nil
+}
+
+// u32Constant returns the id of a u32 constant, for access chain indices.
+func (e *ExpressionEmitter) u32Constant(value uint32) (uint32, error) {
+	u32Type, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
+	if err != nil {
+		return 0, err
+	}
+	return e.backend.builder.AddConstant(u32Type, value), nil
+}
+
+// emitPointerRoot emits the root of a pointer chain: a local or global
+// variable, or a function argument.
+func (e *ExpressionEmitter) emitPointerRoot(handle ir.ExpressionHandle) (uint32, error) {
 	expr := e.function.Expressions[handle]
 
 	switch k := expr.Kind.(type) {
@@ -4540,7 +5330,7 @@ func (e *ExpressionEmitter) emitPointerExpression(handle ir.ExpressionHandle) (u
 		// emit AccessChain to member 0 to get the actual data pointer.
 		if e.backend.wrappedStorageVars[k.Variable] {
 			gv := e.backend.module.GlobalVariables[k.Variable]
-			innerTypeID, err := e.backend.emitType(gv.Type)
+			innerTypeID, err := e.backend.std140DataTypeID(&gv)
 			if err != nil {
 				return 0, err
 			}
@@ -4559,103 +5349,16 @@ func (e *ExpressionEmitter) emitPointerExpression(handle ir.ExpressionHandle) (u
 		return varID, nil
 	case ir.ExprFunctionArgument:
 		return e.emitFunctionArgRef(k)
-	case ir.ExprAccessIndex:
-		return e.emitAccessIndexAsPointer(k)
-	case ir.ExprAccess:
-		return e.emitAccessAsPointer(k)
-	case ir.ExprLoad:
-		// ExprLoad dereferences a pointer. For pointer chain contexts (store targets,
-		// access chains), skip the load and pass through to the underlying pointer.
-		// This allows (*p).x to emit OpAccessChain on p directly.
-		return e.emitPointerExpression(k.Pointer)
 	default:
 		return 0, fmt.Errorf("expression %T is not a pointer expression", k)
 	}
 }
 
-// emitAccessIndexAsPointer emits an access index as a SPIR-V pointer without loading.
-func (e *ExpressionEmitter) emitAccessIndexAsPointer(access ir.ExprAccessIndex) (uint32, error) {
-	baseID, err := e.emitPointerExpression(access.Base)
-	if err != nil {
-		return 0, err
-	}
-
-	// Get result type from type inference
-	baseType, err := ir.ResolveExpressionType(e.backend.module, e.function, access.Base)
-	if err != nil {
-		return 0, fmt.Errorf("access index base type: %w", err)
-	}
-
-	// Determine the element type.
-	// Determine the element type, unwrapping pointer types
-	elementType, err := e.resolveAccessElementType(baseType, int(access.Index))
-	if err != nil {
-		return 0, fmt.Errorf("access index as pointer element type: %w", err)
-	}
-
-	storageClass, err := e.getExpressionStorageClass(access.Base)
-	if err != nil {
-		return 0, err
-	}
-	// Use layout-free element type for Workgroup (VUID-StandaloneSpirv-None-10684).
-	elementTypeID, err := e.backend.resolveTypeForStorageClass(elementType, storageClass)
-	if err != nil {
-		return 0, err
-	}
-
-	u32Type, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
-	if err != nil {
-		return 0, err
-	}
-	indexID := e.backend.builder.AddConstant(u32Type, access.Index)
-
-	ptrType := e.backend.emitPointerType(storageClass, elementTypeID)
-	return e.backend.builder.AddAccessChain(ptrType, baseID, indexID), nil
-}
-
-// emitAccessAsPointer emits a dynamic access as a SPIR-V pointer without loading.
-func (e *ExpressionEmitter) emitAccessAsPointer(access ir.ExprAccess) (uint32, error) {
-	baseID, err := e.emitPointerExpression(access.Base)
-	if err != nil {
-		return 0, err
-	}
-
-	indexID, err := e.emitExpression(access.Index)
-	if err != nil {
-		return 0, err
-	}
-
-	// Get result type from type inference
-	baseType, err := ir.ResolveExpressionType(e.backend.module, e.function, access.Base)
-	if err != nil {
-		return 0, fmt.Errorf("access base type: %w", err)
-	}
-
-	// Determine the element type, unwrapping pointer types
-	elementType, err := e.resolveAccessElementType(baseType, -1)
-	if err != nil {
-		return 0, fmt.Errorf("access as pointer element type: %w", err)
-	}
-
-	storageClass, err := e.getExpressionStorageClass(access.Base)
-	if err != nil {
-		return 0, err
-	}
-	// Use layout-free element type for Workgroup (VUID-StandaloneSpirv-None-10684).
-	elementTypeID, err := e.backend.resolveTypeForStorageClass(elementType, storageClass)
-	if err != nil {
-		return 0, err
-	}
-
-	ptrType := e.backend.emitPointerType(storageClass, elementTypeID)
-	return e.backend.builder.AddAccessChain(ptrType, baseID, indexID), nil
-}
-
 // emitAccessIndex emits a static index access operation.
-// Returns a VALUE (auto-loads from pointers). For pointer destinations, use emitAccessIndexAsPointer.
+// Returns a VALUE (auto-loads from pointers). For pointer destinations, use emitPointerExpression.
 func (e *ExpressionEmitter) emitAccessIndex(exprHandle ir.ExpressionHandle, access ir.ExprAccessIndex) (uint32, error) {
 	// Get result type from type inference
-	baseType, err := ir.ResolveExpressionType(e.backend.module, e.function, access.Base)
+	baseType, err := e.backend.exprType(e.function, access.Base)
 	if err != nil {
 		return 0, fmt.Errorf("access index base type: %w", err)
 	}
@@ -4677,18 +5380,15 @@ func (e *ExpressionEmitter) emitAccessIndex(exprHandle ir.ExpressionHandle, acce
 	}
 
 	if isPointerBase {
-		// Base is a pointer - use emitPointerExpression to get SPIR-V pointer,
-		// then OpAccessChain, then auto-load to return a VALUE.
-		baseID, err := e.emitPointerExpression(access.Base)
+		if id, ok, err := e.loadUniform(exprHandle); ok || err != nil {
+			return id, err
+		}
+		// Base is a pointer: one access chain for the whole chain ending here,
+		// then auto-load to return a VALUE.
+		pointer, err := e.writePointerAccess(exprHandle)
 		if err != nil {
 			return 0, err
 		}
-
-		u32Type, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
-		if err != nil {
-			return 0, err
-		}
-		indexID := e.backend.builder.AddConstant(u32Type, access.Index)
 
 		storageClass, err := e.getExpressionStorageClass(access.Base)
 		if err != nil {
@@ -4700,23 +5400,14 @@ func (e *ExpressionEmitter) emitAccessIndex(exprHandle ir.ExpressionHandle, acce
 			return 0, err
 		}
 
-		ptrType := e.backend.emitPointerType(storageClass, accessElementTypeID)
-		ptrID := e.backend.builder.AddAccessChain(ptrType, baseID, indexID)
-
-		// SPIR-V forbids OpLoad on runtime-sized arrays and types containing them.
-		// Return the pointer directly; downstream Access/AccessIndex will use
-		// OpAccessChain to reach individual elements.
-		if elementType.Handle != nil && e.backend.typeContainsRuntimeArray(*elementType.Handle) {
-			return ptrID, nil
+		loadID, done, err := e.loadAccessedElement(pointer, elementType, accessElementTypeID)
+		if err != nil || done {
+			return loadID, err
 		}
 
-		// Auto-load the value - emitExpression should return VALUES, not pointers
-		loadID := e.backend.builder.AddLoad(accessElementTypeID, ptrID)
-
 		// Convert layout-free → decorated after loading from Workgroup.
-		if storageClass == StorageClassWorkgroup && accessElementTypeID != elementTypeID {
-			e.backend.requireSpirvVersion14()
-			loadID = e.backend.builder.AddCopyLogical(elementTypeID, loadID)
+		if e.backend.layoutFree(storageClass) && accessElementTypeID != elementTypeID {
+			return e.backend.copyLayoutToDecorated(accessElementTypeID, loadID)
 		}
 
 		return loadID, nil
@@ -4751,19 +5442,19 @@ func (e *ExpressionEmitter) resolveTypeInner(res ir.TypeResolution) ir.TypeInner
 func (e *ExpressionEmitter) spillToInternalVariable(base ir.ExpressionHandle) error {
 	if _, alreadySpilled := e.spilledComposites[base]; !alreadySpilled {
 		// Create new Function-space variable for the base type.
-		baseType, _ := ir.ResolveExpressionType(e.backend.module, e.function, base)
-		baseTypeID, err := e.backend.resolveTypeResolution(baseType)
+		baseType, _ := e.backend.exprType(e.function, base)
+		baseTypeID, err := e.backend.resolveTypeForStorageClass(baseType, spvenums.StorageClassFunction)
 		if err != nil {
 			return err
 		}
-		ptrTypeID := e.backend.emitPointerType(StorageClassFunction, baseTypeID)
+		ptrTypeID := e.backend.emitPointerType(spvenums.StorageClassFunction, baseTypeID)
 
 		varID := e.backend.builder.AllocID()
 		ib := e.backend.newIB()
 		ib.AddWord(ptrTypeID)
 		ib.AddWord(varID)
-		ib.AddWord(uint32(StorageClassFunction))
-		e.funcBuilder.Variables = append(e.funcBuilder.Variables, ib.Build(OpVariable))
+		ib.AddWord(uint32(spvenums.StorageClassFunction))
+		e.funcBuilder.Variables = append(e.funcBuilder.Variables, ib.Build(spvenums.OpVariable))
 
 		e.spilledComposites[base] = varID
 	}
@@ -4779,7 +5470,9 @@ func (e *ExpressionEmitter) spillToInternalVariable(base ir.ExpressionHandle) er
 		}
 	}
 	spillVarID := e.spilledComposites[base]
-	e.backend.builder.AddStore(spillVarID, baseID)
+	if err := e.storeToLocal(spillVarID, base, baseID); err != nil {
+		return err
+	}
 
 	// Mark base as spilled
 	e.spilledAccesses[base] = true
@@ -4806,63 +5499,39 @@ func (e *ExpressionEmitter) maybeAccessSpilledComposite(
 		return 0, nil
 	}
 
-	// Tip of chain: build access chain and load the final value.
-	ptrTypeID := e.backend.emitPointerType(StorageClassFunction, resultTypeID)
-	ptrID, err := e.writeSpilledAccessChain(access, ptrTypeID)
+	// Tip of chain: one access chain from the spill variable with every index,
+	// bounds-checked by the Index policy (the composite is a value), and the
+	// load of the final value (Rust write_checked_load on the spilled access).
+	// The spill variable takes layout-free types where locals do; a
+	// composite element is loaded as such and converted back.
+	accessTypeID, layoutHandle, convert := resultTypeID, ir.TypeHandle(0), false
+	if e.backend.layoutFree(spvenums.StorageClassFunction) {
+		if h, ok := e.backend.decoratedHandle(resultTypeID); ok && e.backend.typeNeedsLayoutDecoration(h) {
+			lf, err := e.backend.emitTypeWithoutLayout(h)
+			if err != nil {
+				return 0, err
+			}
+			accessTypeID, layoutHandle, convert = lf, h, true
+		}
+	}
+	ptrTypeID := e.backend.emitPointerType(spvenums.StorageClassFunction, accessTypeID)
+	links, root := e.chainLinks(access, true)
+	spillVarID, ok := e.spilledComposites[root]
+	if !ok {
+		return 0, fmt.Errorf("spilled access %d does not start from a spilled composite", access)
+	}
+	indices, condition, err := e.chainIndices(links)
 	if err != nil {
 		return 0, err
 	}
-	return e.backend.builder.AddLoad(resultTypeID, ptrID), nil
-}
-
-// writeSpilledAccessChain walks the chain of Access/AccessIndex expressions
-// from the spilled composite root down to the given access expression,
-// building a single OpAccessChain instruction with all index operands.
-func (e *ExpressionEmitter) writeSpilledAccessChain(
-	access ir.ExpressionHandle,
-	resultPtrTypeID uint32,
-) (uint32, error) {
-	// Collect indices from access chain (in reverse order)
-	var indices []uint32
-	current := access
-	for {
-		expr := e.function.Expressions[current]
-		switch k := expr.Kind.(type) {
-		case ir.ExprAccess:
-			indexID, err := e.emitExpression(k.Index)
-			if err != nil {
-				return 0, err
-			}
-			indices = append(indices, indexID)
-			current = k.Base
-		case ir.ExprAccessIndex:
-			u32Type, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
-			if err != nil {
-				return 0, err
-			}
-			indexID := e.backend.builder.AddConstant(u32Type, k.Index)
-			indices = append(indices, indexID)
-			current = k.Base
-		default:
-			// Reached the spilled composite root
-			goto done
+	pointer := e.buildAccessChain(ptrTypeID, spillVarID, indices, condition)
+	return e.withAccess(pointer, resultTypeID, func(ptr uint32) (uint32, error) {
+		loaded := e.backend.builder.AddLoad(accessTypeID, ptr)
+		if convert {
+			return e.backend.copyLayout(layoutHandle, loaded, true)
 		}
-		// If we reached a spilled composite root, stop
-		if _, isRoot := e.spilledComposites[current]; isRoot {
-			goto done
-		}
-	}
-done:
-	// Reverse indices (we collected them from leaf to root)
-	for i, j := 0, len(indices)-1; i < j; i, j = i+1, j-1 {
-		indices[i], indices[j] = indices[j], indices[i]
-	}
-
-	// Get the spill variable
-	spillVarID := e.spilledComposites[current]
-
-	// Build OpAccessChain with all indices
-	return e.backend.builder.AddAccessChain(resultPtrTypeID, spillVarID, indices...), nil
+		return loaded, nil
+	})
 }
 
 // emitSwizzle emits a vector swizzle operation (.xyz, .rgb, etc.).
@@ -4901,7 +5570,7 @@ func (e *ExpressionEmitter) emitSwizzle(swizzle ir.ExprSwizzle) (uint32, error) 
 
 // extractVectorScalar extracts the scalar type from a vector expression.
 func (e *ExpressionEmitter) extractVectorScalar(handle ir.ExpressionHandle) (ir.ScalarType, error) {
-	vectorType, err := ir.ResolveExpressionType(e.backend.module, e.function, handle)
+	vectorType, err := e.backend.exprType(e.function, handle)
 	if err != nil {
 		return ir.ScalarType{}, fmt.Errorf("swizzle vector type: %w", err)
 	}
@@ -4928,7 +5597,7 @@ func (e *ExpressionEmitter) emitAs(as ir.ExprAs) (uint32, error) {
 	}
 
 	// Resolve source expression type to get source scalar kind
-	srcType, err := ir.ResolveExpressionType(e.backend.module, e.function, as.Expr)
+	srcType, err := e.backend.exprType(e.function, as.Expr)
 	if err != nil {
 		return 0, fmt.Errorf("as source type: %w", err)
 	}
@@ -4952,7 +5621,7 @@ func (e *ExpressionEmitter) emitAs(as ir.ExprAs) (uint32, error) {
 		isMatrix = true
 		matrixSrc = t
 	default:
-		return 0, fmt.Errorf("as: unsupported source type %T", srcInner)
+		return 0, unsupported.Errorf("as: unsupported source type %T", srcInner)
 	}
 
 	if as.Convert == nil {
@@ -4970,7 +5639,7 @@ func (e *ExpressionEmitter) emitAs(as ir.ExprAs) (uint32, error) {
 				return 0, err
 			}
 		}
-		return e.emitConversionOp(OpBitcast, targetType, exprID), nil
+		return e.emitConversionOp(spvenums.OpBitcast, targetType, exprID), nil
 	}
 
 	targetScalar := ir.ScalarType{Kind: as.Kind, Width: *as.Convert}
@@ -5059,7 +5728,7 @@ func (e *ExpressionEmitter) emitBoolToNumeric(targetTypeID uint32, targetScalar 
 		oneID = e.backend.builder.AddConstant(scalarTypeID, 1)
 		zeroID = e.backend.builder.AddConstant(scalarTypeID, 0)
 	default:
-		return 0, fmt.Errorf("bool conversion: unsupported target kind %v", targetScalar.Kind)
+		return 0, unsupported.Errorf("bool conversion: unsupported target kind %v", targetScalar.Kind)
 	}
 
 	// For vector types, replicate constants into composite vectors
@@ -5094,16 +5763,16 @@ func (e *ExpressionEmitter) emitNumericToBool(targetTypeID uint32, srcScalar ir.
 		return 0, err
 	}
 	var zeroID uint32
-	var cmpOp OpCode
+	var cmpOp spvenums.Op
 	switch srcScalar.Kind {
 	case ir.ScalarFloat:
 		zeroID = e.backend.builder.AddConstantFloat32(srcScalarTypeID, 0.0)
-		cmpOp = OpFOrdNotEqual
+		cmpOp = spvenums.OpFOrdNotEqual
 	case ir.ScalarUint, ir.ScalarSint:
 		zeroID = e.backend.builder.AddConstant(srcScalarTypeID, 0)
-		cmpOp = OpINotEqual
+		cmpOp = spvenums.OpINotEqual
 	default:
-		return 0, fmt.Errorf("bool conversion: unsupported source kind %v", srcScalar.Kind)
+		return 0, unsupported.Errorf("bool conversion: unsupported source kind %v", srcScalar.Kind)
 	}
 
 	// For vector types, replicate zero constant into composite vector
@@ -5135,40 +5804,40 @@ func (e *ExpressionEmitter) emitNumericToBool(targetTypeID uint32, srcScalar ir.
 // srcWidth and dstWidth are the byte widths of the source and destination scalars.
 // When widths differ for int↔int conversions, OpSConvert/OpUConvert must be used
 // instead of OpBitcast (which requires matching total bit width per SPIR-V spec).
-func selectConversionOp(src, dst ir.ScalarKind, srcWidth, dstWidth uint8) (OpCode, error) {
+func selectConversionOp(src, dst ir.ScalarKind, srcWidth, dstWidth uint8) (spvenums.Op, error) {
 	switch {
 	case src == ir.ScalarUint && dst == ir.ScalarFloat:
-		return OpConvertUToF, nil
+		return spvenums.OpConvertUToF, nil
 	case src == ir.ScalarSint && dst == ir.ScalarFloat:
-		return OpConvertSToF, nil
+		return spvenums.OpConvertSToF, nil
 	case src == ir.ScalarFloat && dst == ir.ScalarUint:
-		return OpConvertFToU, nil
+		return spvenums.OpConvertFToU, nil
 	case src == ir.ScalarFloat && dst == ir.ScalarSint:
-		return OpConvertFToS, nil
+		return spvenums.OpConvertFToS, nil
 	case src == ir.ScalarSint && dst == ir.ScalarUint:
 		if srcWidth != dstWidth {
-			return OpUConvert, nil
+			return spvenums.OpUConvert, nil
 		}
-		return OpBitcast, nil
+		return spvenums.OpBitcast, nil
 	case src == ir.ScalarUint && dst == ir.ScalarSint:
 		if srcWidth != dstWidth {
-			return OpSConvert, nil
+			return spvenums.OpSConvert, nil
 		}
-		return OpBitcast, nil
+		return spvenums.OpBitcast, nil
 	case src == ir.ScalarFloat && dst == ir.ScalarFloat:
 		// Same kind, different width (e.g. f32→f16, f32→f64)
-		return OpFConvert, nil
+		return spvenums.OpFConvert, nil
 	case src == ir.ScalarSint && dst == ir.ScalarSint:
-		return OpSConvert, nil
+		return spvenums.OpSConvert, nil
 	case src == ir.ScalarUint && dst == ir.ScalarUint:
-		return OpUConvert, nil
+		return spvenums.OpUConvert, nil
 	default:
-		return 0, fmt.Errorf("unsupported conversion: %v → %v", src, dst)
+		return 0, unsupported.Errorf("unsupported conversion: %v → %v", src, dst)
 	}
 }
 
 // emitConversionOp emits a unary conversion instruction.
-func (e *ExpressionEmitter) emitConversionOp(op OpCode, resultType, operand uint32) uint32 {
+func (e *ExpressionEmitter) emitConversionOp(op spvenums.Op, resultType, operand uint32) uint32 {
 	resultID := e.backend.builder.AllocID()
 	builder := e.newIB()
 	builder.AddWord(resultType)
@@ -5183,8 +5852,11 @@ func (e *ExpressionEmitter) emitConversionOp(op OpCode, resultType, operand uint
 // Since emitExpression now auto-loads variable references, ExprLoad is mainly
 // used for compound assignments or explicit dereferences.
 func (e *ExpressionEmitter) emitLoad(load ir.ExprLoad) (uint32, error) {
-	// Use emitPointerExpression to get the SPIR-V pointer (without auto-loading)
-	pointerID, err := e.emitPointerExpression(load.Pointer)
+	if id, ok, err := e.loadUniform(load.Pointer); ok || err != nil {
+		return id, err
+	}
+	// The pointer, bounds-checked (Rust write_checked_load).
+	pointer, err := e.writePointerAccess(load.Pointer)
 	if err != nil {
 		return 0, err
 	}
@@ -5192,7 +5864,7 @@ func (e *ExpressionEmitter) emitLoad(load ir.ExprLoad) (uint32, error) {
 	// Get the pointer expression's type and dereference it to find the loaded value type.
 	// Pointer expressions (ExprLocalVariable, ExprGlobalVariable, etc.) resolve to
 	// PointerType/ValuePointerType. OpLoad needs the pointed-TO type, not the pointer type.
-	pointerType, err := ir.ResolveExpressionType(e.backend.module, e.function, load.Pointer)
+	pointerType, err := e.backend.exprType(e.function, load.Pointer)
 	if err != nil {
 		return 0, fmt.Errorf("load pointer type: %w", err)
 	}
@@ -5207,19 +5879,33 @@ func (e *ExpressionEmitter) emitLoad(load ir.ExprLoad) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
-	loadedID := e.backend.builder.AddLoad(resultType, pointerID)
+	// atomicLoad is a Load through a pointer to atomic<T> (there is no atomic
+	// load statement in the IR) and must stay atomic, also under a
+	// ReadZeroSkipWrite check (Rust loads non-atomically there).
+	space, isAtomic, err := e.atomicPointerSpace(load.Pointer)
+	if err != nil {
+		return 0, err
+	}
+	loadedID, err := e.withAccess(pointer, resultType, func(ptr uint32) (uint32, error) {
+		if isAtomic {
+			return e.emitAtomicLoadInstruction(resultType, ptr, space)
+		}
+		return e.backend.builder.AddLoad(resultType, ptr), nil
+	})
+	if err != nil || isAtomic {
+		return loadedID, err
+	}
 
 	// Single conversion point: immediately convert layout-free → decorated after
 	// loading from Workgroup. All downstream uses (OpFunctionCall, OpStore,
 	// OpCompositeExtract, etc.) see the correct decorated type.
-	if storageClass == StorageClassWorkgroup {
-		decoratedType, err := e.dereferencePointerTypeForStorageClass(pointerType, StorageClassFunction)
+	if e.backend.layoutFree(storageClass) {
+		decoratedType, err := e.dereferencePointerType(pointerType)
 		if err != nil {
 			return 0, err
 		}
 		if decoratedType != resultType {
-			e.backend.requireSpirvVersion14()
-			return e.backend.builder.AddCopyLogical(decoratedType, loadedID), nil
+			return e.backend.copyLayoutToDecorated(resultType, loadedID)
 		}
 	}
 
@@ -5228,8 +5914,8 @@ func (e *ExpressionEmitter) emitLoad(load ir.ExprLoad) (uint32, error) {
 
 // dereferencePointerTypeForStorageClass extracts the base type, using layout-free types
 // for Workgroup storage class per VUID-StandaloneSpirv-None-10684.
-func (e *ExpressionEmitter) dereferencePointerTypeForStorageClass(res ir.TypeResolution, storageClass StorageClass) (uint32, error) {
-	if storageClass == StorageClassWorkgroup {
+func (e *ExpressionEmitter) dereferencePointerTypeForStorageClass(res ir.TypeResolution, storageClass spvenums.StorageClass) (uint32, error) {
+	if e.backend.layoutFree(storageClass) {
 		var inner ir.TypeInner
 		if res.Handle != nil {
 			if int(*res.Handle) < len(e.backend.module.Types) {
@@ -5298,7 +5984,7 @@ func (e *ExpressionEmitter) emitUnary(unary ir.ExprUnary) (uint32, error) {
 	}
 
 	// Get operand type to determine correct opcode
-	operandType, err := ir.ResolveExpressionType(e.backend.module, e.function, unary.Expr)
+	operandType, err := e.backend.exprType(e.function, unary.Expr)
 	if err != nil {
 		return 0, fmt.Errorf("unary operand type: %w", err)
 	}
@@ -5333,21 +6019,21 @@ func (e *ExpressionEmitter) emitUnary(unary ir.ExprUnary) (uint32, error) {
 		}
 	}
 
-	var opcode OpCode
+	var opcode spvenums.Op
 	switch unary.Op {
 	case ir.UnaryNegate:
 		// Choose float or int negation based on scalar kind
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpFNegate
+			opcode = spvenums.OpFNegate
 		} else {
-			opcode = OpSNegate // Signed integer negation
+			opcode = spvenums.OpSNegate // Signed integer negation
 		}
 	case ir.UnaryLogicalNot:
-		opcode = OpLogicalNot
+		opcode = spvenums.OpLogicalNot
 	case ir.UnaryBitwiseNot:
-		opcode = OpNot
+		opcode = spvenums.OpNot
 	default:
-		return 0, fmt.Errorf("unsupported unary operator: %v", unary.Op)
+		return 0, unsupported.Errorf("unsupported unary operator: %v", unary.Op)
 	}
 
 	return e.backend.builder.AddUnaryOp(opcode, resultType, operandID), nil
@@ -5366,7 +6052,7 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 	}
 
 	// Get left operand type to determine correct opcode
-	leftType, err := ir.ResolveExpressionType(e.backend.module, e.function, binary.Left)
+	leftType, err := e.backend.exprType(e.function, binary.Left)
 	if err != nil {
 		return 0, fmt.Errorf("binary left type: %w", err)
 	}
@@ -5458,7 +6144,7 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 	}
 
 	// Map IR operator to SPIR-V opcode based on scalar kind
-	var opcode OpCode
+	var opcode spvenums.Op
 	switch binary.Op {
 	case ir.BinaryAdd:
 		if scalarKind == ir.ScalarFloat {
@@ -5467,11 +6153,11 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 			// Matches Rust naga's write_matrix_matrix_column_op (block.rs:2493).
 			leftInner := typeResolutionInner(e.backend.module, leftType)
 			if mat, ok := leftInner.(ir.MatrixType); ok {
-				return e.emitMatrixColumnOp(OpFAdd, resultType, leftID, rightID, mat)
+				return e.emitMatrixColumnOp(spvenums.OpFAdd, resultType, leftID, rightID, mat)
 			}
-			opcode = OpFAdd
+			opcode = spvenums.OpFAdd
 			// vec + scalar or scalar + vec: splat scalar to matching vector
-			rightType, rErr := ir.ResolveExpressionType(e.backend.module, e.function, binary.Right)
+			rightType, rErr := e.backend.exprType(e.function, binary.Right)
 			if rErr == nil {
 				var promErr error
 				leftID, rightID, resultType, promErr = e.promoteScalarToVector(leftType, rightType, leftID, rightID, resultType)
@@ -5480,18 +6166,18 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 				}
 			}
 		} else {
-			opcode = OpIAdd
+			opcode = spvenums.OpIAdd
 		}
 	case ir.BinarySubtract:
 		if scalarKind == ir.ScalarFloat {
 			// Matrix - Matrix: decompose into column-wise FSub
 			leftInner := typeResolutionInner(e.backend.module, leftType)
 			if mat, ok := leftInner.(ir.MatrixType); ok {
-				return e.emitMatrixColumnOp(OpFSub, resultType, leftID, rightID, mat)
+				return e.emitMatrixColumnOp(spvenums.OpFSub, resultType, leftID, rightID, mat)
 			}
-			opcode = OpFSub
+			opcode = spvenums.OpFSub
 			// vec - scalar or scalar - vec: splat scalar to matching vector
-			rightType, rErr := ir.ResolveExpressionType(e.backend.module, e.function, binary.Right)
+			rightType, rErr := e.backend.exprType(e.function, binary.Right)
 			if rErr == nil {
 				var promErr error
 				leftID, rightID, resultType, promErr = e.promoteScalarToVector(leftType, rightType, leftID, rightID, resultType)
@@ -5500,13 +6186,13 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 				}
 			}
 		} else {
-			opcode = OpISub
+			opcode = spvenums.OpISub
 		}
 	case ir.BinaryMultiply:
 		if scalarKind == ir.ScalarFloat {
 			// Check for special multiplication cases (vector-scalar, matrix-vector, etc.)
 			// that require dedicated SPIR-V opcodes.
-			rightType, rightErr := ir.ResolveExpressionType(e.backend.module, e.function, binary.Right)
+			rightType, rightErr := e.backend.exprType(e.function, binary.Right)
 			if rightErr != nil {
 				return 0, fmt.Errorf("binary right type: %w", rightErr)
 			}
@@ -5528,7 +6214,7 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 					return 0, err
 				}
 				vecTypeID := e.backend.emitVectorType(vecScalarID, uint32(leftMat.Rows))
-				return e.backend.builder.AddBinaryOp(OpMatrixTimesVector, vecTypeID, leftID, rightID), nil
+				return e.backend.builder.AddBinaryOp(spvenums.OpMatrixTimesVector, vecTypeID, leftID, rightID), nil
 			case leftIsVec && rightIsMat:
 				// vec * mat -> OpVectorTimesMatrix
 				// Result type is a vector with size = number of columns in the matrix.
@@ -5537,7 +6223,7 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 					return 0, err
 				}
 				vecTypeID := e.backend.emitVectorType(vecScalarID, uint32(rightMat.Columns))
-				return e.backend.builder.AddBinaryOp(OpVectorTimesMatrix, vecTypeID, leftID, rightID), nil
+				return e.backend.builder.AddBinaryOp(spvenums.OpVectorTimesMatrix, vecTypeID, leftID, rightID), nil
 			case leftIsMat && rightIsMat:
 				// mat * mat -> OpMatrixTimesMatrix
 				// Result type is mat<Columns=right.Columns, Rows=left.Rows>
@@ -5547,36 +6233,36 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 				}
 				colVecID := e.backend.emitVectorType(colScalarID, uint32(leftMat.Rows))
 				matTypeID := e.backend.emitMatrixType(colVecID, uint32(rightMat.Columns))
-				return e.backend.builder.AddBinaryOp(OpMatrixTimesMatrix, matTypeID, leftID, rightID), nil
+				return e.backend.builder.AddBinaryOp(spvenums.OpMatrixTimesMatrix, matTypeID, leftID, rightID), nil
 			case leftIsMat && rightIsScalar:
 				// mat * scalar -> OpMatrixTimesScalar
-				return e.backend.builder.AddBinaryOp(OpMatrixTimesScalar, resultType, leftID, rightID), nil
+				return e.backend.builder.AddBinaryOp(spvenums.OpMatrixTimesScalar, resultType, leftID, rightID), nil
 			case leftIsScalar && rightIsMat:
 				// scalar * mat -> OpMatrixTimesScalar (swapped operands)
 				matResultType, err := e.backend.resolveTypeResolution(rightType)
 				if err != nil {
 					return 0, err
 				}
-				return e.backend.builder.AddBinaryOp(OpMatrixTimesScalar, matResultType, rightID, leftID), nil
+				return e.backend.builder.AddBinaryOp(spvenums.OpMatrixTimesScalar, matResultType, rightID, leftID), nil
 			case leftIsVec && rightIsScalar:
 				// vec * scalar -> OpVectorTimesScalar(vec, scalar)
-				return e.backend.builder.AddBinaryOp(OpVectorTimesScalar, resultType, leftID, rightID), nil
+				return e.backend.builder.AddBinaryOp(spvenums.OpVectorTimesScalar, resultType, leftID, rightID), nil
 			case leftIsScalar && rightIsVec:
 				// scalar * vec -> OpVectorTimesScalar(vec, scalar) with swapped operands.
 				vecResultType, err := e.backend.resolveTypeResolution(rightType)
 				if err != nil {
 					return 0, err
 				}
-				return e.backend.builder.AddBinaryOp(OpVectorTimesScalar, vecResultType, rightID, leftID), nil
+				return e.backend.builder.AddBinaryOp(spvenums.OpVectorTimesScalar, vecResultType, rightID, leftID), nil
 			default:
 				// Both scalar or both vector -> standard OpFMul.
-				opcode = OpFMul
+				opcode = spvenums.OpFMul
 			}
 		} else {
 			// Integer multiplication: OpIMul requires matching types.
 			// For vector*scalar or scalar*vector, splat the scalar to match.
 			// Matches Rust naga's write_vector_scalar_mult (block.rs:2548).
-			rightType, _ := ir.ResolveExpressionType(e.backend.module, e.function, binary.Right)
+			rightType, _ := e.backend.exprType(e.function, binary.Right)
 			leftInner := typeResolutionInner(e.backend.module, leftType)
 			rightInner := typeResolutionInner(e.backend.module, rightType)
 			leftVec, leftIsVec := leftInner.(ir.VectorType)
@@ -5595,7 +6281,7 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 				if err != nil {
 					return 0, err
 				}
-				return e.backend.builder.AddBinaryOp(OpIMul, vecTypeID, leftID, splatID), nil
+				return e.backend.builder.AddBinaryOp(spvenums.OpIMul, vecTypeID, leftID, splatID), nil
 			case leftIsScalar && rightIsVec:
 				// scalar * vec -> splat scalar, then IMul
 				vecTypeID, err := e.backend.resolveTypeResolution(rightType)
@@ -5606,27 +6292,44 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 				if err != nil {
 					return 0, err
 				}
-				return e.backend.builder.AddBinaryOp(OpIMul, vecTypeID, splatID, rightID), nil
+				return e.backend.builder.AddBinaryOp(spvenums.OpIMul, vecTypeID, splatID, rightID), nil
 			default:
-				opcode = OpIMul
+				opcode = spvenums.OpIMul
 			}
 		}
 	case ir.BinaryDivide:
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpFDiv
+			opcode = spvenums.OpFDiv
 			// Check for vec / scalar — SPIR-V has no OpVectorDivideScalar.
 			// Splat the scalar to a matching vector.
-			rightType, rErr := ir.ResolveExpressionType(e.backend.module, e.function, binary.Right)
+			rightType, rErr := e.backend.exprType(e.function, binary.Right)
 			if rErr == nil {
 				var promErr error
 				leftID, rightID, resultType, promErr = e.promoteScalarToVector(leftType, rightType, leftID, rightID, resultType)
 				if promErr != nil {
 					return 0, promErr
 				}
+			}
+		} else if !e.backend.intDivNeedsHelper(binary.Op, scalarKind) {
+			// SkipIntDivChecks: the raw instruction, as Rust naga with
+			// emit_int_div_checks = false.
+			rightType, rErr := e.backend.exprType(e.function, binary.Right)
+			if rErr != nil {
+				return 0, rErr
+			}
+			var promErr error
+			leftID, rightID, resultType, promErr = e.promoteScalarToVector(leftType, rightType, leftID, rightID, resultType)
+			if promErr != nil {
+				return 0, promErr
+			}
+			if scalarKind == ir.ScalarSint {
+				opcode = spvenums.OpSDiv
+			} else {
+				opcode = spvenums.OpUDiv
 			}
 		} else {
 			// Integer divide: use wrapped function for safety
-			rightType, _ := ir.ResolveExpressionType(e.backend.module, e.function, binary.Right)
+			rightType, _ := e.backend.exprType(e.function, binary.Right)
 			leftTypeID, err := e.backend.resolveTypeResolution(leftType)
 			if err != nil {
 				return 0, err
@@ -5639,17 +6342,12 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 			if wrapperID, ok := e.backend.wrappedFuncIDs[key]; ok {
 				return e.emitFunctionCallWrapped(resultType, wrapperID, leftID, rightID), nil
 			}
-			// Fallback (shouldn't happen if scanning was correct)
-			if scalarKind == ir.ScalarSint {
-				opcode = OpSDiv
-			} else {
-				opcode = OpUDiv
-			}
+			return 0, errors.New("spirv: integer division has no wrapper function")
 		}
 	case ir.BinaryModulo:
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpFMod
-			rightType, rErr := ir.ResolveExpressionType(e.backend.module, e.function, binary.Right)
+			opcode = spvenums.OpFRem
+			rightType, rErr := e.backend.exprType(e.function, binary.Right)
 			if rErr == nil {
 				var promErr error
 				leftID, rightID, resultType, promErr = e.promoteScalarToVector(leftType, rightType, leftID, rightID, resultType)
@@ -5657,9 +6355,21 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 					return 0, promErr
 				}
 			}
+		} else if !e.backend.intDivNeedsHelper(binary.Op, scalarKind) {
+			// SkipIntDivChecks, unsigned: OpUMod (signed always has a helper).
+			rightType, rErr := e.backend.exprType(e.function, binary.Right)
+			if rErr != nil {
+				return 0, rErr
+			}
+			var promErr error
+			leftID, rightID, resultType, promErr = e.promoteScalarToVector(leftType, rightType, leftID, rightID, resultType)
+			if promErr != nil {
+				return 0, promErr
+			}
+			opcode = spvenums.OpUMod
 		} else {
 			// Integer modulo: use wrapped function for safety
-			rightType, _ := ir.ResolveExpressionType(e.backend.module, e.function, binary.Right)
+			rightType, _ := e.backend.exprType(e.function, binary.Right)
 			leftTypeID, err := e.backend.resolveTypeResolution(leftType)
 			if err != nil {
 				return 0, err
@@ -5672,89 +6382,84 @@ func (e *ExpressionEmitter) emitBinary(binary ir.ExprBinary) (uint32, error) {
 			if wrapperID, ok := e.backend.wrappedFuncIDs[key]; ok {
 				return e.emitFunctionCallWrapped(resultType, wrapperID, leftID, rightID), nil
 			}
-			// Fallback (shouldn't happen if scanning was correct)
-			if scalarKind == ir.ScalarSint {
-				opcode = OpSRem // Match Rust: Modulo on Sint uses OpSRem
-			} else {
-				opcode = OpUMod
-			}
+			return 0, errors.New("spirv: integer remainder has no wrapper function")
 		}
 	case ir.BinaryEqual:
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpFOrdEqual
+			opcode = spvenums.OpFOrdEqual
 		} else if scalarKind == ir.ScalarBool {
-			opcode = OpLogicalEqual
+			opcode = spvenums.OpLogicalEqual
 		} else {
-			opcode = OpIEqual
+			opcode = spvenums.OpIEqual
 		}
 	case ir.BinaryNotEqual:
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpFOrdNotEqual
+			opcode = spvenums.OpFOrdNotEqual
 		} else if scalarKind == ir.ScalarBool {
-			opcode = OpLogicalNotEqual
+			opcode = spvenums.OpLogicalNotEqual
 		} else {
-			opcode = OpINotEqual
+			opcode = spvenums.OpINotEqual
 		}
 	case ir.BinaryLess:
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpFOrdLessThan
+			opcode = spvenums.OpFOrdLessThan
 		} else if scalarKind == ir.ScalarSint {
-			opcode = OpSLessThan
+			opcode = spvenums.OpSLessThan
 		} else {
-			opcode = OpULessThan
+			opcode = spvenums.OpULessThan
 		}
 	case ir.BinaryLessEqual:
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpFOrdLessThanEqual
+			opcode = spvenums.OpFOrdLessThanEqual
 		} else if scalarKind == ir.ScalarSint {
-			opcode = OpSLessThanEqual
+			opcode = spvenums.OpSLessThanEqual
 		} else {
-			opcode = OpULessThanEqual
+			opcode = spvenums.OpULessThanEqual
 		}
 	case ir.BinaryGreater:
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpFOrdGreaterThan
+			opcode = spvenums.OpFOrdGreaterThan
 		} else if scalarKind == ir.ScalarSint {
-			opcode = OpSGreaterThan
+			opcode = spvenums.OpSGreaterThan
 		} else {
-			opcode = OpUGreaterThan
+			opcode = spvenums.OpUGreaterThan
 		}
 	case ir.BinaryGreaterEqual:
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpFOrdGreaterThanEqual
+			opcode = spvenums.OpFOrdGreaterThanEqual
 		} else if scalarKind == ir.ScalarSint {
-			opcode = OpSGreaterThanEqual
+			opcode = spvenums.OpSGreaterThanEqual
 		} else {
-			opcode = OpUGreaterThanEqual
+			opcode = spvenums.OpUGreaterThanEqual
 		}
 	case ir.BinaryAnd:
 		if scalarKind == ir.ScalarBool {
-			opcode = OpLogicalAnd
+			opcode = spvenums.OpLogicalAnd
 		} else {
-			opcode = OpBitwiseAnd
+			opcode = spvenums.OpBitwiseAnd
 		}
 	case ir.BinaryExclusiveOr:
-		opcode = OpBitwiseXor
+		opcode = spvenums.OpBitwiseXor
 	case ir.BinaryInclusiveOr:
 		if scalarKind == ir.ScalarBool {
-			opcode = OpLogicalOr
+			opcode = spvenums.OpLogicalOr
 		} else {
-			opcode = OpBitwiseOr
+			opcode = spvenums.OpBitwiseOr
 		}
 	case ir.BinaryLogicalAnd:
-		opcode = OpLogicalAnd
+		opcode = spvenums.OpLogicalAnd
 	case ir.BinaryLogicalOr:
-		opcode = OpLogicalOr
+		opcode = spvenums.OpLogicalOr
 	case ir.BinaryShiftLeft:
-		opcode = OpShiftLeftLogical
+		opcode = spvenums.OpShiftLeftLogical
 	case ir.BinaryShiftRight:
 		if scalarKind == ir.ScalarSint {
-			opcode = OpShiftRightArithmetic // Sign-extending
+			opcode = spvenums.OpShiftRightArithmetic // Sign-extending
 		} else {
-			opcode = OpShiftRightLogical // Zero-filling
+			opcode = spvenums.OpShiftRightLogical // Zero-filling
 		}
 	default:
-		return 0, fmt.Errorf("unsupported binary operator: %v", binary.Op)
+		return 0, unsupported.Errorf("unsupported binary operator: %v", binary.Op)
 	}
 
 	return e.backend.builder.AddBinaryOp(opcode, resultType, leftID, rightID), nil
@@ -5769,7 +6474,7 @@ func (e *ExpressionEmitter) emitFunctionCallWrapped(resultTypeID, funcID, leftID
 	ib.AddWord(funcID)
 	ib.AddWord(leftID)
 	ib.AddWord(rightID)
-	e.backend.builder.funcAppend(ib.Build(OpFunctionCall))
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpFunctionCall))
 	return resultID
 }
 
@@ -5836,7 +6541,7 @@ func (e *ExpressionEmitter) splatScalar(scalarID uint32, vecType ir.VectorType) 
 	for range vecType.Size {
 		builder.AddWord(scalarID)
 	}
-	e.backend.builder.funcAppend(builder.Build(OpCompositeConstruct))
+	e.backend.builder.funcAppend(builder.Build(spvenums.OpCompositeConstruct))
 	return splatID, nil
 }
 
@@ -5858,7 +6563,7 @@ func (e *ExpressionEmitter) emitSelect(sel ir.ExprSelect) (uint32, error) {
 	}
 
 	// Result type is same as accept/reject branches
-	acceptType, err := ir.ResolveExpressionType(e.backend.module, e.function, sel.Accept)
+	acceptType, err := e.backend.exprType(e.function, sel.Accept)
 	if err != nil {
 		return 0, fmt.Errorf("select accept type: %w", err)
 	}
@@ -5870,68 +6575,12 @@ func (e *ExpressionEmitter) emitSelect(sel ir.ExprSelect) (uint32, error) {
 	// SPIR-V OpSelect requires the condition to be the same size as the result.
 	// WGSL allows scalar bool condition with vector operands (broadcast).
 	// When condition is scalar bool but result is vector, splat the condition.
-	condType, err := ir.ResolveExpressionType(e.backend.module, e.function, sel.Condition)
+	condType, err := e.backend.exprType(e.function, sel.Condition)
 	if err != nil {
 		return 0, fmt.Errorf("select condition type: %w", err)
 	}
 	condInner := typeResolutionInner(e.backend.module, condType)
 	acceptInner := typeResolutionInner(e.backend.module, acceptType)
-
-	// If condition is float (scalar or vector), convert to bool by comparing != 0.0.
-	// Common in shaders: select(a, b, step(...)) where step returns float, not bool.
-	if condScalar, ok := condInner.(ir.ScalarType); ok && condScalar.Kind == ir.ScalarFloat {
-		// scalar float → scalar bool via OpFOrdNotEqual(cond, 0.0)
-		boolTypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarBool, Width: 1})
-		if err != nil {
-			return 0, err
-		}
-		condScalarTypeID, err := e.backend.emitScalarType(condScalar)
-		if err != nil {
-			return 0, err
-		}
-		zeroID := e.backend.builder.AddConstantFloat32(condScalarTypeID, 0.0)
-		cmpID := e.backend.builder.AllocID()
-		builder := e.newIB()
-		builder.AddWord(boolTypeID)
-		builder.AddWord(cmpID)
-		builder.AddWord(conditionID)
-		builder.AddWord(zeroID)
-		e.backend.builder.funcAppend(builder.Build(OpFOrdNotEqual))
-		conditionID = cmpID
-		condInner = ir.ScalarType{Kind: ir.ScalarBool, Width: 1}
-	} else if condVec, ok := condInner.(ir.VectorType); ok && condVec.Scalar.Kind == ir.ScalarFloat {
-		// vec<float> → vec<bool> via OpFOrdNotEqual(cond, vec(0.0))
-		boolScalarForVec, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarBool, Width: 1})
-		if err != nil {
-			return 0, err
-		}
-		boolVecTypeID := e.backend.emitVectorType(boolScalarForVec, uint32(condVec.Size))
-		floatScalarID, err := e.backend.emitScalarType(condVec.Scalar)
-		if err != nil {
-			return 0, err
-		}
-		zeroScalarID := e.backend.builder.AddConstantFloat32(floatScalarID, 0.0)
-		// Build zero vector
-		zeroVecID := e.backend.builder.AllocID()
-		zb := e.newIB()
-		floatVecTypeID := e.backend.emitVectorType(floatScalarID, uint32(condVec.Size))
-		zb.AddWord(floatVecTypeID)
-		zb.AddWord(zeroVecID)
-		for range condVec.Size {
-			zb.AddWord(zeroScalarID)
-		}
-		e.backend.builder.funcAppend(zb.Build(OpCompositeConstruct))
-		// Compare
-		cmpID := e.backend.builder.AllocID()
-		cb := e.newIB()
-		cb.AddWord(boolVecTypeID)
-		cb.AddWord(cmpID)
-		cb.AddWord(conditionID)
-		cb.AddWord(zeroVecID)
-		e.backend.builder.funcAppend(cb.Build(OpFOrdNotEqual))
-		conditionID = cmpID
-		condInner = ir.VectorType{Size: condVec.Size, Scalar: ir.ScalarType{Kind: ir.ScalarBool, Width: 1}}
-	}
 
 	// SPIR-V OpSelect requires the condition to be the same size as the result.
 	// WGSL allows scalar bool condition with vector operands (broadcast).
@@ -5950,7 +6599,7 @@ func (e *ExpressionEmitter) emitSelect(sel ir.ExprSelect) (uint32, error) {
 			for range vecType.Size {
 				builder.AddWord(conditionID)
 			}
-			e.backend.builder.funcAppend(builder.Build(OpCompositeConstruct))
+			e.backend.builder.funcAppend(builder.Build(spvenums.OpCompositeConstruct))
 			conditionID = splatID
 		}
 	}
@@ -5973,7 +6622,7 @@ func (e *ExpressionEmitter) emitStatement(stmt ir.Statement) error {
 		// they are pointer expressions in the WGSL Load Rule model and should
 		// not be auto-loaded here. The ExprLoad wrapping them handles the load.
 		for handle := kind.Range.Start; handle < kind.Range.End; handle++ {
-			if e.isVariableReference(handle) {
+			if e.isVariableReference(handle) || e.isPointerAccess(handle) {
 				continue
 			}
 			_, err := e.emitExpression(handle)
@@ -6001,6 +6650,9 @@ func (e *ExpressionEmitter) emitStatement(stmt ir.Statement) error {
 	case ir.StmtBreak:
 		if e.loopCtx.BreakID == 0 {
 			return fmt.Errorf("break statement outside of loop or switch")
+		}
+		if e.loopCtx.BreakID == e.switchMergeID {
+			e.switchMergeReached = true
 		}
 		e.consumeBlock(makeBranchInstruction(e.loopCtx.BreakID))
 		return nil
@@ -6042,12 +6694,15 @@ func (e *ExpressionEmitter) emitStatement(stmt ir.Statement) error {
 							e.backend.ib.AddWord(f32TypeID) // f32 result type
 							e.backend.ib.AddWord(convertedID)
 							e.backend.ib.AddWord(memberValue)
-							e.backend.builder.funcAppend(e.backend.ib.Build(OpFConvert))
+							e.backend.builder.funcAppend(e.backend.ib.Build(spvenums.OpFConvert))
 							memberValue = convertedID
+						}
+						if memberValue, err = e.clampFragDepth(varID, memberValue); err != nil {
+							return err
 						}
 						// Store to output variable (SampleMask needs AccessChain[0])
 						if e.backend.sampleMaskVars[varID] {
-							elemPtrType := e.backend.emitPointerType(StorageClassOutput, memberTypeID)
+							elemPtrType := e.backend.emitPointerType(spvenums.StorageClassOutput, memberTypeID)
 							u32Type, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
 							if err != nil {
 								return err
@@ -6057,6 +6712,9 @@ func (e *ExpressionEmitter) emitStatement(stmt ir.Statement) error {
 							e.backend.builder.AddStore(elemPtr, memberValue)
 						} else {
 							e.backend.builder.AddStore(varID, memberValue)
+						}
+						if err := e.flipPositionY(varID); err != nil {
+							return err
 						}
 					}
 				} else if e.output.singleVarID != 0 {
@@ -6069,13 +6727,16 @@ func (e *ExpressionEmitter) emitStatement(stmt ir.Statement) error {
 						e.backend.ib.AddWord(f32TypeID)
 						e.backend.ib.AddWord(convertedID)
 						e.backend.ib.AddWord(valueID)
-						e.backend.builder.funcAppend(e.backend.ib.Build(OpFConvert))
+						e.backend.builder.funcAppend(e.backend.ib.Build(spvenums.OpFConvert))
 						storeValue = convertedID
+					}
+					if storeValue, err = e.clampFragDepth(e.output.singleVarID, storeValue); err != nil {
+						return err
 					}
 					// SampleMask output needs AccessChain[0]
 					if e.backend.sampleMaskVars[e.output.singleVarID] {
 						resultTypeID, _ := e.backend.emitType(e.function.Result.Type)
-						elemPtrType := e.backend.emitPointerType(StorageClassOutput, resultTypeID)
+						elemPtrType := e.backend.emitPointerType(spvenums.StorageClassOutput, resultTypeID)
 						u32Type, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
 						if err != nil {
 							return err
@@ -6086,24 +6747,43 @@ func (e *ExpressionEmitter) emitStatement(stmt ir.Statement) error {
 					} else {
 						e.backend.builder.AddStore(e.output.singleVarID, storeValue)
 					}
+					if err := e.flipPositionY(e.output.singleVarID); err != nil {
+						return err
+					}
 				}
-				e.consumeBlock(Instruction{Opcode: OpReturn})
+				e.consumeBlock(Instruction{Opcode: spvenums.OpReturn})
 			} else {
-				e.consumeBlock(Instruction{Opcode: OpReturnValue, Words: []uint32{valueID}})
+				e.consumeBlock(Instruction{Opcode: spvenums.OpReturnValue, Words: []uint32{valueID}})
 			}
 		} else {
 			// Return void
-			e.consumeBlock(Instruction{Opcode: OpReturn})
+			e.consumeBlock(Instruction{Opcode: spvenums.OpReturn})
 		}
 		return nil
 
 	case ir.StmtKill:
-		e.consumeBlock(Instruction{Opcode: OpKill})
+		// WGSL discard makes the invocation a helper invocation, so
+		// derivatives in the quad stay defined. OpKill ends it instead;
+		// Rust naga always writes OpKill (back/spv/block.rs). With the
+		// option, write Tint's demote instruction (EmitDiscard in
+		// src/tint/lang/spirv/writer/printer/printer.cc): its capability,
+		// and its extension below SPIR-V 1.6, where it is core.
+		if e.backend.options.DemoteToHelperInvocation {
+			e.backend.addCapability(spvenums.CapabilityDemoteToHelperInvocation)
+			if versionLess(e.backend.options.Version, Version1_6) {
+				e.backend.addExtension("SPV_EXT_demote_to_helper_invocation")
+			}
+			// Not a terminator: the invocation continues as a helper.
+			e.backend.builder.funcAppend(Instruction{Opcode: spvenums.OpDemoteToHelperInvocation})
+			return nil
+		}
+		e.consumeBlock(Instruction{Opcode: spvenums.OpKill})
 		return nil
 
 	case ir.StmtStore:
-		// Use emitPointerExpression for store destination - we need a pointer, not a loaded value
-		pointerID, err := e.emitPointerExpression(kind.Pointer)
+		// The destination pointer, bounds-checked: under ReadZeroSkipWrite an
+		// out-of-bounds store is skipped.
+		pointer, err := e.writePointerAccess(kind.Pointer)
 		if err != nil {
 			return err
 		}
@@ -6113,23 +6793,41 @@ func (e *ExpressionEmitter) emitStatement(stmt ir.Statement) error {
 			return err
 		}
 
-		// Check for Workgroup ↔ non-Workgroup type mismatch (VUID-StandaloneSpirv-None-10684).
-		// When storing a value loaded from Workgroup (layout-free types) into a non-Workgroup
-		// pointer (decorated types), or vice versa, the SPIR-V type IDs differ even though
-		// the types are logically equivalent. OpCopyLogical (SPIR-V 1.4+) bridges this gap.
-		valueID, err = e.maybeCopyLogicalForStore(kind.Pointer, kind.Value, valueID)
+		// atomicStore is a Store through a pointer to atomic<T>; it stays
+		// atomic also under a ReadZeroSkipWrite check (Rust stores
+		// non-atomically there).
+		space, isAtomic, err := e.atomicPointerSpace(kind.Pointer)
 		if err != nil {
 			return err
 		}
+		if !isAtomic {
+			// Check for Workgroup ↔ non-Workgroup type mismatch (VUID-StandaloneSpirv-None-10684).
+			// When storing a value loaded from Workgroup (layout-free types) into a non-Workgroup
+			// pointer (decorated types), or vice versa, the SPIR-V type IDs differ even though
+			// the types are logically equivalent. OpCopyLogical (SPIR-V 1.4+) bridges this gap.
+			valueID, err = e.maybeCopyLogicalForStore(kind.Pointer, kind.Value, valueID)
+			if err != nil {
+				return err
+			}
+		}
 
-		e.backend.builder.AddStore(pointerID, valueID)
-		return nil
+		_, err = e.withAccess(pointer, 0, func(ptr uint32) (uint32, error) {
+			if isAtomic {
+				return 0, e.emitAtomicStoreInstruction(ptr, valueID, space)
+			}
+			e.backend.builder.AddStore(ptr, valueID)
+			return 0, nil
+		})
+		return err
 
 	case ir.StmtAtomic:
 		return e.emitAtomic(kind)
 
-	case ir.StmtBarrier:
-		return e.emitBarrier(kind)
+	case ir.StmtControlBarrier:
+		return e.emitBarrier(kind.Flags, true)
+
+	case ir.StmtMemoryBarrier:
+		return e.emitBarrier(kind.Flags, false)
 
 	case ir.StmtSwitch:
 		return e.emitSwitch(kind)
@@ -6146,6 +6844,12 @@ func (e *ExpressionEmitter) emitStatement(stmt ir.Statement) error {
 	case ir.StmtSubgroupBallot:
 		return e.emitSubgroupBallot(kind)
 
+	case ir.StmtSubgroupElect:
+		return e.emitSubgroupElect(kind)
+
+	case ir.StmtSubgroupBallotBit:
+		return e.emitSubgroupBallotBit(kind)
+
 	case ir.StmtSubgroupCollectiveOperation:
 		return e.emitSubgroupCollectiveOperation(kind)
 
@@ -6159,7 +6863,7 @@ func (e *ExpressionEmitter) emitStatement(stmt ir.Statement) error {
 		return e.emitWorkGroupUniformLoad(kind)
 
 	default:
-		return fmt.Errorf("unsupported statement kind: %T", kind)
+		return unsupported.Errorf("unsupported statement kind: %T", kind)
 	}
 }
 
@@ -6177,9 +6881,9 @@ func (e *ExpressionEmitter) emitIf(stmt ir.StmtIf) error {
 	mergeLabel := e.backend.builder.AllocID()
 
 	// Push SelectionMerge into current block body, then consume with BranchConditional
-	e.backend.builder.AddSelectionMerge(mergeLabel, SelectionControlNone)
+	e.backend.builder.AddSelectionMerge(mergeLabel, spvenums.SelectionControlNone)
 	e.consumeBlock(Instruction{
-		Opcode: OpBranchConditional,
+		Opcode: spvenums.OpBranchConditional,
 		Words:  []uint32{conditionID, acceptLabel, rejectLabel},
 	})
 
@@ -6218,7 +6922,7 @@ func (e *ExpressionEmitter) emitIf(stmt ir.StmtIf) error {
 	// If both branches terminated (return/kill/break/continue), the merge block
 	// is unreachable but SPIR-V still requires a terminator.
 	if acceptTerminated && rejectTerminated {
-		e.consumeBlock(Instruction{Opcode: OpUnreachable})
+		e.consumeBlock(Instruction{Opcode: spvenums.OpUnreachable})
 	}
 
 	return nil
@@ -6380,7 +7084,7 @@ func (e *ExpressionEmitter) emitLoop(stmt ir.StmtLoop) error {
 	// Header block: LoopMerge + Branch to body (or to loop bounding check)
 	headerBlock := NewBlock(headerLabel)
 	e.setCurrentBlock(&headerBlock)
-	e.backend.builder.AddLoopMerge(mergeLabel, continuingLabel, LoopControlNone)
+	e.backend.builder.AddLoopMerge(mergeLabel, continuingLabel, spvenums.LoopControlNone)
 
 	if e.backend.options.ForceLoopBounding {
 		if err := e.emitForceLoopBounding(mergeLabel, bodyLabel); err != nil {
@@ -6426,7 +7130,7 @@ func (e *ExpressionEmitter) emitLoop(stmt ir.StmtLoop) error {
 			return err
 		}
 		e.consumeBlock(Instruction{
-			Opcode: OpBranchConditional,
+			Opcode: spvenums.OpBranchConditional,
 			Words:  []uint32{breakCondID, mergeLabel, headerLabel},
 		})
 	} else {
@@ -6466,7 +7170,7 @@ func (e *ExpressionEmitter) emitForceLoopBounding(mergeLabel, bodyLabel uint32) 
 	if err != nil {
 		return err
 	}
-	vec2u32PtrType := e.backend.emitPointerType(StorageClassFunction, vec2u32Type)
+	vec2u32PtrType := e.backend.emitPointerType(spvenums.StorageClassFunction, vec2u32Type)
 	boolType, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarBool, Width: 1})
 	if err != nil {
 		return err
@@ -6490,9 +7194,9 @@ func (e *ExpressionEmitter) emitForceLoopBounding(mergeLabel, bodyLabel uint32) 
 	ib := e.backend.newIB()
 	ib.AddWord(vec2u32PtrType)
 	ib.AddWord(counterVarID)
-	ib.AddWord(uint32(StorageClassFunction))
+	ib.AddWord(uint32(spvenums.StorageClassFunction))
 	ib.AddWord(maxVec2) // initializer
-	e.funcBuilder.Variables = append(e.funcBuilder.Variables, ib.Build(OpVariable))
+	e.funcBuilder.Variables = append(e.funcBuilder.Variables, ib.Build(spvenums.OpVariable))
 
 	// Allocate block labels
 	breakCheckLabel := e.backend.builder.AllocID()
@@ -6509,17 +7213,17 @@ func (e *ExpressionEmitter) emitForceLoopBounding(mergeLabel, bodyLabel uint32) 
 	loadID := e.backend.builder.AddLoad(vec2u32Type, counterVarID)
 
 	// Check if both components are zero: IEqual(vec2(0,0), counter) -> vec2<bool>
-	eqID := e.backend.builder.AddBinaryOp(OpIEqual, vec2BoolType, zeroVec2, loadID)
+	eqID := e.backend.builder.AddBinaryOp(spvenums.OpIEqual, vec2BoolType, zeroVec2, loadID)
 
 	// All(vec2<bool>) -> bool
-	allEqID := e.backend.builder.AddUnaryOp(OpAll, boolType, eqID)
+	allEqID := e.backend.builder.AddUnaryOp(spvenums.OpAll, boolType, eqID)
 
 	// SelectionMerge to decrement block
-	e.backend.builder.AddSelectionMerge(decBlockLabel, SelectionControlNone)
+	e.backend.builder.AddSelectionMerge(decBlockLabel, spvenums.SelectionControlNone)
 
 	// BranchConditional: if all zero -> break (merge), else -> decrement
 	e.consumeBlock(Instruction{
-		Opcode: OpBranchConditional,
+		Opcode: spvenums.OpBranchConditional,
 		Words:  []uint32{allEqID, mergeLabel, decBlockLabel},
 	})
 
@@ -6531,7 +7235,7 @@ func (e *ExpressionEmitter) emitForceLoopBounding(mergeLabel, bodyLabel uint32) 
 	lowID := e.backend.builder.AddCompositeExtract(u32Type, loadID, 1)
 
 	// Check if low overflows: IEqual(low, 0) -> bool
-	lowOverflowID := e.backend.builder.AddBinaryOp(OpIEqual, boolType, lowID, zeroU32)
+	lowOverflowID := e.backend.builder.AddBinaryOp(spvenums.OpIEqual, boolType, lowID, zeroU32)
 
 	// Select carry bit: select(lowOverflow, 1, 0) -> u32
 	carryBitID := e.backend.builder.AddSelect(u32Type, lowOverflowID, oneU32, zeroU32)
@@ -6540,7 +7244,7 @@ func (e *ExpressionEmitter) emitForceLoopBounding(mergeLabel, bodyLabel uint32) 
 	decrementID := e.backend.builder.AddCompositeConstruct(vec2u32Type, carryBitID, oneU32)
 
 	// Subtract: counter - decrement
-	resultID := e.backend.builder.AddBinaryOp(OpISub, vec2u32Type, loadID, decrementID)
+	resultID := e.backend.builder.AddBinaryOp(spvenums.OpISub, vec2u32Type, loadID, decrementID)
 
 	// Store result back
 	e.backend.builder.AddStore(counterVarID, resultID)
@@ -6579,7 +7283,7 @@ func (e *ExpressionEmitter) emitSwitch(stmt ir.StmtSwitch) error {
 	defaultLabel := caseLabels[defaultIdx]
 
 	// Push SelectionMerge into current block body
-	e.backend.builder.AddSelectionMerge(mergeLabel, SelectionControlNone)
+	e.backend.builder.AddSelectionMerge(mergeLabel, spvenums.SelectionControlNone)
 
 	// Build OpSwitch terminator instruction
 	switchWords := []uint32{selectorID, defaultLabel}
@@ -6594,13 +7298,18 @@ func (e *ExpressionEmitter) emitSwitch(stmt ir.StmtSwitch) error {
 			continue
 		}
 	}
-	e.consumeBlock(Instruction{Opcode: OpSwitch, Words: switchWords})
+	e.consumeBlock(Instruction{Opcode: spvenums.OpSwitch, Words: switchWords})
 
 	// Save outer break target and set new one for this switch
 	outerLoopCtx := e.loopCtx
 	e.loopCtx.BreakID = mergeLabel
+	outerSwitchMergeID, outerSwitchMergeReached := e.switchMergeID, e.switchMergeReached
+	e.switchMergeID, e.switchMergeReached = mergeLabel, false
 
-	// Emit each case block
+	// Emit each case block. The merge block is reachable when a case falls
+	// off its end or breaks (Rust: back/spv/block.rs, Statement::Switch,
+	// which always continues in the merge block). Only when every case
+	// leaves through another construct (continue, return, kill) is it dead.
 	allCasesTerminated := true
 	for i, c := range stmt.Cases {
 		caseBlock := NewBlock(caseLabels[i])
@@ -6625,23 +7334,50 @@ func (e *ExpressionEmitter) emitSwitch(stmt ir.StmtSwitch) error {
 		}
 	}
 
-	// Restore outer loop context
+	// Restore outer loop and switch context
 	e.loopCtx = outerLoopCtx
+	mergeReachedByBreak := e.switchMergeReached
+	e.switchMergeID, e.switchMergeReached = outerSwitchMergeID, outerSwitchMergeReached
 
 	// Merge block
 	mergeBlock := NewBlock(mergeLabel)
 	e.setCurrentBlock(&mergeBlock)
 
-	// If all cases terminated, merge block is unreachable
-	if allCasesTerminated {
-		e.consumeBlock(Instruction{Opcode: OpUnreachable})
+	// If no case reaches the merge block, it is unreachable.
+	if allCasesTerminated && !mergeReachedByBreak {
+		e.consumeBlock(Instruction{Opcode: spvenums.OpUnreachable})
 	}
 
 	return nil
 }
 
 // emitMath emits a math built-in function using GLSL.std.450.
-func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
+// emitIntSplat emits value as a constant of ty, an integer scalar or vector.
+func (e *ExpressionEmitter) emitIntSplat(ty ir.TypeResolution, value uint32) (uint32, error) {
+	var scalar ir.ScalarType
+	var size uint32
+	switch t := ty.Inner(e.backend.module.Types).(type) {
+	case ir.ScalarType:
+		scalar = t
+	case ir.VectorType:
+		scalar, size = t.Scalar, uint32(t.Size)
+	}
+	scalarTypeID, err := e.backend.emitScalarType(scalar)
+	if err != nil {
+		return 0, err
+	}
+	id := e.backend.builder.AddConstant(scalarTypeID, value)
+	if size == 0 {
+		return id, nil
+	}
+	components := make([]uint32, size)
+	for i := range components {
+		components[i] = id
+	}
+	return e.backend.builder.AddConstantComposite(e.backend.emitVectorType(scalarTypeID, size), components...), nil
+}
+
+func (e *ExpressionEmitter) emitMath(handle ir.ExpressionHandle, mathExpr ir.ExprMath) (uint32, error) {
 	// Emit first argument
 	argID, err := e.emitExpression(mathExpr.Arg)
 	if err != nil {
@@ -6649,7 +7385,7 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 	}
 
 	// Get argument type to determine result type and correct opcodes
-	argType, err := ir.ResolveExpressionType(e.backend.module, e.function, mathExpr.Arg)
+	argType, err := e.backend.exprType(e.function, mathExpr.Arg)
 	if err != nil {
 		return 0, fmt.Errorf("math argument type: %w", err)
 	}
@@ -6685,9 +7421,9 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 	}
 
 	// Map IR MathFunction to GLSL.std.450 instruction
-	var glslInst uint32
+	var glslInst spvenums.GlslStd450
 	var useNativeOpcode bool
-	var nativeOpcode OpCode
+	var nativeOpcode spvenums.Op
 	// Integer dot product expansion (when OpDot can't be used)
 	var useIntegerDot bool
 	var intDotScalar ir.ScalarType
@@ -6705,38 +7441,38 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 	// Comparison functions
 	case ir.MathAbs:
 		if scalarKind == ir.ScalarFloat {
-			glslInst = GLSLstd450FAbs
+			glslInst = spvenums.GlslStd450FAbs
 		} else {
-			glslInst = GLSLstd450SAbs
+			glslInst = spvenums.GlslStd450SAbs
 		}
 	case ir.MathMin:
 		if scalarKind == ir.ScalarFloat {
-			glslInst = GLSLstd450FMin
+			glslInst = spvenums.GlslStd450FMin
 		} else if scalarKind == ir.ScalarSint {
-			glslInst = GLSLstd450SMin
+			glslInst = spvenums.GlslStd450SMin
 		} else {
-			glslInst = GLSLstd450UMin
+			glslInst = spvenums.GlslStd450UMin
 		}
 	case ir.MathMax:
 		if scalarKind == ir.ScalarFloat {
-			glslInst = GLSLstd450FMax
+			glslInst = spvenums.GlslStd450FMax
 		} else if scalarKind == ir.ScalarSint {
-			glslInst = GLSLstd450SMax
+			glslInst = spvenums.GlslStd450SMax
 		} else {
-			glslInst = GLSLstd450UMax
+			glslInst = spvenums.GlslStd450UMax
 		}
 	case ir.MathClamp:
 		if scalarKind == ir.ScalarFloat {
-			glslInst = GLSLstd450FClamp
+			glslInst = spvenums.GlslStd450FClamp
 		} else if scalarKind == ir.ScalarSint {
-			glslInst = GLSLstd450SClamp
+			glslInst = spvenums.GlslStd450SClamp
 		} else {
-			glslInst = GLSLstd450UClamp
+			glslInst = spvenums.GlslStd450UClamp
 		}
 	case ir.MathSaturate:
 		// Saturate = clamp(x, 0, 1). Construct 0 and 1 constants and emit FClamp.
 		{
-			inner := ir.TypeResInner(e.backend.module, argType)
+			inner := argType.Inner(e.backend.module.Types)
 			var floatScalar ir.ScalarType
 			var maybeSize uint8
 			switch t := inner.(type) {
@@ -6774,79 +7510,79 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 				zeroID = e.backend.builder.AddConstantComposite(vecTypeID, zeroComponents...)
 				oneID = e.backend.builder.AddConstantComposite(vecTypeID, oneComponents...)
 			}
-			return e.backend.builder.AddExtInst(resultType, e.backend.glslExtID, GLSLstd450FClamp, argID, zeroID, oneID), nil
+			return e.backend.builder.AddExtInst(resultType, e.backend.glslExtID, uint32(spvenums.GlslStd450FClamp), argID, zeroID, oneID), nil
 		}
 
 	// Trigonometric functions
 	case ir.MathCos:
-		glslInst = GLSLstd450Cos
+		glslInst = spvenums.GlslStd450Cos
 	case ir.MathCosh:
-		glslInst = GLSLstd450Cosh
+		glslInst = spvenums.GlslStd450Cosh
 	case ir.MathSin:
-		glslInst = GLSLstd450Sin
+		glslInst = spvenums.GlslStd450Sin
 	case ir.MathSinh:
-		glslInst = GLSLstd450Sinh
+		glslInst = spvenums.GlslStd450Sinh
 	case ir.MathTan:
-		glslInst = GLSLstd450Tan
+		glslInst = spvenums.GlslStd450Tan
 	case ir.MathTanh:
-		glslInst = GLSLstd450Tanh
+		glslInst = spvenums.GlslStd450Tanh
 	case ir.MathAcos:
-		glslInst = GLSLstd450Acos
+		glslInst = spvenums.GlslStd450Acos
 	case ir.MathAsin:
-		glslInst = GLSLstd450Asin
+		glslInst = spvenums.GlslStd450Asin
 	case ir.MathAtan:
-		glslInst = GLSLstd450Atan
+		glslInst = spvenums.GlslStd450Atan
 	case ir.MathAtan2:
-		glslInst = GLSLstd450Atan2
+		glslInst = spvenums.GlslStd450Atan2
 	case ir.MathAsinh:
-		glslInst = GLSLstd450Asinh
+		glslInst = spvenums.GlslStd450Asinh
 	case ir.MathAcosh:
-		glslInst = GLSLstd450Acosh
+		glslInst = spvenums.GlslStd450Acosh
 	case ir.MathAtanh:
-		glslInst = GLSLstd450Atanh
+		glslInst = spvenums.GlslStd450Atanh
 
 	// Angle conversion
 	case ir.MathRadians:
-		glslInst = GLSLstd450Radians
+		glslInst = spvenums.GlslStd450Radians
 	case ir.MathDegrees:
-		glslInst = GLSLstd450Degrees
+		glslInst = spvenums.GlslStd450Degrees
 
 	// Decomposition functions
 	case ir.MathCeil:
-		glslInst = GLSLstd450Ceil
+		glslInst = spvenums.GlslStd450Ceil
 	case ir.MathFloor:
-		glslInst = GLSLstd450Floor
+		glslInst = spvenums.GlslStd450Floor
 	case ir.MathRound:
-		glslInst = GLSLstd450Round
+		glslInst = spvenums.GlslStd450Round
 	case ir.MathFract:
-		glslInst = GLSLstd450Fract
+		glslInst = spvenums.GlslStd450Fract
 	case ir.MathTrunc:
-		glslInst = GLSLstd450Trunc
+		glslInst = spvenums.GlslStd450Trunc
 	case ir.MathModf:
-		glslInst = GLSLstd450ModfStruct
+		glslInst = spvenums.GlslStd450ModfStruct
 	case ir.MathFrexp:
-		glslInst = GLSLstd450FrexpStruct
+		glslInst = spvenums.GlslStd450FrexpStruct
 	case ir.MathLdexp:
-		glslInst = GLSLstd450Ldexp
+		glslInst = spvenums.GlslStd450Ldexp
 
 	// Exponential functions
 	case ir.MathExp:
-		glslInst = GLSLstd450Exp
+		glslInst = spvenums.GlslStd450Exp
 	case ir.MathExp2:
-		glslInst = GLSLstd450Exp2
+		glslInst = spvenums.GlslStd450Exp2
 	case ir.MathLog:
-		glslInst = GLSLstd450Log
+		glslInst = spvenums.GlslStd450Log
 	case ir.MathLog2:
-		glslInst = GLSLstd450Log2
+		glslInst = spvenums.GlslStd450Log2
 	case ir.MathPow:
-		glslInst = GLSLstd450Pow
+		glslInst = spvenums.GlslStd450Pow
 
 	// Geometric functions
 	case ir.MathDot:
 		// OpDot is a native SPIR-V instruction, but ONLY for float vectors.
 		// For integer vectors, we must manually expand: sum of component-wise products.
 		// Matches Rust naga's write_dot_product fallback (block.rs).
-		argInner := ir.TypeResInner(e.backend.module, argType)
+		argInner := argType.Inner(e.backend.module.Types)
 		if vecType, ok := argInner.(ir.VectorType); ok && vecType.Scalar.Kind != ir.ScalarFloat {
 			// Integer dot product — manual expansion
 			useIntegerDot = true
@@ -6854,92 +7590,99 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 			intDotSize = int(vecType.Size)
 		} else {
 			useNativeOpcode = true
-			nativeOpcode = OpDot
+			nativeOpcode = spvenums.OpDot
 		}
 	case ir.MathCross:
-		glslInst = GLSLstd450Cross
+		glslInst = spvenums.GlslStd450Cross
 	case ir.MathDistance:
-		glslInst = GLSLstd450Distance
+		glslInst = spvenums.GlslStd450Distance
 	case ir.MathLength:
-		glslInst = GLSLstd450Length
+		glslInst = spvenums.GlslStd450Length
 	case ir.MathNormalize:
-		glslInst = GLSLstd450Normalize
+		glslInst = spvenums.GlslStd450Normalize
 	case ir.MathFaceForward:
-		glslInst = GLSLstd450FaceForward
+		glslInst = spvenums.GlslStd450FaceForward
 	case ir.MathReflect:
-		glslInst = GLSLstd450Reflect
+		glslInst = spvenums.GlslStd450Reflect
 	case ir.MathRefract:
-		glslInst = GLSLstd450Refract
+		glslInst = spvenums.GlslStd450Refract
 
 	// Computational functions
 	case ir.MathSign:
 		if scalarKind == ir.ScalarFloat {
-			glslInst = GLSLstd450FSign
+			glslInst = spvenums.GlslStd450FSign
 		} else {
-			glslInst = GLSLstd450SSign
+			glslInst = spvenums.GlslStd450SSign
 		}
 	case ir.MathFma:
-		glslInst = GLSLstd450Fma
+		glslInst = spvenums.GlslStd450Fma
 	case ir.MathMix:
 		// FMix requires all operands to match Result Type.
 		// When selector (arg2) is scalar but args are vector, splat the selector.
 		// Matches Rust naga's Mix handling (block.rs:1263).
 		needsMixSplat = true
-		glslInst = GLSLstd450FMix
+		glslInst = spvenums.GlslStd450FMix
 	case ir.MathStep:
-		glslInst = GLSLstd450Step
+		glslInst = spvenums.GlslStd450Step
 	case ir.MathSmoothStep:
-		glslInst = GLSLstd450SmoothStep
+		glslInst = spvenums.GlslStd450SmoothStep
 	case ir.MathSqrt:
-		glslInst = GLSLstd450Sqrt
+		glslInst = spvenums.GlslStd450Sqrt
 	case ir.MathInverseSqrt:
-		glslInst = GLSLstd450InverseSqrt
+		glslInst = spvenums.GlslStd450InverseSqrt
 	case ir.MathInverse:
-		glslInst = GLSLstd450MatrixInverse
+		glslInst = spvenums.GlslStd450MatrixInverse
 	case ir.MathDeterminant:
-		glslInst = GLSLstd450Determinant
+		glslInst = spvenums.GlslStd450Determinant
 	case ir.MathTranspose:
 		// OpTranspose is a native SPIR-V instruction (unary)
 		useNativeOpcode = true
-		nativeOpcode = OpTranspose
+		nativeOpcode = spvenums.OpTranspose
 
 	// QuantizeToF16: native SPIR-V instruction
-	case ir.MathQuantizeF16:
+	case ir.MathQuantizeToF16:
 		useNativeOpcode = true
-		nativeOpcode = OpQuantizeToF16
+		nativeOpcode = spvenums.OpQuantizeToF16
 
 	// Bit manipulation functions
 	case ir.MathCountTrailingZeros:
-		// WGSL countTrailingZeros -> GLSL.std.450 FindILsb
-		glslInst = GLSLstd450FindILsb
+		// FindILsb is -1 for zero, which read as unsigned is above 32.
+		{
+			thirtyTwoID, err := e.emitIntSplat(argType, 32)
+			if err != nil {
+				return 0, err
+			}
+			lsbID := e.backend.builder.AddExtInst(resultType, e.backend.glslExtID, uint32(spvenums.GlslStd450FindILsb), argID)
+			return e.backend.builder.AddExtInst(resultType, e.backend.glslExtID, uint32(spvenums.GlslStd450UMin), lsbID, thirtyTwoID), nil
+		}
 	case ir.MathCountLeadingZeros:
-		// WGSL countLeadingZeros -> polyfill: (31 - FindUMsb(x)) for u32, or FindSMsb for i32
-		// Simplified: use FindUMsb for unsigned, FindSMsb for signed
-		// Note: GLSL FindUMsb returns the bit position of the MSB (undefined for 0)
-		// WGSL countLeadingZeros expects the count. We emit FindUMsb/FindSMsb and
-		// the result subtraction is done at IR level by the lowerer.
-		if scalarKind == ir.ScalarSint {
-			glslInst = GLSLstd450FindSMsb
-		} else {
-			glslInst = GLSLstd450FindUMsb
+		// FindUMsb also suits i32 (a negative value gives 31) and returns -1 for
+		// zero, so 31 - FindUMsb(x) is the count for every input.
+		{
+			thirtyOneID, err := e.emitIntSplat(argType, 31)
+			if err != nil {
+				return 0, err
+			}
+			msbID := e.backend.builder.AddExtInst(resultType, e.backend.glslExtID, uint32(spvenums.GlslStd450FindUMsb), argID)
+			return e.backend.builder.AddBinaryOp(spvenums.OpISub, resultType, thirtyOneID, msbID), nil
 		}
 	case ir.MathCountOneBits:
 		// OpBitCount is a native SPIR-V instruction
 		useNativeOpcode = true
-		nativeOpcode = OpBitCount
+		nativeOpcode = spvenums.OpBitCount
 	case ir.MathReverseBits:
 		// OpBitReverse is a native SPIR-V instruction
 		useNativeOpcode = true
-		nativeOpcode = OpBitReverse
+		nativeOpcode = spvenums.OpBitReverse
 	case ir.MathFirstTrailingBit:
 		// WGSL firstTrailingBit -> GLSL.std.450 FindILsb
-		glslInst = GLSLstd450FindILsb
+		glslInst = spvenums.GlslStd450FindILsb
 	case ir.MathFirstLeadingBit:
 		// WGSL firstLeadingBit -> FindSMsb (signed) or FindUMsb (unsigned)
 		if scalarKind == ir.ScalarSint {
-			glslInst = GLSLstd450FindSMsb
+			glslInst = spvenums.GlslStd450FindSMsb
 		} else {
-			glslInst = GLSLstd450FindUMsb
+			glslInst = spvenums.GlslStd450FindUMsb
 		}
 
 	// ExtractBits and InsertBits: native SPIR-V opcodes with 3 or 4 operands.
@@ -6948,39 +7691,39 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 		// OpBitFieldSExtract (signed) or OpBitFieldUExtract (unsigned):
 		// result-type result-id base offset count
 		if scalarKind == ir.ScalarSint {
-			nativeOpcode = OpBitFieldSExtract
+			nativeOpcode = spvenums.OpBitFieldSExtract
 		} else {
-			nativeOpcode = OpBitFieldUExtract
+			nativeOpcode = spvenums.OpBitFieldUExtract
 		}
 		useNativeOpcode = true
 	case ir.MathInsertBits:
 		// OpBitFieldInsert: result-type result-id base insert offset count
-		nativeOpcode = OpBitFieldInsert
+		nativeOpcode = spvenums.OpBitFieldInsert
 		useNativeOpcode = true
 
 	// Data packing functions (GLSL.std.450)
 	case ir.MathPack4x8snorm:
-		glslInst = GLSLstd450PackSnorm4x8
+		glslInst = spvenums.GlslStd450PackSnorm4x8
 	case ir.MathPack4x8unorm:
-		glslInst = GLSLstd450PackUnorm4x8
+		glslInst = spvenums.GlslStd450PackUnorm4x8
 	case ir.MathPack2x16snorm:
-		glslInst = GLSLstd450PackSnorm2x16
+		glslInst = spvenums.GlslStd450PackSnorm2x16
 	case ir.MathPack2x16unorm:
-		glslInst = GLSLstd450PackUnorm2x16
+		glslInst = spvenums.GlslStd450PackUnorm2x16
 	case ir.MathPack2x16float:
-		glslInst = GLSLstd450PackHalf2x16
+		glslInst = spvenums.GlslStd450PackHalf2x16
 
 	// Data unpacking functions (GLSL.std.450)
 	case ir.MathUnpack4x8snorm:
-		glslInst = GLSLstd450UnpackSnorm4x8
+		glslInst = spvenums.GlslStd450UnpackSnorm4x8
 	case ir.MathUnpack4x8unorm:
-		glslInst = GLSLstd450UnpackUnorm4x8
+		glslInst = spvenums.GlslStd450UnpackUnorm4x8
 	case ir.MathUnpack2x16snorm:
-		glslInst = GLSLstd450UnpackSnorm2x16
+		glslInst = spvenums.GlslStd450UnpackSnorm2x16
 	case ir.MathUnpack2x16unorm:
-		glslInst = GLSLstd450UnpackUnorm2x16
+		glslInst = spvenums.GlslStd450UnpackUnorm2x16
 	case ir.MathUnpack2x16float:
-		glslInst = GLSLstd450UnpackHalf2x16
+		glslInst = spvenums.GlslStd450UnpackHalf2x16
 
 	// Pack 4x8 integer functions (polyfill via BitFieldInsert)
 	// Matches Rust naga block.rs:1554 (write_pack4x8_polyfill)
@@ -7007,21 +7750,21 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 
 	// Packed dot product (SPV_KHR_integer_dot_product extension)
 	case ir.MathDot4I8Packed:
-		nativeOpcode = OpSDotKHR
+		nativeOpcode = spvenums.OpSDotKHR
 		useNativeOpcode = true
 	case ir.MathDot4U8Packed:
-		nativeOpcode = OpUDotKHR
+		nativeOpcode = spvenums.OpUDotKHR
 		useNativeOpcode = true
 
 	default:
-		return 0, fmt.Errorf("unsupported math function: %v", mathExpr.Fun)
+		return 0, unsupported.Errorf("unsupported math function: %v", mathExpr.Fun)
 	}
 
 	// Functions with special result types (not same as argument type).
 	switch mathExpr.Fun {
 	case ir.MathModf:
 		// ModfStruct returns a struct type from the module's type arena.
-		if h := ir.FindModfResultType(e.backend.module, argType); h >= 0 {
+		if h, ok := e.mathResultStruct(handle); ok {
 			if id, err := e.backend.emitType(h); err == nil {
 				resultType = id
 			}
@@ -7035,7 +7778,7 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 		}
 	case ir.MathFrexp:
 		// FrexpStruct returns a struct type from the module's type arena.
-		if h := ir.FindFrexpResultType(e.backend.module, argType); h >= 0 {
+		if h, ok := e.mathResultStruct(handle); ok {
 			if id, err := e.backend.emitType(h); err == nil {
 				resultType = id
 			}
@@ -7048,13 +7791,21 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 			}
 		}
 	case ir.MathLength, ir.MathDistance, ir.MathDeterminant:
-		resultType, err = e.backend.resolveTypeResolution(ir.TypeResolution{Value: ir.ScalarType{Kind: ir.ScalarFloat, Width: 4}})
+		// The result is the operand's scalar kind and width — length of an
+		// f64 vector and determinant of an f64 matrix are f64 — so it comes
+		// from the expression's own type, as Rust takes it
+		// (back/spv/block.rs: result_type_id from fun_info[expr].ty).
+		resultRes, typeErr := e.backend.exprType(e.function, handle)
+		if typeErr != nil {
+			return 0, fmt.Errorf("math result type: %w", typeErr)
+		}
+		resultType, err = e.backend.resolveTypeResolution(resultRes)
 		if err != nil {
 			return 0, err
 		}
 	case ir.MathDot:
 		// Dot product result type matches the scalar kind of the input vector.
-		argInner := ir.TypeResInner(e.backend.module, argType)
+		argInner := argType.Inner(e.backend.module.Types)
 		if vecType, ok := argInner.(ir.VectorType); ok {
 			resultType, err = e.backend.resolveTypeResolution(ir.TypeResolution{Value: vecType.Scalar})
 			if err != nil {
@@ -7068,7 +7819,7 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 		}
 	case ir.MathTranspose:
 		// transpose(matRxC) -> matCxR: swap columns and rows
-		inner := ir.TypeResInner(e.backend.module, argType)
+		inner := argType.Inner(e.backend.module.Types)
 		if mat, ok := inner.(ir.MatrixType); ok {
 			resultType, err = e.backend.resolveTypeResolution(ir.TypeResolution{
 				Value: ir.MatrixType{Columns: mat.Rows, Rows: mat.Columns, Scalar: mat.Scalar},
@@ -7188,8 +7939,8 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 		}
 		// Start with zero
 		partialSum := e.backend.builder.AddConstantNull(scalarTypeID)
-		mulOp := OpIMul
-		addOp := OpIAdd
+		mulOp := spvenums.OpIMul
+		addOp := spvenums.OpIAdd
 		for i := 0; i < intDotSize; i++ {
 			// Extract components
 			aID := e.backend.builder.AllocID()
@@ -7198,7 +7949,7 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 			ib.AddWord(aID)
 			ib.AddWord(arg0ID)
 			ib.AddWord(uint32(i))
-			e.backend.builder.funcAppend(ib.Build(OpCompositeExtract))
+			e.backend.builder.funcAppend(ib.Build(spvenums.OpCompositeExtract))
 
 			bID := e.backend.builder.AllocID()
 			ib2 := e.newIB()
@@ -7206,7 +7957,7 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 			ib2.AddWord(bID)
 			ib2.AddWord(arg1ID)
 			ib2.AddWord(uint32(i))
-			e.backend.builder.funcAppend(ib2.Build(OpCompositeExtract))
+			e.backend.builder.funcAppend(ib2.Build(spvenums.OpCompositeExtract))
 
 			// Multiply
 			prodID := e.backend.builder.AddBinaryOp(mulOp, scalarTypeID, aID, bID)
@@ -7222,7 +7973,7 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 	if useNativeOpcode {
 		// Special case: packed dot product needs extension and capability
 		if mathExpr.Fun == ir.MathDot4I8Packed || mathExpr.Fun == ir.MathDot4U8Packed {
-			if e.backend.requireAllCapabilities(CapabilityDotProduct, CapabilityDotProductInput4x8BitPacked) {
+			if e.backend.requireAllCapabilities(spvenums.CapabilityDotProduct, spvenums.CapabilityDotProductInput4x8BitPacked) {
 				// Optimized path: use native packed dot product opcodes
 				if e.backend.langVersion() < 0x00010600 {
 					e.backend.addExtension("SPV_KHR_integer_dot_product")
@@ -7234,7 +7985,7 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 				for _, op := range operands {
 					ib.AddWord(op)
 				}
-				ib.AddWord(PackedVectorFormat4x8Bit)
+				ib.AddWord(uint32(spvenums.PackedVectorFormat4x8Bit))
 				e.backend.builder.funcAppend(ib.Build(nativeOpcode))
 				return resultID, nil
 			}
@@ -7263,9 +8014,9 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 	// FMix: if selector (arg2) is scalar but result is vector, splat the selector.
 	// SPIR-V FMix requires all operands to match Result Type.
 	if needsMixSplat && len(operands) >= 3 && mathExpr.Arg2 != nil {
-		selectorType, _ := ir.ResolveExpressionType(e.backend.module, e.function, *mathExpr.Arg2)
-		selectorInner := ir.TypeResInner(e.backend.module, selectorType)
-		argInner2 := ir.TypeResInner(e.backend.module, argType)
+		selectorType, _ := e.backend.exprType(e.function, *mathExpr.Arg2)
+		selectorInner := selectorType.Inner(e.backend.module.Types)
+		argInner2 := argType.Inner(e.backend.module.Types)
 		if _, isScalar := selectorInner.(ir.ScalarType); isScalar {
 			if vecType, isVec := argInner2.(ir.VectorType); isVec {
 				// Splat scalar to vector: OpCompositeConstruct with N copies
@@ -7280,20 +8031,36 @@ func (e *ExpressionEmitter) emitMath(mathExpr ir.ExprMath) (uint32, error) {
 				for j := 0; j < int(vecType.Size); j++ {
 					ib.AddWord(operands[2])
 				}
-				e.backend.builder.funcAppend(ib.Build(OpCompositeConstruct))
+				e.backend.builder.funcAppend(ib.Build(spvenums.OpCompositeConstruct))
 				operands[2] = splatID
 			}
 		}
 	}
 
 	// Use GLSL.std.450 extended instruction
-	return e.backend.builder.AddExtInst(resultType, e.backend.glslExtID, glslInst, operands...), nil
+	return e.backend.builder.AddExtInst(resultType, e.backend.glslExtID, uint32(glslInst), operands...), nil
+}
+
+// mathResultStruct returns the struct type of the module's arena a modf or
+// frexp expression handle results in (the predeclared __modf_result_* or
+// __frexp_result_* the frontend adds), as the typifier resolves it; Rust's
+// writer takes the result type of every expression from the typifier too.
+// It reports false when the arena has no such struct.
+func (e *ExpressionEmitter) mathResultStruct(handle ir.ExpressionHandle) (ir.TypeHandle, bool) {
+	res, err := e.backend.exprType(e.function, handle)
+	if err != nil || res.Handle == nil || int(*res.Handle) >= len(e.backend.module.Types) {
+		return 0, false
+	}
+	if _, isStruct := e.backend.module.Types[*res.Handle].Inner.(ir.StructType); !isStruct {
+		return 0, false
+	}
+	return *res.Handle, true
 }
 
 // emitMatrixColumnOp decomposes a matrix binary operation into column-wise vector ops.
 // SPIR-V FAdd/FSub don't work on matrix types directly.
 // Matches Rust naga's write_matrix_matrix_column_op (block.rs:2493).
-func (e *ExpressionEmitter) emitMatrixColumnOp(op OpCode, resultTypeID, leftID, rightID uint32, mat ir.MatrixType) (uint32, error) {
+func (e *ExpressionEmitter) emitMatrixColumnOp(op spvenums.Op, resultTypeID, leftID, rightID uint32, mat ir.MatrixType) (uint32, error) {
 	// Get column vector type
 	colVecType := ir.VectorType{Scalar: mat.Scalar, Size: mat.Rows}
 	colVecTypeID, err := e.backend.resolveTypeResolution(ir.TypeResolution{Value: colVecType})
@@ -7311,7 +8078,7 @@ func (e *ExpressionEmitter) emitMatrixColumnOp(op OpCode, resultTypeID, leftID, 
 		ib1.AddWord(leftColID)
 		ib1.AddWord(leftID)
 		ib1.AddWord(uint32(i))
-		e.backend.builder.funcAppend(ib1.Build(OpCompositeExtract))
+		e.backend.builder.funcAppend(ib1.Build(spvenums.OpCompositeExtract))
 
 		// Extract column from right matrix
 		rightColID := e.backend.builder.AllocID()
@@ -7320,7 +8087,7 @@ func (e *ExpressionEmitter) emitMatrixColumnOp(op OpCode, resultTypeID, leftID, 
 		ib2.AddWord(rightColID)
 		ib2.AddWord(rightID)
 		ib2.AddWord(uint32(i))
-		e.backend.builder.funcAppend(ib2.Build(OpCompositeExtract))
+		e.backend.builder.funcAppend(ib2.Build(spvenums.OpCompositeExtract))
 
 		// Apply op to columns
 		columnIDs[i] = e.backend.builder.AddBinaryOp(op, colVecTypeID, leftColID, rightColID)
@@ -7334,7 +8101,7 @@ func (e *ExpressionEmitter) emitMatrixColumnOp(op OpCode, resultTypeID, leftID, 
 	for _, colID := range columnIDs {
 		ib.AddWord(colID)
 	}
-	e.backend.builder.funcAppend(ib.Build(OpCompositeConstruct))
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpCompositeConstruct))
 	return resultID, nil
 }
 
@@ -7353,7 +8120,7 @@ func (e *ExpressionEmitter) splatScalarToVector(scalarID uint32, vecType ir.Vect
 	for i := 0; i < int(vecType.Size); i++ {
 		ib.AddWord(scalarID)
 	}
-	e.backend.builder.funcAppend(ib.Build(OpCompositeConstruct))
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpCompositeConstruct))
 	return splatID, nil
 }
 
@@ -7387,12 +8154,12 @@ func (e *ExpressionEmitter) emitPack4x8Polyfill(resultTypeID, arg0ID uint32, isS
 
 		// Bitcast to u32 if signed
 		if isSigned {
-			extracted = e.backend.builder.AddUnaryOp(OpBitcast, uint32TypeID, extracted)
+			extracted = e.backend.builder.AddUnaryOp(spvenums.OpBitcast, uint32TypeID, extracted)
 		}
 
 		// Clamp if needed
 		if shouldClamp {
-			var clampOp uint32
+			var clampOp spvenums.GlslStd450
 			var minID, maxID uint32
 			if isSigned {
 				// SClamp to [-128, 127] — clamp operates on the original int type
@@ -7408,7 +8175,7 @@ func (e *ExpressionEmitter) emitPack4x8Polyfill(resultTypeID, arg0ID uint32, isS
 				//   3. if should_clamp: clamp extracted
 				// So clamp operates on the bitcasted uint if signed. And uses result_type_id.
 				// Clamp SClamp on i32: min=-128, max=127
-				clampOp = GLSLstd450SClamp
+				clampOp = spvenums.GlslStd450SClamp
 				sint32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 4})
 				if err != nil {
 					return 0, err
@@ -7417,11 +8184,11 @@ func (e *ExpressionEmitter) emitPack4x8Polyfill(resultTypeID, arg0ID uint32, isS
 				maxID = e.backend.builder.AddConstant(sint32TypeID, uint32(int32(127)))
 			} else {
 				// UClamp to [0, 255]
-				clampOp = GLSLstd450UClamp
+				clampOp = spvenums.GlslStd450UClamp
 				minID = e.backend.builder.AddConstant(uint32TypeID, 0)
 				maxID = e.backend.builder.AddConstant(uint32TypeID, 255)
 			}
-			clampID := e.backend.builder.AddExtInst(resultTypeID, e.backend.glslExtID, clampOp, extracted, minID, maxID)
+			clampID := e.backend.builder.AddExtInst(resultTypeID, e.backend.glslExtID, uint32(clampOp), extracted, minID, maxID)
 			extracted = clampID
 		}
 
@@ -7436,7 +8203,7 @@ func (e *ExpressionEmitter) emitPack4x8Polyfill(resultTypeID, arg0ID uint32, isS
 			ib.AddWord(extracted)
 			ib.AddWord(offset)
 			ib.AddWord(eight)
-			e.backend.builder.funcAppend(ib.Build(OpBitFieldInsert))
+			e.backend.builder.funcAppend(ib.Build(spvenums.OpBitFieldInsert))
 			return resultID, nil
 		}
 		// Intermediate results
@@ -7448,7 +8215,7 @@ func (e *ExpressionEmitter) emitPack4x8Polyfill(resultTypeID, arg0ID uint32, isS
 		ib.AddWord(extracted)
 		ib.AddWord(offset)
 		ib.AddWord(eight)
-		e.backend.builder.funcAppend(ib.Build(OpBitFieldInsert))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpBitFieldInsert))
 		preresult = newPreresult
 	}
 	// Should not reach here
@@ -7459,13 +8226,13 @@ func (e *ExpressionEmitter) emitPack4x8Polyfill(resultTypeID, arg0ID uint32, isS
 // Uses BitFieldSExtract (signed) or BitFieldUExtract (unsigned) for each byte,
 // then CompositeConstruct. Matches Rust naga write_unpack4x8_polyfill (block.rs:2869).
 func (e *ExpressionEmitter) emitUnpack4x8Polyfill(resultTypeID, arg0ID uint32, isSigned bool) (uint32, error) {
-	var extractOp OpCode
+	var extractOp spvenums.Op
 	var intKind ir.ScalarKind
 	if isSigned {
-		extractOp = OpBitFieldSExtract
+		extractOp = spvenums.OpBitFieldSExtract
 		intKind = ir.ScalarSint
 	} else {
-		extractOp = OpBitFieldUExtract
+		extractOp = spvenums.OpBitFieldUExtract
 		intKind = ir.ScalarUint
 	}
 
@@ -7486,7 +8253,7 @@ func (e *ExpressionEmitter) emitUnpack4x8Polyfill(resultTypeID, arg0ID uint32, i
 	// If signed, bitcast input u32 to i32 first (Rust: block.rs:2893-2901)
 	argID := arg0ID
 	if isSigned {
-		argID = e.backend.builder.AddUnaryOp(OpBitcast, sint32TypeID, arg0ID)
+		argID = e.backend.builder.AddUnaryOp(spvenums.OpBitcast, sint32TypeID, arg0ID)
 	}
 
 	// Extract 4 bytes
@@ -7517,18 +8284,18 @@ func (e *ExpressionEmitter) emitDot4PackedPolyfill(fun ir.MathFunction, resultTy
 
 	// For signed: bitcast args from u32 to i32 first
 	if isSigned {
-		newArg0 := e.backend.builder.AddUnaryOp(OpBitcast, resultTypeID, arg0ID)
-		newArg1 := e.backend.builder.AddUnaryOp(OpBitcast, resultTypeID, arg1ID)
+		newArg0 := e.backend.builder.AddUnaryOp(spvenums.OpBitcast, resultTypeID, arg0ID)
+		newArg1 := e.backend.builder.AddUnaryOp(spvenums.OpBitcast, resultTypeID, arg1ID)
 		arg0ID = newArg0
 		arg1ID = newArg1
 	}
 
 	// Choose extract op
-	var extractOp OpCode
+	var extractOp spvenums.Op
 	if isSigned {
-		extractOp = OpBitFieldSExtract
+		extractOp = spvenums.OpBitFieldSExtract
 	} else {
-		extractOp = OpBitFieldUExtract
+		extractOp = spvenums.OpBitFieldUExtract
 	}
 
 	// Get u32 type for shift/count constants
@@ -7575,15 +8342,49 @@ func (e *ExpressionEmitter) emitDot4PackedPolyfill(fun ir.MathFunction, resultTy
 		e.backend.builder.funcAppend(ib2.Build(extractOp))
 
 		// Multiply: IMul
-		prodID := e.backend.builder.AddBinaryOp(OpIMul, resultTypeID, aID, bID)
+		prodID := e.backend.builder.AddBinaryOp(spvenums.OpIMul, resultTypeID, aID, bID)
 
 		// Accumulate: IAdd (last iteration uses result ID directly in Rust,
 		// but for simplicity we always allocate a new ID)
-		sumID := e.backend.builder.AddBinaryOp(OpIAdd, resultTypeID, partialSum, prodID)
+		sumID := e.backend.builder.AddBinaryOp(spvenums.OpIAdd, resultTypeID, partialSum, prodID)
 		partialSum = sumID
 	}
 
 	return partialSum, nil
+}
+
+// emitRelational emits a relational builtin. any/all reduce a vector of bools to
+// a single bool; isnan/isinf test each component and keep the argument's shape.
+func (e *ExpressionEmitter) emitRelational(handle ir.ExpressionHandle, rel ir.ExprRelational) (uint32, error) {
+	argID, err := e.emitExpression(rel.Argument)
+	if err != nil {
+		return 0, err
+	}
+
+	var opcode spvenums.Op
+	switch rel.Fun {
+	case ir.RelationalAll:
+		opcode = spvenums.OpAll
+	case ir.RelationalAny:
+		opcode = spvenums.OpAny
+	case ir.RelationalIsNan:
+		opcode = spvenums.OpIsNan
+	case ir.RelationalIsInf:
+		opcode = spvenums.OpIsInf
+	default:
+		return 0, unsupported.Errorf("unsupported relational function: %v", rel.Fun)
+	}
+
+	resultRes, err := e.backend.exprType(e.function, handle)
+	if err != nil {
+		return 0, fmt.Errorf("relational result type: %w", err)
+	}
+	resultType, err := e.backend.resolveTypeResolution(resultRes)
+	if err != nil {
+		return 0, err
+	}
+
+	return e.backend.builder.AddUnaryOp(opcode, resultType, argID), nil
 }
 
 // emitDerivative emits a derivative function.
@@ -7595,7 +8396,7 @@ func (e *ExpressionEmitter) emitDerivative(deriv ir.ExprDerivative) (uint32, err
 	}
 
 	// Get result type from expression (derivative preserves type)
-	exprType, err := ir.ResolveExpressionType(e.backend.module, e.function, deriv.Expr)
+	exprType, err := e.backend.exprType(e.function, deriv.Expr)
 	if err != nil {
 		return 0, fmt.Errorf("derivative expression type: %w", err)
 	}
@@ -7606,75 +8407,45 @@ func (e *ExpressionEmitter) emitDerivative(deriv ir.ExprDerivative) (uint32, err
 
 	// Fine/Coarse derivatives require DerivativeControl capability
 	if deriv.Control == ir.DerivativeFine || deriv.Control == ir.DerivativeCoarse {
-		e.backend.addCapability(CapabilityDerivativeControl)
+		e.backend.addCapability(spvenums.CapabilityDerivativeControl)
 	}
 
 	// Map axis and control to SPIR-V opcode
-	var opcode OpCode
+	var opcode spvenums.Op
 	switch deriv.Axis {
 	case ir.DerivativeX:
 		switch deriv.Control {
 		case ir.DerivativeCoarse:
-			opcode = OpDPdxCoarse
+			opcode = spvenums.OpDPdxCoarse
 		case ir.DerivativeFine:
-			opcode = OpDPdxFine
+			opcode = spvenums.OpDPdxFine
 		default:
-			opcode = OpDPdx
+			opcode = spvenums.OpDPdx
 		}
 	case ir.DerivativeY:
 		switch deriv.Control {
 		case ir.DerivativeCoarse:
-			opcode = OpDPdyCoarse
+			opcode = spvenums.OpDPdyCoarse
 		case ir.DerivativeFine:
-			opcode = OpDPdyFine
+			opcode = spvenums.OpDPdyFine
 		default:
-			opcode = OpDPdy
+			opcode = spvenums.OpDPdy
 		}
 	case ir.DerivativeWidth:
 		switch deriv.Control {
 		case ir.DerivativeCoarse:
-			opcode = OpFwidthCoarse
+			opcode = spvenums.OpFwidthCoarse
 		case ir.DerivativeFine:
-			opcode = OpFwidthFine
+			opcode = spvenums.OpFwidthFine
 		default:
-			opcode = OpFwidth
+			opcode = spvenums.OpFwidth
 		}
 	default:
-		return 0, fmt.Errorf("unsupported derivative axis: %v", deriv.Axis)
+		return 0, unsupported.Errorf("unsupported derivative axis: %v", deriv.Axis)
 	}
 
 	return e.backend.builder.AddUnaryOp(opcode, resultType, exprID), nil
 }
-
-// OpDot represents OpDot opcode (dot product).
-const OpDot OpCode = 148
-
-// OpTranspose represents OpTranspose opcode (matrix transpose).
-const OpTranspose OpCode = 84
-
-// Image instruction opcodes
-const (
-	OpSampledImage                OpCode = 86
-	OpImageSampleImplicitLod      OpCode = 87
-	OpImageSampleExplicitLod      OpCode = 88
-	OpImageSampleDrefImplicitLod  OpCode = 89
-	OpImageSampleDrefExplicitLod  OpCode = 90
-	OpImageSampleProjImplicitLod  OpCode = 91
-	OpImageSampleProjExplicitLod  OpCode = 92
-	OpImageSampleProjDrefImplicit OpCode = 93
-	OpImageSampleProjDrefExplicit OpCode = 94
-	OpImageFetch                  OpCode = 95
-	OpImageGather                 OpCode = 96
-	OpImageDrefGather             OpCode = 97
-	OpImageRead                   OpCode = 98
-	OpImageWrite                  OpCode = 99
-	OpImageTexelPointer           OpCode = 60
-	OpImageQuerySizeLod           OpCode = 103
-	OpImageQuerySize              OpCode = 104
-	OpImageQueryLod               OpCode = 105
-	OpImageQueryLevels            OpCode = 106
-	OpImageQuerySamples           OpCode = 107
-)
 
 // emitImageSample emits a texture sampling operation.
 func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, error) {
@@ -7712,7 +8483,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 	// For non-Dref depth sampling (without gather), SPIR-V returns vec4
 	// but we need scalar, so we CompositeExtract the first component.
 	isDepthImage := false
-	exprType, resolveErr := ir.ResolveExpressionType(e.backend.module, e.function, sample.Image)
+	exprType, resolveErr := e.backend.exprType(e.function, sample.Image)
 	if resolveErr == nil {
 		inner := typeResolutionInner(e.backend.module, exprType)
 		if imgType, ok := inner.(ir.ImageType); ok {
@@ -7779,7 +8550,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 	sampledImageBuilder.AddWord(sampledImageID)
 	sampledImageBuilder.AddWord(imageID)
 	sampledImageBuilder.AddWord(samplerID)
-	e.backend.builder.funcAppend(sampledImageBuilder.Build(OpSampledImage))
+	e.backend.builder.funcAppend(sampledImageBuilder.Build(spvenums.OpSampledImage))
 
 	// Handle gather operations (textureGather / textureGatherCompare)
 	if sample.Gather != nil {
@@ -7789,7 +8560,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 		builder.AddWord(sampledImageID)
 		builder.AddWord(coordID)
 
-		var opcode OpCode
+		var opcode spvenums.Op
 		if sample.DepthRef != nil {
 			// OpImageDrefGather: result-type result-id sampled-image coordinate dref [image-operands]
 			drefID, drefErr := e.emitExpression(*sample.DepthRef)
@@ -7797,7 +8568,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 				return 0, drefErr
 			}
 			builder.AddWord(drefID)
-			opcode = OpImageDrefGather
+			opcode = spvenums.OpImageDrefGather
 		} else {
 			// OpImageGather: result-type result-id sampled-image coordinate component [image-operands]
 			i32TypeForGather, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 4})
@@ -7806,7 +8577,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 			}
 			componentID := e.backend.builder.AddConstant(i32TypeForGather, uint32(*sample.Gather))
 			builder.AddWord(componentID)
-			opcode = OpImageGather
+			opcode = spvenums.OpImageGather
 		}
 
 		// Append optional image operands (Offset)
@@ -7857,7 +8628,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 					builder.AddWord(v)
 				}
 			}
-			e.backend.builder.funcAppend(builder.Build(OpImageSampleDrefImplicitLod))
+			e.backend.builder.funcAppend(builder.Build(spvenums.OpImageSampleDrefImplicitLod))
 		} else {
 			if imageOperandMask != 0 {
 				builder.AddWord(imageOperandMask)
@@ -7865,7 +8636,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 					builder.AddWord(v)
 				}
 			}
-			e.backend.builder.funcAppend(builder.Build(OpImageSampleImplicitLod))
+			e.backend.builder.funcAppend(builder.Build(spvenums.OpImageSampleImplicitLod))
 		}
 
 	case ir.SampleLevelExact:
@@ -7878,18 +8649,18 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 		// For depth images, the WGSL Lod is integer (i32/u32), so we must convert.
 		// Matches Rust naga image.rs line 1010-1044.
 		if isDepthImage {
-			lodType, lodErr := ir.ResolveExpressionType(e.backend.module, e.function, level.Level)
+			lodType, lodErr := e.backend.exprType(e.function, level.Level)
 			if lodErr == nil {
-				lodInner := ir.TypeResInner(e.backend.module, lodType)
+				lodInner := lodType.Inner(e.backend.module.Types)
 				if sc, ok := lodInner.(ir.ScalarType); ok && (sc.Kind == ir.ScalarSint || sc.Kind == ir.ScalarUint) {
 					f32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 4})
 					if err != nil {
 						return 0, err
 					}
 					convertedID := e.backend.builder.AllocID()
-					convertOp := OpConvertSToF
+					convertOp := spvenums.OpConvertSToF
 					if sc.Kind == ir.ScalarUint {
-						convertOp = OpConvertUToF
+						convertOp = spvenums.OpConvertUToF
 					}
 					ib := e.newIB()
 					ib.AddWord(f32TypeID)
@@ -7906,7 +8677,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 		for _, v := range imageOperandValues {
 			builder.AddWord(v)
 		}
-		e.backend.builder.funcAppend(builder.Build(OpImageSampleExplicitLod))
+		e.backend.builder.funcAppend(builder.Build(spvenums.OpImageSampleExplicitLod))
 
 	case ir.SampleLevelBias:
 		// OpImageSampleImplicitLod with Bias operand
@@ -7920,7 +8691,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 		for _, v := range imageOperandValues {
 			builder.AddWord(v)
 		}
-		e.backend.builder.funcAppend(builder.Build(OpImageSampleImplicitLod))
+		e.backend.builder.funcAppend(builder.Build(spvenums.OpImageSampleImplicitLod))
 
 	case ir.SampleLevelGradient:
 		// OpImageSampleExplicitLod with Grad operand
@@ -7939,7 +8710,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 		for _, v := range imageOperandValues {
 			builder.AddWord(v)
 		}
-		e.backend.builder.funcAppend(builder.Build(OpImageSampleExplicitLod))
+		e.backend.builder.funcAppend(builder.Build(spvenums.OpImageSampleExplicitLod))
 
 	case ir.SampleLevelZero:
 		// OpImageSampleExplicitLod with Lod = 0
@@ -7960,18 +8731,18 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 			for _, v := range imageOperandValues {
 				builder.AddWord(v)
 			}
-			e.backend.builder.funcAppend(builder.Build(OpImageSampleDrefExplicitLod))
+			e.backend.builder.funcAppend(builder.Build(spvenums.OpImageSampleDrefExplicitLod))
 		} else {
 			builder.AddWord(imageOperandMask)
 			builder.AddWord(zeroID)
 			for _, v := range imageOperandValues {
 				builder.AddWord(v)
 			}
-			e.backend.builder.funcAppend(builder.Build(OpImageSampleExplicitLod))
+			e.backend.builder.funcAppend(builder.Build(spvenums.OpImageSampleExplicitLod))
 		}
 
 	default:
-		return 0, fmt.Errorf("unsupported sample level: %T", level)
+		return 0, unsupported.Errorf("unsupported sample level: %T", level)
 	}
 
 	// For depth images without Dref (non-comparison sampling), SPIR-V returns
@@ -7987,7 +8758,7 @@ func (e *ExpressionEmitter) emitImageSample(sample ir.ExprImageSample) (uint32, 
 		ib.AddWord(extractedID)
 		ib.AddWord(resultID)
 		ib.AddWord(0) // index 0 = first component
-		e.backend.builder.funcAppend(ib.Build(OpCompositeExtract))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpCompositeExtract))
 		return extractedID, nil
 	}
 
@@ -7999,6 +8770,8 @@ type imageCoordinates struct {
 	valueID uint32
 	typeID  uint32
 	size    int // 0 for scalar, 2/3/4 for vector
+	// unsigned: the components are u32 (i32 otherwise).
+	unsigned bool
 }
 
 // emitImageCoordinates builds a SPIR-V coordinate vector, combining coordinates
@@ -8013,7 +8786,7 @@ func (e *ExpressionEmitter) emitImageCoordinates(
 		return imageCoordinates{}, err
 	}
 
-	coordType, err := ir.ResolveExpressionType(e.backend.module, e.function, coordExpr)
+	coordType, err := e.backend.exprType(e.function, coordExpr)
 	if err != nil {
 		return imageCoordinates{}, err
 	}
@@ -8028,7 +8801,14 @@ func (e *ExpressionEmitter) emitImageCoordinates(
 		if vec, ok := coordInner.(ir.VectorType); ok {
 			size = int(vec.Size)
 		}
-		return imageCoordinates{valueID: coordID, typeID: typeID, size: size}, nil
+		unsigned := false
+		switch t := coordInner.(type) {
+		case ir.ScalarType:
+			unsigned = t.Kind == ir.ScalarUint
+		case ir.VectorType:
+			unsigned = t.Scalar.Kind == ir.ScalarUint
+		}
+		return imageCoordinates{valueID: coordID, typeID: typeID, size: size, unsigned: unsigned}, nil
 	}
 
 	arrayIndexID, err := e.emitExpression(*arrayIndex)
@@ -8051,7 +8831,7 @@ func (e *ExpressionEmitter) emitImageCoordinates(
 	}
 
 	// Resolve array index type and bitcast if needed
-	arrayIndexType, _ := ir.ResolveExpressionType(e.backend.module, e.function, *arrayIndex)
+	arrayIndexType, _ := e.backend.exprType(e.function, *arrayIndex)
 	arrayIndexInner := typeResolutionInner(e.backend.module, arrayIndexType)
 	if scalar, ok := arrayIndexInner.(ir.ScalarType); ok {
 		if scalar.Kind != componentScalar.Kind {
@@ -8065,7 +8845,7 @@ func (e *ExpressionEmitter) emitImageCoordinates(
 			ib.AddWord(targetTypeID)
 			ib.AddWord(castID)
 			ib.AddWord(arrayIndexID)
-			e.backend.builder.funcAppend(ib.Build(OpBitcast))
+			e.backend.builder.funcAppend(ib.Build(spvenums.OpBitcast))
 			arrayIndexID = castID
 		}
 	}
@@ -8084,15 +8864,15 @@ func (e *ExpressionEmitter) emitImageCoordinates(
 	ib.AddWord(combinedID)
 	ib.AddWord(coordID)
 	ib.AddWord(arrayIndexID)
-	e.backend.builder.funcAppend(ib.Build(OpCompositeConstruct))
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpCompositeConstruct))
 
-	return imageCoordinates{valueID: combinedID, typeID: combinedTypeID, size: newSize}, nil
+	return imageCoordinates{valueID: combinedID, typeID: combinedTypeID, size: newSize, unsigned: componentScalar.Kind == ir.ScalarUint}, nil
 }
 
 // emitImageFetchOrRead emits the actual image access instruction.
 // Returns the SPIR-V result ID of the texel.
 func (e *ExpressionEmitter) emitImageFetchOrRead(
-	opcode OpCode, instrTypeID, imageID, coordID uint32,
+	opcode spvenums.Op, instrTypeID, imageID, coordID uint32,
 	levelID *uint32, sampleID *uint32,
 ) uint32 {
 	resultID := e.backend.builder.AllocID()
@@ -8124,7 +8904,7 @@ func (e *ExpressionEmitter) emitImageLoad(load ir.ExprImageLoad) (uint32, error)
 	}
 
 	// Determine image class from type
-	imageType, err := ir.ResolveExpressionType(e.backend.module, e.function, load.Image)
+	imageType, err := e.backend.exprType(e.function, load.Image)
 	if err != nil {
 		return 0, err
 	}
@@ -8135,9 +8915,9 @@ func (e *ExpressionEmitter) emitImageLoad(load ir.ExprImageLoad) (uint32, error)
 	}
 
 	// Choose opcode: storage images use OpImageRead, sampled/depth use OpImageFetch
-	opcode := OpImageFetch
+	opcode := spvenums.OpImageFetch
 	if imgType.Class == ir.ImageClassStorage {
-		opcode = OpImageRead
+		opcode = spvenums.OpImageRead
 	}
 
 	// Determine result type from image's sampled kind.
@@ -8201,19 +8981,24 @@ func (e *ExpressionEmitter) emitImageLoad(load ir.ExprImageLoad) (uint32, error)
 		sampleID = &sid
 	}
 
+	// OpImageQuerySize takes only a multisampled or storage image. A sampled
+	// image without a level (texture_external) has one level, so a check
+	// queries the size of level 0, the level OpImageFetch reads.
+	sizeLodZero := levelID == nil && sampleID == nil && imgType.Class != ir.ImageClassStorage
+
 	// Apply bounds check policy
 	var accessID uint32
 	policy := e.backend.options.BoundsCheckPolicies.ImageLoad
 
 	switch policy {
-	case BoundsCheckRestrict:
-		accessID, err = e.emitImageLoadRestrict(imageID, opcode, instrTypeID, coords, levelID, sampleID)
+	case backend.BoundsCheckRestrict:
+		accessID, err = e.emitImageLoadRestrict(imageID, opcode, instrTypeID, coords, levelID, sampleID, sizeLodZero)
 		if err != nil {
 			return 0, err
 		}
 
-	case BoundsCheckReadZeroSkipWrite:
-		accessID, err = e.emitImageLoadRZSW(imageID, opcode, instrTypeID, coords, levelID, sampleID)
+	case backend.BoundsCheckReadZeroSkipWrite:
+		accessID, err = e.emitImageLoadRZSW(imageID, opcode, instrTypeID, coords, levelID, sampleID, sizeLodZero)
 		if err != nil {
 			return 0, err
 		}
@@ -8230,7 +9015,7 @@ func (e *ExpressionEmitter) emitImageLoad(load ir.ExprImageLoad) (uint32, error)
 		ib.AddWord(componentID)
 		ib.AddWord(accessID)
 		ib.AddWord(0) // index 0
-		e.backend.builder.funcAppend(ib.Build(OpCompositeExtract))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpCompositeExtract))
 		return componentID, nil
 	}
 
@@ -8238,14 +9023,37 @@ func (e *ExpressionEmitter) emitImageLoad(load ir.ExprImageLoad) (uint32, error)
 	return accessID, nil
 }
 
+// emitImageSizeQuery returns the size of the image with its array layers
+// (Rust naga's write_coordinate_bounds): OpImageQuerySizeLod at levelID, or
+// at level 0 when lodZero is set (a sampled image read without a level),
+// else OpImageQuerySize.
+func (e *ExpressionEmitter) emitImageSizeQuery(typeID, imageID uint32, levelID *uint32, lodZero bool, i32TypeID uint32) uint32 {
+	if levelID == nil && lodZero {
+		zero := e.backend.builder.AddConstant(i32TypeID, 0)
+		levelID = &zero
+	}
+	sizeID := e.backend.builder.AllocID()
+	ib := e.newIB()
+	ib.AddWord(typeID)
+	ib.AddWord(sizeID)
+	ib.AddWord(imageID)
+	if levelID != nil {
+		ib.AddWord(*levelID)
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpImageQuerySizeLod))
+	} else {
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpImageQuerySize))
+	}
+	return sizeID
+}
+
 // emitImageLoadRestrict implements Restrict bounds checking for image loads.
 // Clamps level/sample to valid range, queries image size, clamps coordinates.
 // Matching Rust naga's write_restricted_coordinates.
 func (e *ExpressionEmitter) emitImageLoadRestrict(
-	imageID uint32, opcode OpCode, instrTypeID uint32,
-	coords imageCoordinates, levelID, sampleID *uint32,
+	imageID uint32, opcode spvenums.Op, instrTypeID uint32,
+	coords imageCoordinates, levelID, sampleID *uint32, sizeLodZero bool,
 ) (uint32, error) {
-	e.backend.addCapability(CapabilityImageQuery)
+	e.backend.addCapability(spvenums.CapabilityImageQuery)
 
 	i32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarSint, Width: 4})
 	if err != nil {
@@ -8261,7 +9069,7 @@ func (e *ExpressionEmitter) emitImageLoadRestrict(
 		ib.AddWord(i32TypeID)
 		ib.AddWord(numLevelsID)
 		ib.AddWord(imageID)
-		e.backend.builder.funcAppend(ib.Build(OpImageQueryLevels))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpImageQueryLevels))
 
 		// max_level = numLevels - 1
 		maxLevelID := e.backend.builder.AllocID()
@@ -8270,10 +9078,10 @@ func (e *ExpressionEmitter) emitImageLoadRestrict(
 		ib.AddWord(maxLevelID)
 		ib.AddWord(numLevelsID)
 		ib.AddWord(oneID)
-		e.backend.builder.funcAppend(ib.Build(OpISub))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpISub))
 
 		// clamped = UMin(level, maxLevel)
-		clampedLevelID := e.backend.builder.AddExtInst(i32TypeID, e.backend.glslExtID, GLSLstd450UMin, *levelID, maxLevelID)
+		clampedLevelID := e.backend.builder.AddExtInst(i32TypeID, e.backend.glslExtID, uint32(spvenums.GlslStd450UMin), *levelID, maxLevelID)
 		levelID = &clampedLevelID
 	}
 
@@ -8285,7 +9093,7 @@ func (e *ExpressionEmitter) emitImageLoadRestrict(
 		ib.AddWord(i32TypeID)
 		ib.AddWord(numSamplesID)
 		ib.AddWord(imageID)
-		e.backend.builder.funcAppend(ib.Build(OpImageQuerySamples))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpImageQuerySamples))
 
 		// max_sample = numSamples - 1
 		maxSampleID := e.backend.builder.AllocID()
@@ -8294,49 +9102,50 @@ func (e *ExpressionEmitter) emitImageLoadRestrict(
 		ib.AddWord(maxSampleID)
 		ib.AddWord(numSamplesID)
 		ib.AddWord(oneID)
-		e.backend.builder.funcAppend(ib.Build(OpISub))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpISub))
 
 		// clamped = UMin(sample, maxSample)
-		clampedSampleID := e.backend.builder.AddExtInst(i32TypeID, e.backend.glslExtID, GLSLstd450UMin, *sampleID, maxSampleID)
+		clampedSampleID := e.backend.builder.AddExtInst(i32TypeID, e.backend.glslExtID, uint32(spvenums.GlslStd450UMin), *sampleID, maxSampleID)
 		sampleID = &clampedSampleID
 	}
 
 	// Query image size (using clamped level)
-	coordBoundsID := e.backend.builder.AllocID()
-	ib := e.newIB()
-	ib.AddWord(coords.typeID)
-	ib.AddWord(coordBoundsID)
-	ib.AddWord(imageID)
-	if levelID != nil {
-		ib.AddWord(*levelID)
-		e.backend.builder.funcAppend(ib.Build(OpImageQuerySizeLod))
-	} else {
-		e.backend.builder.funcAppend(ib.Build(OpImageQuerySize))
-	}
+	coordBoundsID := e.emitImageSizeQuery(coords.typeID, imageID, levelID, sizeLodZero, i32TypeID)
 
-	// Build "ones" for coordinate bounds: scalar 1 or vec of 1s
+	// Build "ones" for coordinate bounds: scalar 1 or vec of 1s. A
+	// composite's constituents must have its component type, so u32
+	// coordinates take a u32 one; Rust naga uses an i32 one for both, which
+	// spirv-val rejects for a uvec (OpISub takes either signedness).
 	var onesID uint32
 	if coords.size == 0 {
 		onesID = oneID
 	} else {
+		componentOne := oneID
+		if coords.unsigned {
+			u32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
+			if err != nil {
+				return 0, err
+			}
+			componentOne = e.backend.builder.AddConstant(u32TypeID, 1)
+		}
 		ones := make([]uint32, coords.size)
 		for i := range ones {
-			ones[i] = oneID
+			ones[i] = componentOne
 		}
 		onesID = e.backend.builder.AddConstantComposite(coords.typeID, ones...)
 	}
 
 	// coordLimit = size - ones
 	coordLimitID := e.backend.builder.AllocID()
-	ib = e.newIB()
+	ib := e.newIB()
 	ib.AddWord(coords.typeID)
 	ib.AddWord(coordLimitID)
 	ib.AddWord(coordBoundsID)
 	ib.AddWord(onesID)
-	e.backend.builder.funcAppend(ib.Build(OpISub))
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpISub))
 
 	// restricted = UMin(coords, coordLimit)
-	restrictedCoordsID := e.backend.builder.AddExtInst(coords.typeID, e.backend.glslExtID, GLSLstd450UMin, coords.valueID, coordLimitID)
+	restrictedCoordsID := e.backend.builder.AddExtInst(coords.typeID, e.backend.glslExtID, uint32(spvenums.GlslStd450UMin), coords.valueID, coordLimitID)
 
 	return e.emitImageFetchOrRead(opcode, instrTypeID, imageID, restrictedCoordsID, levelID, sampleID), nil
 }
@@ -8345,10 +9154,10 @@ func (e *ExpressionEmitter) emitImageLoadRestrict(
 // Uses nested selection merge with Phi to return zero for out-of-bounds reads.
 // Matching Rust naga's write_conditional_image_access.
 func (e *ExpressionEmitter) emitImageLoadRZSW(
-	imageID uint32, opcode OpCode, instrTypeID uint32,
-	coords imageCoordinates, levelID, sampleID *uint32,
+	imageID uint32, opcode spvenums.Op, instrTypeID uint32,
+	coords imageCoordinates, levelID, sampleID *uint32, sizeLodZero bool,
 ) (uint32, error) {
-	e.backend.addCapability(CapabilityImageQuery)
+	e.backend.addCapability(spvenums.CapabilityImageQuery)
 
 	boolTypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarBool, Width: 1})
 	if err != nil {
@@ -8372,9 +9181,28 @@ func (e *ExpressionEmitter) emitImageLoadRZSW(
 	}
 	var phiEntries []phiEntry
 
-	// Current block ID for tracking Phi source blocks
-	// We record the block ID where we branch to merge (false path)
-	entryBlockID := e.currentBlock.LabelID
+	// branchIfTrue continues in a new block when condID holds and goes to
+	// the merge block with the null value otherwise. Like Rust naga's
+	// Selection::if_true, the first branch, whichever check it is, carries
+	// the OpSelectionMerge of the whole construct; an image without a level
+	// (multisampled, storage) starts with the sample or coordinate check.
+	needSelectionMerge := true
+	branchIfTrue := func(condID uint32) {
+		phiEntries = append(phiEntries, phiEntry{nullID, e.currentBlock.LabelID})
+		trueBlockID := e.backend.builder.AllocID()
+		if needSelectionMerge {
+			ib := e.newIB()
+			ib.AddWord(mergeBlockID)
+			ib.AddWord(0) // SelectionControl::None
+			e.backend.builder.funcAppend(ib.Build(spvenums.OpSelectionMerge))
+			needSelectionMerge = false
+		}
+		e.consumeBlock(Instruction{
+			Opcode: spvenums.OpBranchConditional,
+			Words:  []uint32{condID, trueBlockID, mergeBlockID},
+		})
+		e.setCurrentBlock(&Block{LabelID: trueBlockID})
+	}
 
 	// Check level bounds
 	if levelID != nil {
@@ -8384,7 +9212,7 @@ func (e *ExpressionEmitter) emitImageLoadRZSW(
 		ib.AddWord(i32TypeID)
 		ib.AddWord(numLevelsID)
 		ib.AddWord(imageID)
-		e.backend.builder.funcAppend(ib.Build(OpImageQueryLevels))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpImageQueryLevels))
 
 		// level < numLevels?
 		lodCondID := e.backend.builder.AllocID()
@@ -8393,30 +9221,8 @@ func (e *ExpressionEmitter) emitImageLoadRZSW(
 		ib.AddWord(lodCondID)
 		ib.AddWord(*levelID)
 		ib.AddWord(numLevelsID)
-		e.backend.builder.funcAppend(ib.Build(OpULessThan))
-
-		// SelectionMerge + BranchConditional
-		trueBlockID := e.backend.builder.AllocID()
-
-		ib = e.newIB()
-		ib.AddWord(mergeBlockID)
-		ib.AddWord(0) // SelectionControl::None
-		e.backend.builder.funcAppend(ib.Build(OpSelectionMerge))
-
-		// False path goes to merge with null
-		phiEntries = append(phiEntries, phiEntry{nullID, e.currentBlock.LabelID})
-
-		// Consume current block with BranchConditional
-		e.consumeBlock(Instruction{
-			Opcode: OpBranchConditional,
-			Words:  []uint32{lodCondID, trueBlockID, mergeBlockID},
-		})
-
-		// Start true block
-		trueBlock := &Block{LabelID: trueBlockID}
-		e.setCurrentBlock(trueBlock)
-	} else {
-		// No level check needed, but we still record entry block for Phi
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpULessThan))
+		branchIfTrue(lodCondID)
 	}
 
 	// Check sample bounds
@@ -8427,7 +9233,7 @@ func (e *ExpressionEmitter) emitImageLoadRZSW(
 		ib.AddWord(i32TypeID)
 		ib.AddWord(numSamplesID)
 		ib.AddWord(imageID)
-		e.backend.builder.funcAppend(ib.Build(OpImageQuerySamples))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpImageQuerySamples))
 
 		// sample < numSamples?
 		sampleCondID := e.backend.builder.AllocID()
@@ -8436,37 +9242,14 @@ func (e *ExpressionEmitter) emitImageLoadRZSW(
 		ib.AddWord(sampleCondID)
 		ib.AddWord(*sampleID)
 		ib.AddWord(numSamplesID)
-		e.backend.builder.funcAppend(ib.Build(OpULessThan))
-
-		// False path goes to merge with null
-		phiEntries = append(phiEntries, phiEntry{nullID, e.currentBlock.LabelID})
-
-		trueBlockID := e.backend.builder.AllocID()
-
-		// BranchConditional (no SelectionMerge for nested checks)
-		e.consumeBlock(Instruction{
-			Opcode: OpBranchConditional,
-			Words:  []uint32{sampleCondID, trueBlockID, mergeBlockID},
-		})
-
-		trueBlock := &Block{LabelID: trueBlockID}
-		e.setCurrentBlock(trueBlock)
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpULessThan))
+		branchIfTrue(sampleCondID)
 	}
 
 	// Check coordinate bounds
 	{
 		// Query image size
-		coordBoundsID := e.backend.builder.AllocID()
-		ib := e.newIB()
-		ib.AddWord(coords.typeID)
-		ib.AddWord(coordBoundsID)
-		ib.AddWord(imageID)
-		if levelID != nil {
-			ib.AddWord(*levelID)
-			e.backend.builder.funcAppend(ib.Build(OpImageQuerySizeLod))
-		} else {
-			e.backend.builder.funcAppend(ib.Build(OpImageQuerySize))
-		}
+		coordBoundsID := e.emitImageSizeQuery(coords.typeID, imageID, levelID, sizeLodZero, i32TypeID)
 
 		// coords < size? (component-wise ULessThan)
 		var coordsBoolTypeID uint32
@@ -8481,12 +9264,12 @@ func (e *ExpressionEmitter) emitImageLoadRZSW(
 		}
 
 		coordsCondsID := e.backend.builder.AllocID()
-		ib = e.newIB()
+		ib := e.newIB()
 		ib.AddWord(coordsBoolTypeID)
 		ib.AddWord(coordsCondsID)
 		ib.AddWord(coords.valueID)
 		ib.AddWord(coordBoundsID)
-		e.backend.builder.funcAppend(ib.Build(OpULessThan))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpULessThan))
 
 		// If vector comparison, reduce with OpAll
 		coordCondID := coordsCondsID
@@ -8496,24 +9279,12 @@ func (e *ExpressionEmitter) emitImageLoadRZSW(
 			ib.AddWord(boolTypeID)
 			ib.AddWord(allID)
 			ib.AddWord(coordsCondsID)
-			e.backend.builder.funcAppend(ib.Build(OpAll))
+			e.backend.builder.funcAppend(ib.Build(spvenums.OpAll))
 			coordCondID = allID
 		}
 
-		// False path goes to merge with null
-		phiEntries = append(phiEntries, phiEntry{nullID, e.currentBlock.LabelID})
-
-		accessBlockID := e.backend.builder.AllocID()
-
-		// BranchConditional
-		e.consumeBlock(Instruction{
-			Opcode: OpBranchConditional,
-			Words:  []uint32{coordCondID, accessBlockID, mergeBlockID},
-		})
-
-		// Access block — do the actual fetch
-		accessBlock := &Block{LabelID: accessBlockID}
-		e.setCurrentBlock(accessBlock)
+		// The access block does the actual fetch.
+		branchIfTrue(coordCondID)
 	}
 
 	// Perform the actual image access
@@ -8538,16 +9309,34 @@ func (e *ExpressionEmitter) emitImageLoadRZSW(
 		ib.AddWord(entry.valueID)
 		ib.AddWord(entry.blockID)
 	}
-	e.backend.builder.funcAppend(ib.Build(OpPhi))
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpPhi))
 
-	_ = entryBlockID
 	return phiResultID, nil
+}
+
+// imageQueryTakesLevel reports whether an extent query on an image takes a
+// level of detail. OpImageQuerySizeLod applies to a sampled or depth image
+// with a single sample (Sampled = 1, MS = 0); a multisampled image (MS = 1)
+// and a storage image (Sampled = 2) take OpImageQuerySize, which takes no
+// level and still returns the array layers as its last components.
+func imageQueryTakesLevel(img ir.ImageType) bool {
+	switch img.Class {
+	case ir.ImageClassSampled, ir.ImageClassDepth:
+		return !img.Multisampled
+	case ir.ImageClassExternal:
+		// External textures have Sampled = 1, so they take the level query.
+		return true
+	default:
+		// Storage images (Sampled = 2) and any class the IR adds later: no
+		// level. A wrong guess here is what the class check exists for.
+		return false
+	}
 }
 
 // emitImageQuery emits an image query operation.
 func (e *ExpressionEmitter) emitImageQuery(query ir.ExprImageQuery) (uint32, error) {
 	// Image query operations require the ImageQuery capability.
-	e.backend.addCapability(CapabilityImageQuery)
+	e.backend.addCapability(spvenums.CapabilityImageQuery)
 
 	imageID, err := e.emitExpression(query.Image)
 	if err != nil {
@@ -8558,7 +9347,7 @@ func (e *ExpressionEmitter) emitImageQuery(query ir.ExprImageQuery) (uint32, err
 	builder := e.newIB()
 
 	// Resolve image type for dimension-dependent queries.
-	imageType, err := ir.ResolveExpressionType(e.backend.module, e.function, query.Image)
+	imageType, err := e.backend.exprType(e.function, query.Image)
 	if err != nil {
 		return 0, fmt.Errorf("emitImageQuery: resolve image type: %w", err)
 	}
@@ -8611,26 +9400,13 @@ func (e *ExpressionEmitter) emitImageQuery(query ir.ExprImageQuery) (uint32, err
 		builder.AddWord(extendedID)
 		builder.AddWord(imageID)
 
-		// Matching Rust naga: multisampled or storage images use OpImageQuerySize (no level).
-		// Sampled/depth non-multisampled images use OpImageQuerySizeLod (with explicit or default level 0).
-		// SPIR-V spec: OpImageQuerySize requires MS=1 or Sampled!=1.
-		useQuerySize := false
-		switch imgType.Class {
-		case ir.ImageClassSampled:
-			useQuerySize = imgType.Multisampled
-		case ir.ImageClassDepth:
-			useQuerySize = imgType.Multisampled
-		case ir.ImageClassExternal:
-			// External textures have Sampled=1, need OpImageQuerySizeLod like sampled
-			useQuerySize = false
-		case ir.ImageClassStorage:
-			useQuerySize = true
-		default:
-			useQuerySize = true
-		}
-
-		if useQuerySize {
-			e.backend.builder.funcAppend(builder.Build(OpImageQuerySize))
+		// SPIR-V: OpImageQuerySizeLod applies to a sampled or depth image with
+		// one sample (Sampled = 1, MS = 0); a multisampled image and a storage
+		// image (Sampled = 2) take OpImageQuerySize, which returns the array
+		// layers just the same. Rust naga picks by the same class test
+		// (write_image_query, back/spv/image.rs).
+		if !imageQueryTakesLevel(imgType) {
+			e.backend.builder.funcAppend(builder.Build(spvenums.OpImageQuerySize))
 		} else {
 			// Sampled/depth non-multisampled: use OpImageQuerySizeLod
 			var levelID uint32
@@ -8649,22 +9425,34 @@ func (e *ExpressionEmitter) emitImageQuery(query ir.ExprImageQuery) (uint32, err
 				levelID = e.backend.builder.AddConstant(i32TypeID, 0)
 			}
 			builder.AddWord(levelID)
-			e.backend.builder.funcAppend(builder.Build(OpImageQuerySizeLod))
+			e.backend.builder.funcAppend(builder.Build(spvenums.OpImageQuerySizeLod))
 		}
 
-		// If arrayed, we need to shuffle to extract only spatial dimensions.
+		// If arrayed, drop the layer components: the IR result type keeps only
+		// the spatial size.
 		if resultTypeID != extendedTypeID {
-			var components []uint32
-			if imgType.Dim == ir.DimCube {
-				// Cube: always pick first component duplicated for both dims
-				components = []uint32{0, 0}
+			if dimCoords == 1 {
+				// A 1D arrayed image: the query result is the vector
+				// (width, layers) while the IR result is the scalar width.
+				// OpVectorShuffle's Result Type must be a vector, so the scalar
+				// comes from OpCompositeExtract component 0, as glslangValidator
+				// emits it. Rust naga shuffles here too (write_image_query uses
+				// &[0u32, 1, 2, 3][..dim_coords]) and would emit the same
+				// invalid SPIR-V; its GLSL frontend never reaches this shape.
+				resultID = e.backend.builder.AddCompositeExtract(resultTypeID, extendedID, 0)
 			} else {
-				components = make([]uint32, dimCoords)
-				for i := 0; i < dimCoords; i++ {
-					components[i] = uint32(i)
+				var components []uint32
+				if imgType.Dim == ir.DimCube {
+					// Cube: always pick first component duplicated for both dims
+					components = []uint32{0, 0}
+				} else {
+					components = make([]uint32, dimCoords)
+					for i := 0; i < dimCoords; i++ {
+						components[i] = uint32(i)
+					}
 				}
+				resultID = e.backend.builder.AddVectorShuffle(resultTypeID, extendedID, extendedID, components)
 			}
-			resultID = e.backend.builder.AddVectorShuffle(resultTypeID, extendedID, extendedID, components)
 		} else {
 			resultID = extendedID
 		}
@@ -8678,7 +9466,7 @@ func (e *ExpressionEmitter) emitImageQuery(query ir.ExprImageQuery) (uint32, err
 		builder.AddWord(resultType)
 		builder.AddWord(resultID)
 		builder.AddWord(imageID)
-		e.backend.builder.funcAppend(builder.Build(OpImageQueryLevels))
+		e.backend.builder.funcAppend(builder.Build(spvenums.OpImageQueryLevels))
 
 	case ir.ImageQueryNumLayers:
 		// NumLayers uses OpImageQuerySizeLod to get the extended size vector,
@@ -8706,14 +9494,65 @@ func (e *ExpressionEmitter) emitImageQuery(query ir.ExprImageQuery) (uint32, err
 		builder.AddWord(extendedTypeID)
 		builder.AddWord(extendedID)
 		builder.AddWord(imageID)
-		// Always use level 0 for NumLayers query
-		zeroID := e.backend.builder.AddConstant(scalarID, 0)
-		builder.AddWord(zeroID)
-		e.backend.builder.funcAppend(builder.Build(OpImageQuerySizeLod))
+		// A sampled or depth image with one sample reads the layer count off
+		// the level-0 size, Rust naga's shape for every image
+		// (write_image_query, Iq::NumLayers). A multisampled image and a
+		// storage image have no level: their size query is OpImageQuerySize,
+		// whose last component is the array layer count, as glslangValidator
+		// emits it. Rust naga makes this query unconditional and would emit an
+		// invalid level-carrying query for those classes.
+		if imageQueryTakesLevel(imgType) {
+			zeroID := e.backend.builder.AddConstant(scalarID, 0)
+			builder.AddWord(zeroID)
+			e.backend.builder.funcAppend(builder.Build(spvenums.OpImageQuerySizeLod))
+		} else {
+			e.backend.builder.funcAppend(builder.Build(spvenums.OpImageQuerySize))
+		}
 
 		// Extract the last component (layer count)
 		resultType := scalarID
 		resultID = e.backend.builder.AddCompositeExtract(resultType, extendedID, vecSize-1)
+
+	case ir.ImageQueryLod:
+		// OpImageQueryLod %v2float %sampledImage %coord: the image and the
+		// sampler are combined into an OpTypeSampledImage first, exactly as
+		// glslangValidator emits the same GLSL textureQueryLod call. The
+		// fragment-stage rule is not expressible here (an expression carries no
+		// stage): the GLSL frontend refuses the call outside a fragment shader
+		// and valid.Validate refuses a module whose query is reachable from a
+		// non-fragment entry point (expressionStages).
+		samplerID, err := e.emitExpression(q.Sampler)
+		if err != nil {
+			return 0, err
+		}
+		coordID, err := e.emitExpression(q.Coordinate)
+		if err != nil {
+			return 0, err
+		}
+		sampledImageTypeID, err := e.backend.getSampledImageType(e.function, query.Image)
+		if err != nil {
+			return 0, err
+		}
+		sampledImageID := e.backend.builder.AllocID()
+		sampledImageBuilder := e.newIB()
+		sampledImageBuilder.AddWord(sampledImageTypeID)
+		sampledImageBuilder.AddWord(sampledImageID)
+		sampledImageBuilder.AddWord(imageID)
+		sampledImageBuilder.AddWord(samplerID)
+		e.backend.builder.funcAppend(sampledImageBuilder.Build(spvenums.OpSampledImage))
+
+		floatID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 4})
+		if err != nil {
+			return 0, err
+		}
+		resultType := e.backend.emitVectorType(floatID, 2)
+		resultID = e.backend.builder.AllocID()
+		builder := e.newIB()
+		builder.AddWord(resultType)
+		builder.AddWord(resultID)
+		builder.AddWord(sampledImageID)
+		builder.AddWord(coordID)
+		e.backend.builder.funcAppend(builder.Build(spvenums.OpImageQueryLod))
 
 	case ir.ImageQueryNumSamples:
 		resultType, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
@@ -8724,10 +9563,10 @@ func (e *ExpressionEmitter) emitImageQuery(query ir.ExprImageQuery) (uint32, err
 		builder.AddWord(resultType)
 		builder.AddWord(resultID)
 		builder.AddWord(imageID)
-		e.backend.builder.funcAppend(builder.Build(OpImageQuerySamples))
+		e.backend.builder.funcAppend(builder.Build(spvenums.OpImageQuerySamples))
 
 	default:
-		return 0, fmt.Errorf("unsupported image query: %T", q)
+		return 0, unsupported.Errorf("unsupported image query: %T", q)
 	}
 
 	return resultID, nil
@@ -8741,7 +9580,7 @@ func (b *Backend) getSampledImageType(fn *ir.Function, imageExpr ir.ExpressionHa
 		Dim:   ir.Dim2D,
 		Class: ir.ImageClassSampled,
 	}
-	exprType, err := ir.ResolveExpressionType(b.module, fn, imageExpr)
+	exprType, err := b.exprType(fn, imageExpr)
 	if err == nil {
 		inner := typeResolutionInner(b.module, exprType)
 		if imgType, ok := inner.(ir.ImageType); ok {
@@ -8780,7 +9619,7 @@ func (b *Backend) getSampledImageType(fn *ir.Function, imageExpr ir.ExpressionHa
 	builder := b.newIB()
 	builder.AddWord(resultID)
 	builder.AddWord(imageTypeID)
-	b.builder.types = append(b.builder.types, builder.Build(OpTypeSampledImage))
+	b.builder.types = append(b.builder.types, builder.Build(spvenums.OpTypeSampledImage))
 
 	// Cache the sampled image type
 	b.sampledImageTypeIDs[cacheKey] = resultID
@@ -8797,63 +9636,66 @@ func (b *Backend) emitVec4F32Type() (uint32, error) {
 	return b.emitVectorType(scalarID, 4), nil
 }
 
-// OpTypeSampledImage represents OpTypeSampledImage opcode.
-const OpTypeSampledImage OpCode = 27
-
-// emitBarrier emits a barrier statement.
-func (e *ExpressionEmitter) emitBarrier(stmt ir.StmtBarrier) error {
+// emitBarrier emits OpControlBarrier for a control barrier and
+// OpMemoryBarrier for a memory barrier, as Rust naga's write_control_barrier
+// and write_memory_barrier (back/spv/writer.rs:2781-2853), except the memory
+// semantics of a subgroup barrier (P2-SPV-013, below).
+func (e *ExpressionEmitter) emitBarrier(flags ir.BarrierFlags, control bool) error {
 	u32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
 	if err != nil {
 		return err
 	}
 
 	// Memory scope: Device if STORAGE, Subgroup if SUB_GROUP, else Workgroup.
-	// Matches Rust naga writer.rs:1816-1822.
-	var memoryScope uint32
-	if stmt.Flags&ir.BarrierStorage != 0 {
-		memoryScope = ScopeDevice
-	} else if stmt.Flags&ir.BarrierSubGroup != 0 {
-		memoryScope = ScopeSubgroup
+	var memoryScope spvenums.Scope
+	if flags&ir.BarrierStorage != 0 {
+		memoryScope = spvenums.ScopeDevice
+	} else if flags&ir.BarrierSubGroup != 0 {
+		memoryScope = spvenums.ScopeSubgroup
 	} else {
-		memoryScope = ScopeWorkgroup
+		memoryScope = spvenums.ScopeWorkgroup
 	}
 
-	// Memory semantics based on barrier flags.
-	// Matches Rust naga writer.rs:1823-1839.
-	semantics := MemorySemanticsAcquireRelease
-	if stmt.Flags&ir.BarrierStorage != 0 {
-		semantics |= MemorySemanticsUniformMemory
+	semantics := spvenums.MemorySemanticsAcquireRelease
+	if flags&ir.BarrierStorage != 0 {
+		semantics |= spvenums.MemorySemanticsUniformMemory
 	}
-	if stmt.Flags&ir.BarrierWorkGroup != 0 {
-		semantics |= MemorySemanticsWorkgroupMemory
+	if flags&ir.BarrierWorkGroup != 0 {
+		semantics |= spvenums.MemorySemanticsWorkgroupMemory
 	}
-	if stmt.Flags&ir.BarrierSubGroup != 0 {
-		semantics |= MemorySemanticsSubgroupMemory
+	if flags&ir.BarrierSubGroup != 0 {
+		// Subgroup scope needs the subgroup capabilities of SPIR-V 1.3
+		// (VUID-StandaloneSpirv-SubgroupVoteKHR-07951 at 1.0), as every
+		// other subgroup operation.
+		e.backend.requireVersion(Version1_3, "a subgroup barrier")
+		// The memory a subgroup can share, as glslang compiles GLSL
+		// subgroupBarrier / subgroupMemoryBarrier (less AtomicCounterMemory,
+		// which WGSL and Vulkan lack). Rust's SubgroupMemory alone is no
+		// Vulkan storage class, so a non-relaxed order with it is invalid
+		// (VUID-StandaloneSpirv-MemorySemantics-10870).
+		semantics |= spvenums.MemorySemanticsUniformMemory | spvenums.MemorySemanticsWorkgroupMemory | spvenums.MemorySemanticsImageMemory
 	}
-	if stmt.Flags&ir.BarrierTexture != 0 {
-		semantics |= MemorySemanticsImageMemory
-	}
-
-	// Execution scope: Subgroup if SUB_GROUP, else Workgroup.
-	// Matches Rust naga writer.rs:1840-1844.
-	var execScope uint32
-	if stmt.Flags&ir.BarrierSubGroup != 0 {
-		execScope = ScopeSubgroup
-	} else {
-		execScope = ScopeWorkgroup
+	if flags&ir.BarrierTexture != 0 {
+		semantics |= spvenums.MemorySemanticsImageMemory
 	}
 
-	execScopeID := e.backend.builder.AddConstant(u32TypeID, execScope)
-	memScopeID := e.backend.builder.AddConstant(u32TypeID, memoryScope)
-	semanticsID := e.backend.builder.AddConstant(u32TypeID, semantics)
-
-	// OpControlBarrier Execution Memory Semantics
 	builder := e.newIB()
-	builder.AddWord(execScopeID)
-	builder.AddWord(memScopeID)
-	builder.AddWord(semanticsID)
-	e.backend.builder.funcAppend(builder.Build(OpControlBarrier))
-
+	if control {
+		// Execution scope: Subgroup if SUB_GROUP, else Workgroup.
+		execScope := spvenums.ScopeWorkgroup
+		if flags&ir.BarrierSubGroup != 0 {
+			execScope = spvenums.ScopeSubgroup
+		}
+		builder.AddWord(e.backend.builder.AddConstant(u32TypeID, uint32(execScope)))
+	}
+	// Constants in Rust's order: execution scope, memory scope, semantics.
+	builder.AddWord(e.backend.builder.AddConstant(u32TypeID, uint32(memoryScope)))
+	builder.AddWord(e.backend.builder.AddConstant(u32TypeID, uint32(semantics)))
+	if control {
+		e.backend.builder.funcAppend(builder.Build(spvenums.OpControlBarrier))
+	} else {
+		e.backend.builder.funcAppend(builder.Build(spvenums.OpMemoryBarrier))
+	}
 	return nil
 }
 
@@ -8861,10 +9703,10 @@ func (e *ExpressionEmitter) emitBarrier(stmt ir.StmtBarrier) error {
 // barrier -> load -> barrier. Matches Rust naga block.rs:3614.
 func (e *ExpressionEmitter) emitWorkGroupUniformLoad(stmt ir.StmtWorkGroupUniformLoad) error {
 	// Emit workgroup barrier before load
-	_ = e.emitBarrier(ir.StmtBarrier{Flags: ir.BarrierWorkGroup})
+	_ = e.emitBarrier(ir.BarrierWorkGroup, true)
 
 	// Resolve the result type from the result expression
-	resultType, err := ir.ResolveExpressionType(e.backend.module, e.function, stmt.Result)
+	resultType, err := e.backend.exprType(e.function, stmt.Result)
 	if err != nil {
 		return fmt.Errorf("workgroup uniform load: cannot resolve result type: %w", err)
 	}
@@ -8873,19 +9715,112 @@ func (e *ExpressionEmitter) emitWorkGroupUniformLoad(stmt ir.StmtWorkGroupUnifor
 		return err
 	}
 
-	// Load from the pointer (need raw pointer, not loaded value)
-	pointerID, err := e.emitPointerExpression(stmt.Pointer)
+	// Load from the pointer, bounds-checked (Rust routes this statement
+	// through write_checked_load); workgroupUniformLoad of an atomic<T> is an
+	// atomic load.
+	pointer, err := e.writePointerAccess(stmt.Pointer)
 	if err != nil {
 		return fmt.Errorf("workgroup uniform load: cannot emit pointer: %w", err)
 	}
-	loadID := e.backend.builder.AddLoad(resultTypeID, pointerID)
+	space, isAtomic, err := e.atomicPointerSpace(stmt.Pointer)
+	if err != nil {
+		return err
+	}
+	loadID, err := e.withAccess(pointer, resultTypeID, func(ptr uint32) (uint32, error) {
+		if isAtomic {
+			return e.emitAtomicLoadInstruction(resultTypeID, ptr, space)
+		}
+		return e.backend.builder.AddLoad(resultTypeID, ptr), nil
+	})
+	if err != nil {
+		return err
+	}
 
 	// Cache the result
 	e.exprIDs[stmt.Result] = loadID
 
 	// Emit workgroup barrier after load
-	_ = e.emitBarrier(ir.StmtBarrier{Flags: ir.BarrierWorkGroup})
+	_ = e.emitBarrier(ir.BarrierWorkGroup, true)
 
+	return nil
+}
+
+// atomicPointerSpace reports whether pointer is a pointer to atomic<T>, and
+// its address space. Rust naga emits OpAtomicLoad / OpAtomicStore for
+// Expression::Load / Statement::Store exactly when the pointer's type is
+// Pointer { base: Atomic, space } (back/spv/block.rs write_checked_load and
+// Statement::Store).
+func (e *ExpressionEmitter) atomicPointerSpace(pointer ir.ExpressionHandle) (ir.AddressSpace, bool, error) {
+	res, err := e.backend.exprType(e.function, pointer)
+	if err != nil {
+		return 0, false, fmt.Errorf("pointer type: %w", err)
+	}
+	inner := res.Value
+	if res.Handle != nil {
+		inner = e.backend.module.Types[*res.Handle].Inner
+	}
+	pt, ok := inner.(ir.PointerType)
+	if !ok || int(pt.Base) >= len(e.backend.module.Types) {
+		return 0, false, nil
+	}
+	if _, ok := e.backend.module.Types[pt.Base].Inner.(ir.AtomicType); !ok {
+		return 0, false, nil
+	}
+	return pt.Space, true, nil
+}
+
+// atomicScopeAndSemantics returns the Scope and Memory Semantics operands of an
+// atomic access in space, as Rust naga's AddressSpace::to_spirv_semantics_and_scope
+// (back/spv/helpers.rs): relaxed semantics (WGSL atomics are relaxed); Device
+// scope for storage/uniform/handle, Workgroup for workgroup, Invocation
+// otherwise. The scope is an i32 constant (Writer::get_scope_constant), the
+// semantics a u32 constant (get_index_constant).
+func (b *Backend) atomicScopeAndSemantics(space ir.AddressSpace) (scopeID, semanticsID uint32, err error) {
+	scope := spvenums.ScopeInvocation
+	switch space {
+	case ir.SpaceStorage, ir.SpaceUniform, ir.SpaceHandle:
+		scope = spvenums.ScopeDevice
+	case ir.SpaceWorkGroup:
+		scope = spvenums.ScopeWorkgroup
+	}
+	if scopeID, err = b.emitI32Constant(int32(scope)); err != nil {
+		return 0, 0, err
+	}
+	if semanticsID, err = b.emitU32Constant(uint32(spvenums.MemorySemanticsNone)); err != nil {
+		return 0, 0, err
+	}
+	return scopeID, semanticsID, nil
+}
+
+// emitAtomicLoadInstruction emits OpAtomicLoad ResultType Result Pointer Scope Semantics.
+func (e *ExpressionEmitter) emitAtomicLoadInstruction(resultTypeID, pointerID uint32, space ir.AddressSpace) (uint32, error) {
+	scopeID, semanticsID, err := e.backend.atomicScopeAndSemantics(space)
+	if err != nil {
+		return 0, err
+	}
+	resultID := e.backend.builder.AllocID()
+	builder := e.newIB()
+	builder.AddWord(resultTypeID)
+	builder.AddWord(resultID)
+	builder.AddWord(pointerID)
+	builder.AddWord(scopeID)
+	builder.AddWord(semanticsID)
+	e.backend.builder.funcAppend(builder.Build(spvenums.OpAtomicLoad))
+	return resultID, nil
+}
+
+// emitAtomicStoreInstruction emits OpAtomicStore Pointer Scope Semantics Value.
+func (e *ExpressionEmitter) emitAtomicStoreInstruction(pointerID, valueID uint32, space ir.AddressSpace) error {
+	scopeID, semanticsID, err := e.backend.atomicScopeAndSemantics(space)
+	if err != nil {
+		return err
+	}
+	builder := e.newIB()
+	builder.AddWord(pointerID)
+	builder.AddWord(scopeID)
+	builder.AddWord(semanticsID)
+	builder.AddWord(valueID)
+	e.backend.builder.funcAppend(builder.Build(spvenums.OpAtomicStore))
 	return nil
 }
 
@@ -8894,7 +9829,7 @@ func (e *ExpressionEmitter) emitWorkGroupUniformLoad(stmt ir.StmtWorkGroupUnifor
 func (e *ExpressionEmitter) resolveAtomicScalar(pointer ir.ExpressionHandle) ir.ScalarType {
 	defaultScalar := ir.ScalarType{Kind: ir.ScalarUint, Width: 4}
 
-	pointerType, err := ir.ResolveExpressionType(e.backend.module, e.function, pointer)
+	pointerType, err := e.backend.exprType(e.function, pointer)
 	if err != nil {
 		return defaultScalar
 	}
@@ -8907,7 +9842,7 @@ func (e *ExpressionEmitter) resolveAtomicScalar(pointer ir.ExpressionHandle) ir.
 		inner = pointerType.Value
 	}
 
-	// ResolveExpressionType may return the atomic type directly (e.g., for
+	// The typifier may return the atomic type directly (e.g., for
 	// struct field access like tiles[i].backdrop) or wrapped in a PointerType.
 	if atomicType, ok := inner.(ir.AtomicType); ok {
 		return atomicType.Scalar
@@ -8932,36 +9867,38 @@ func (e *ExpressionEmitter) resolveAtomicScalarKind(pointer ir.ExpressionHandle)
 	return e.resolveAtomicScalar(pointer).Kind
 }
 
-// atomicOpcode returns the SPIR-V opcode for an atomic function.
-// Returns 0 if the function is AtomicExchange with a compare value (handled separately).
-func atomicOpcode(fun ir.AtomicFunction, scalarKind ir.ScalarKind) (OpCode, bool) {
+// atomicOpcode returns the SPIR-V opcode for an atomic function. AtomicExchange
+// with a compare operand returns OpAtomicExchange here: the compare form is
+// OpAtomicCompareExchange, which the callers (emitAtomic, emitImageAtomic)
+// build themselves before asking for an opcode.
+func atomicOpcode(fun ir.AtomicFunction, scalarKind ir.ScalarKind) (spvenums.Op, bool) {
 	switch fun.(type) {
 	case ir.AtomicAdd:
 		if scalarKind == ir.ScalarFloat {
-			return OpAtomicFAddEXT, true
+			return spvenums.OpAtomicFAddEXT, true
 		}
-		return OpAtomicIAdd, true
+		return spvenums.OpAtomicIAdd, true
 	case ir.AtomicSubtract:
 		// Float subtract uses FNegate + AtomicFAddEXT (handled in emitAtomic).
-		return OpAtomicISub, true
+		return spvenums.OpAtomicISub, true
 	case ir.AtomicAnd:
-		return OpAtomicAnd, true
+		return spvenums.OpAtomicAnd, true
 	case ir.AtomicInclusiveOr:
-		return OpAtomicOr, true
+		return spvenums.OpAtomicOr, true
 	case ir.AtomicExclusiveOr:
-		return OpAtomicXor, true
+		return spvenums.OpAtomicXor, true
 	case ir.AtomicMin:
 		if scalarKind == ir.ScalarSint {
-			return OpAtomicSMin, true
+			return spvenums.OpAtomicSMin, true
 		}
-		return OpAtomicUMin, true
+		return spvenums.OpAtomicUMin, true
 	case ir.AtomicMax:
 		if scalarKind == ir.ScalarSint {
-			return OpAtomicSMax, true
+			return spvenums.OpAtomicSMax, true
 		}
-		return OpAtomicUMax, true
+		return spvenums.OpAtomicUMax, true
 	case ir.AtomicExchange:
-		return OpAtomicExchange, true
+		return spvenums.OpAtomicExchange, true
 	default:
 		return 0, false
 	}
@@ -8969,8 +9906,9 @@ func atomicOpcode(fun ir.AtomicFunction, scalarKind ir.ScalarKind) (OpCode, bool
 
 // emitAtomic emits an atomic operation statement.
 func (e *ExpressionEmitter) emitAtomic(stmt ir.StmtAtomic) error {
-	// Atomic ops need a POINTER, not a loaded value.
-	pointerID, err := e.emitPointerExpression(stmt.Pointer)
+	// Atomic ops need a POINTER, not a loaded value; bounds-checked like a
+	// load or store.
+	pointer, err := e.writePointerAccess(stmt.Pointer)
 	if err != nil {
 		return err
 	}
@@ -8983,100 +9921,75 @@ func (e *ExpressionEmitter) emitAtomic(stmt ir.StmtAtomic) error {
 		return err
 	}
 
-	// Scope and memory semantics constants
-	_atomicTypeID1, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
+	// Scope and semantics follow the pointer's address space, as for every
+	// atomic in Rust's Statement::Atomic.
+	space, isAtomic, err := e.atomicPointerSpace(stmt.Pointer)
 	if err != nil {
 		return err
 	}
-	scopeID := e.backend.builder.AddConstant(
-		_atomicTypeID1,
-		ScopeDevice,
-	)
-	_atomicTypeID2, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
+	if !isAtomic {
+		return fmt.Errorf("atomic statement: pointer expression %d is not a pointer to atomic<T>", stmt.Pointer)
+	}
+	scopeID, semanticsID, err := e.backend.atomicScopeAndSemantics(space)
 	if err != nil {
 		return err
 	}
-	semanticsID := e.backend.builder.AddConstant(
-		_atomicTypeID2,
-		MemorySemanticsAcquireRelease|MemorySemanticsUniformMemory,
-	)
 
-	// Handle AtomicLoad: OpAtomicLoad ResultType Result Pointer Scope Semantics (no value)
-	// SPIR-V requires Acquire semantics (not AcquireRelease) for loads.
-	if _, ok := stmt.Fun.(ir.AtomicLoad); ok {
-		_atomicTypeID3, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
-		if err != nil {
+	exchange, isCompareExchange := stmt.Fun.(ir.AtomicExchange)
+	isCompareExchange = isCompareExchange && exchange.Compare != nil
+	var opcode spvenums.Op
+	if !isCompareExchange {
+		var ok bool
+		if opcode, ok = atomicOpcode(stmt.Fun, scalarKind); !ok {
+			return unsupported.Errorf("unsupported atomic function: %T", stmt.Fun)
+		}
+	}
+
+	// The operands are computed before a ReadZeroSkipWrite selection, so
+	// that they dominate their other uses.
+	var valueID, compareID uint32
+	if valueID, err = e.emitExpression(stmt.Value); err != nil {
+		return err
+	}
+	if isCompareExchange {
+		if compareID, err = e.emitExpression(*exchange.Compare); err != nil {
 			return err
 		}
-		acquireSemID := e.backend.builder.AddConstant(
-			_atomicTypeID3,
-			MemorySemanticsAcquire|MemorySemanticsUniformMemory,
-		)
-		resultID := e.backend.builder.AllocID()
-		builder := e.newIB()
-		builder.AddWord(resultTypeID)
-		builder.AddWord(resultID)
-		builder.AddWord(pointerID)
-		builder.AddWord(scopeID)
-		builder.AddWord(acquireSemID)
-		e.backend.builder.funcAppend(builder.Build(OpAtomicLoad))
-		if stmt.Result != nil {
-			e.exprIDs[*stmt.Result] = resultID
-			if err := e.processDeferredStores(*stmt.Result, resultID); err != nil {
+	}
+
+	// Under ReadZeroSkipWrite an out-of-bounds atomic does nothing and its
+	// result is zero, like an out-of-bounds load (Rust naga reports
+	// "Atomics out-of-bounds handling" as not implemented).
+	var mergeType uint32
+	if stmt.Result != nil {
+		mergeType = resultTypeID
+		if isCompareExchange {
+			if mergeType, err = e.atomicResultType(*stmt.Result); err != nil {
 				return err
 			}
 		}
-		return nil
 	}
-
-	// All remaining atomic ops need a value operand
-	valueID, err := e.emitExpression(stmt.Value)
+	resultID, err := e.withAccess(pointer, mergeType, func(pointerID uint32) (uint32, error) {
+		if isCompareExchange {
+			return e.emitAtomicCompareExchange(stmt, pointerID, valueID, compareID, resultTypeID, scopeID, semanticsID)
+		}
+		// OpAtomic* ResultType Result Pointer Scope Semantics Value
+		id := e.backend.builder.AllocID()
+		builder := e.newIB()
+		builder.AddWord(resultTypeID)
+		builder.AddWord(id)
+		builder.AddWord(pointerID)
+		builder.AddWord(scopeID)
+		builder.AddWord(semanticsID)
+		builder.AddWord(valueID)
+		e.backend.builder.funcAppend(builder.Build(opcode))
+		return id, nil
+	})
 	if err != nil {
 		return err
 	}
 
-	// Handle compare-exchange separately
-	if exchange, ok := stmt.Fun.(ir.AtomicExchange); ok && exchange.Compare != nil {
-		return e.emitAtomicCompareExchange(stmt, pointerID, valueID, resultTypeID, scopeID, semanticsID, *exchange.Compare)
-	}
-
-	// Handle AtomicStore: OpAtomicStore Pointer Scope Semantics Value (no result)
-	// SPIR-V requires Release semantics (not AcquireRelease) for stores.
-	if _, ok := stmt.Fun.(ir.AtomicStore); ok {
-		_atomicTypeID4, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
-		if err != nil {
-			return err
-		}
-		releaseSemID := e.backend.builder.AddConstant(
-			_atomicTypeID4,
-			MemorySemanticsRelease|MemorySemanticsUniformMemory,
-		)
-		builder := e.newIB()
-		builder.AddWord(pointerID)
-		builder.AddWord(scopeID)
-		builder.AddWord(releaseSemID)
-		builder.AddWord(valueID)
-		e.backend.builder.funcAppend(builder.Build(OpAtomicStore))
-		return nil
-	}
-
-	opcode, ok := atomicOpcode(stmt.Fun, scalarKind)
-	if !ok {
-		return fmt.Errorf("unsupported atomic function: %T", stmt.Fun)
-	}
-
-	// Emit the atomic operation: OpAtomic* ResultType Result Pointer Scope Semantics Value
-	resultID := e.backend.builder.AllocID()
-	builder := e.newIB()
-	builder.AddWord(resultTypeID)
-	builder.AddWord(resultID)
-	builder.AddWord(pointerID)
-	builder.AddWord(scopeID)
-	builder.AddWord(semanticsID)
-	builder.AddWord(valueID)
-	e.backend.builder.funcAppend(builder.Build(opcode))
-
-	if stmt.Result != nil {
+	if stmt.Result != nil && resultID != 0 {
 		e.exprIDs[*stmt.Result] = resultID
 		if err := e.processDeferredStores(*stmt.Result, resultID); err != nil {
 			return err
@@ -9085,21 +9998,26 @@ func (e *ExpressionEmitter) emitAtomic(stmt ir.StmtAtomic) error {
 	return nil
 }
 
-// emitAtomicCompareExchange emits an atomic compare-exchange operation.
-// SPIR-V OpAtomicCompareExchange returns a scalar (the old value), not a struct.
-// WGSL wraps the result in a struct {old_value: T, exchanged: bool}.
-// We emit: OpAtomicCompareExchange (scalar), OpIEqual (bool), OpCompositeConstruct (struct).
-// This matches Rust naga's approach in back/spv/block.rs.
+// atomicResultType returns the type of a compare-exchange result: the
+// {old_value, exchanged} struct.
+func (e *ExpressionEmitter) atomicResultType(result ir.ExpressionHandle) (uint32, error) {
+	atomicResult, ok := e.function.Expressions[result].Kind.(ir.ExprAtomicResult)
+	if !ok {
+		return 0, fmt.Errorf("atomic compare-exchange result expression is not ExprAtomicResult")
+	}
+	return e.backend.emitType(atomicResult.Ty)
+}
+
+// emitAtomicCompareExchange emits an atomic compare-exchange operation and
+// returns the {old_value, exchanged} result (0 when the statement has no
+// result). SPIR-V OpAtomicCompareExchange returns a scalar (the old value);
+// WGSL wraps it in a struct. We emit OpAtomicCompareExchange (scalar),
+// OpIEqual (bool) and OpCompositeConstruct (struct), as Rust naga's
+// back/spv/block.rs.
 func (e *ExpressionEmitter) emitAtomicCompareExchange(
 	stmt ir.StmtAtomic,
-	pointerID, valueID, scalarTypeID, scopeID, semanticsID uint32,
-	compare ir.ExpressionHandle,
-) error {
-	compareID, err := e.emitExpression(compare)
-	if err != nil {
-		return err
-	}
-
+	pointerID, valueID, compareID, scalarTypeID, scopeID, semanticsID uint32,
+) (uint32, error) {
 	// 1. OpAtomicCompareExchange returns the OLD scalar value
 	casResultID := e.backend.builder.AllocID()
 	builder := e.newIB()
@@ -9107,27 +10025,18 @@ func (e *ExpressionEmitter) emitAtomicCompareExchange(
 	builder.AddWord(casResultID)
 	builder.AddWord(pointerID)
 	builder.AddWord(scopeID)
-	builder.AddWord(semanticsID) // MemSemEqual
-	// MemSemUnequal: SPIR-V spec (VUID-10875) forbids Release/AcquireRelease
-	// for the "unequal" operand. Use Acquire instead (satisfies VUID-10871 which
-	// requires non-relaxed order when storage class semantics bits are set).
-	_atomicTypeID5, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
-	if err != nil {
-		return err
-	}
-	unequalSemID := e.backend.builder.AddConstant(
-		_atomicTypeID5,
-		MemorySemanticsAcquire|MemorySemanticsUniformMemory,
-	)
-	builder.AddWord(unequalSemID) // MemSemUnequal (Acquire, not AcquireRelease)
+	// Relaxed for both outcomes, as in Rust: with no ordering bits set, the
+	// Release/AcquireRelease restriction on the unequal operand cannot apply.
+	builder.AddWord(semanticsID) // Equal
+	builder.AddWord(semanticsID) // Unequal
 	builder.AddWord(valueID)
 	builder.AddWord(compareID)
-	e.backend.builder.funcAppend(builder.Build(OpAtomicCompareExch))
+	e.backend.builder.funcAppend(builder.Build(spvenums.OpAtomicCompareExchange))
 
 	// 2. OpIEqual: exchanged = (old_value == compare)
 	boolTypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarBool, Width: 1})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	equalityResultID := e.backend.builder.AllocID()
 	eqBuilder := e.newIB()
@@ -9135,34 +10044,24 @@ func (e *ExpressionEmitter) emitAtomicCompareExchange(
 	eqBuilder.AddWord(equalityResultID)
 	eqBuilder.AddWord(casResultID)
 	eqBuilder.AddWord(compareID)
-	e.backend.builder.funcAppend(eqBuilder.Build(OpIEqual))
+	e.backend.builder.funcAppend(eqBuilder.Build(spvenums.OpIEqual))
 
 	// 3. OpCompositeConstruct: build the result struct {old_value, exchanged}
-	if stmt.Result != nil {
-		resultExpr := e.function.Expressions[*stmt.Result]
-		atomicResult, ok := resultExpr.Kind.(ir.ExprAtomicResult)
-		if !ok {
-			return fmt.Errorf("atomic compare-exchange result expression is not ExprAtomicResult")
-		}
-		structTypeID, err := e.backend.emitType(atomicResult.Ty)
-		if err != nil {
-			return fmt.Errorf("failed to emit atomic result struct type: %w", err)
-		}
-
-		compositeID := e.backend.builder.AllocID()
-		ccBuilder := e.newIB()
-		ccBuilder.AddWord(structTypeID)
-		ccBuilder.AddWord(compositeID)
-		ccBuilder.AddWord(casResultID)
-		ccBuilder.AddWord(equalityResultID)
-		e.backend.builder.funcAppend(ccBuilder.Build(OpCompositeConstruct))
-
-		e.exprIDs[*stmt.Result] = compositeID
-		if err := e.processDeferredStores(*stmt.Result, compositeID); err != nil {
-			return err
-		}
+	if stmt.Result == nil {
+		return 0, nil
 	}
-	return nil
+	structTypeID, err := e.atomicResultType(*stmt.Result)
+	if err != nil {
+		return 0, fmt.Errorf("failed to emit atomic result struct type: %w", err)
+	}
+	compositeID := e.backend.builder.AllocID()
+	ccBuilder := e.newIB()
+	ccBuilder.AddWord(structTypeID)
+	ccBuilder.AddWord(compositeID)
+	ccBuilder.AddWord(casResultID)
+	ccBuilder.AddWord(equalityResultID)
+	e.backend.builder.funcAppend(ccBuilder.Build(spvenums.OpCompositeConstruct))
+	return compositeID, nil
 }
 
 // appendArrayIndex converts an integer array index to float and appends it to the coordinate vector.
@@ -9173,7 +10072,7 @@ func (e *ExpressionEmitter) appendArrayIndex(coordID uint32, arrayIndexExpr, coo
 		return 0, err
 	}
 	// Convert array index to float if it's integer
-	arrayIndexType, _ := ir.ResolveExpressionType(e.backend.module, e.function, arrayIndexExpr)
+	arrayIndexType, _ := e.backend.exprType(e.function, arrayIndexExpr)
 	indexInner := typeResolutionInner(e.backend.module, arrayIndexType)
 	if scalar, ok := indexInner.(ir.ScalarType); ok && scalar.Kind != ir.ScalarFloat {
 		floatTypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 4})
@@ -9185,15 +10084,15 @@ func (e *ExpressionEmitter) appendArrayIndex(coordID uint32, arrayIndexExpr, coo
 		cb.AddWord(floatTypeID)
 		cb.AddWord(convertedID)
 		cb.AddWord(arrayIndexID)
-		opcode := OpConvertSToF
+		opcode := spvenums.OpConvertSToF
 		if scalar.Kind == ir.ScalarUint {
-			opcode = OpConvertUToF
+			opcode = spvenums.OpConvertUToF
 		}
 		e.backend.builder.funcAppend(cb.Build(opcode))
 		arrayIndexID = convertedID
 	}
 	// Extend coordinate vector: e.g. vec2(x,y) + arrayIndex → vec3(x,y,arrayIndex)
-	coordType, _ := ir.ResolveExpressionType(e.backend.module, e.function, coordExpr)
+	coordType, _ := e.backend.exprType(e.function, coordExpr)
 	coordInner := typeResolutionInner(e.backend.module, coordType)
 	if coordVec, ok := coordInner.(ir.VectorType); ok {
 		floatScalarID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarFloat, Width: 4})
@@ -9207,7 +10106,7 @@ func (e *ExpressionEmitter) appendArrayIndex(coordID uint32, arrayIndexExpr, coo
 		eb.AddWord(extCoordID)
 		eb.AddWord(coordID)
 		eb.AddWord(arrayIndexID)
-		e.backend.builder.funcAppend(eb.Build(OpCompositeConstruct))
+		e.backend.builder.funcAppend(eb.Build(spvenums.OpCompositeConstruct))
 		return extCoordID, nil
 	}
 	return coordID, nil
@@ -9238,7 +10137,7 @@ func (e *ExpressionEmitter) emitImageStore(store ir.StmtImageStore) error {
 	builder.AddWord(imageID)
 	builder.AddWord(coords.valueID)
 	builder.AddWord(valueID)
-	e.backend.builder.funcAppend(builder.Build(OpImageWrite))
+	e.backend.builder.funcAppend(builder.Build(spvenums.OpImageWrite))
 
 	return nil
 }
@@ -9273,11 +10172,11 @@ func (e *ExpressionEmitter) emitImageAtomic(stmt ir.StmtImageAtomic) error {
 
 	// For 64-bit image atomics, require Int64Atomics capability.
 	if scalar.Width == 8 {
-		e.backend.addCapability(CapabilityInt64Atomics)
+		e.backend.addCapability(spvenums.CapabilityInt64Atomics)
 	}
 
 	// Build pointer type: OpTypePointer Image <scalar>
-	pointerTypeID := e.backend.emitPointerType(StorageClassImage, scalarTypeID)
+	pointerTypeID := e.backend.emitPointerType(spvenums.StorageClassImage, scalarTypeID)
 
 	// Build combined coordinates (integer coords with optional array index).
 	coords, err := e.emitImageCoordinates(stmt.Coordinate, stmt.ArrayIndex)
@@ -9300,12 +10199,12 @@ func (e *ExpressionEmitter) emitImageAtomic(stmt ir.StmtImageAtomic) error {
 		ib.AddWord(imageVarID)
 		ib.AddWord(coords.valueID)
 		ib.AddWord(sampleID)
-		e.backend.builder.funcAppend(ib.Build(OpImageTexelPointer))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpImageTexelPointer))
 	}
 
 	// Scope and memory semantics for Handle address space:
 	// Rust naga uses (MemorySemantics::empty(), Scope::Device) for Handle space.
-	scopeID, err := e.backend.emitI32Constant(int32(ScopeDevice))
+	scopeID, err := e.backend.emitI32Constant(int32(spvenums.ScopeDevice))
 	if err != nil {
 		return err
 	}
@@ -9321,9 +10220,14 @@ func (e *ExpressionEmitter) emitImageAtomic(stmt ir.StmtImageAtomic) error {
 	}
 
 	// Determine the atomic opcode.
-	opcode, ok := atomicOpcode(stmt.Fun, scalar.Kind)
-	if !ok {
-		return fmt.Errorf("image atomic: unsupported atomic function: %T", stmt.Fun)
+	exchange, isCompareExchange := stmt.Fun.(ir.AtomicExchange)
+	isCompareExchange = isCompareExchange && exchange.Compare != nil
+	var opcode spvenums.Op
+	if !isCompareExchange {
+		var ok bool
+		if opcode, ok = atomicOpcode(stmt.Fun, scalar.Kind); !ok {
+			return unsupported.Errorf("image atomic: unsupported atomic function: %T", stmt.Fun)
+		}
 	}
 
 	// Emit the atomic operation: OpAtomic* ResultType Result Pointer Scope Semantics Value
@@ -9334,9 +10238,24 @@ func (e *ExpressionEmitter) emitImageAtomic(stmt ir.StmtImageAtomic) error {
 		ib.AddWord(resultID)
 		ib.AddWord(pointerID)
 		ib.AddWord(scopeID)
-		ib.AddWord(semanticsID)
-		ib.AddWord(valueID)
-		e.backend.builder.funcAppend(ib.Build(opcode))
+		if isCompareExchange {
+			// OpAtomicCompareExchange ResultType Result Pointer Scope
+			// Semantics(Equal) Semantics(Unequal) Value Comparator. The texel
+			// is exchanged only where it already holds the comparator.
+			compareID, cerr := e.emitExpression(*exchange.Compare)
+			if cerr != nil {
+				return fmt.Errorf("image atomic comparator: %w", cerr)
+			}
+			ib.AddWord(semanticsID) // Equal
+			ib.AddWord(semanticsID) // Unequal
+			ib.AddWord(valueID)
+			ib.AddWord(compareID)
+			e.backend.builder.funcAppend(ib.Build(spvenums.OpAtomicCompareExchange))
+		} else {
+			ib.AddWord(semanticsID)
+			ib.AddWord(valueID)
+			e.backend.builder.funcAppend(ib.Build(opcode))
+		}
 	}
 
 	// Image atomic results are unused (void statement), so we don't cache the result.
@@ -9377,9 +10296,20 @@ func (b *Backend) emitU32Constant(val uint32) (uint32, error) {
 // variable for an OpFunctionCall. After the call, we must write-back from the
 // temp to the original location (copy-out).
 type spilledPointerArg struct {
-	tempVarID     uint32 // OpVariable in Function storage
-	originalPtrID uint32 // original OpAccessChain result (or similar)
-	pointeeTypeID uint32 // the pointee type (for OpLoad)
+	tempVarID                          uint32 // OpVariable in Function storage
+	originalPtrID                      uint32 // original OpAccessChain result (or similar)
+	pointeeTypeID                      uint32 // the pointee type of the temporary (for OpLoad)
+	pointee                            ir.TypeHandle
+	tempLayoutFree, originalLayoutFree bool
+}
+
+// relayout converts value, of IR type h, from the layout of memory that is
+// layout-free or not (fromLayoutFree) to the other's (toLayoutFree).
+func (b *Backend) relayout(h ir.TypeHandle, value uint32, fromLayoutFree, toLayoutFree bool) (uint32, error) {
+	if fromLayoutFree == toLayoutFree || !b.typeNeedsLayoutDecoration(h) {
+		return value, nil
+	}
+	return b.copyLayout(h, value, !toLayoutFree)
 }
 
 // isMemoryObjectDeclaration returns true if the expression produces a SPIR-V
@@ -9454,30 +10384,48 @@ func (e *ExpressionEmitter) emitCall(call ir.StmtCall) error {
 			// If not (e.g. OpAccessChain from array indexing), we must spill
 			// to a temporary variable per the SPIR-V spec.
 			if !e.isMemoryObjectDeclaration(arg) {
-				// Get the pointee type ID
-				pointeeTypeID, typeErr := e.backend.emitType(ptrType.Base)
+				// The pointee types of the temporary and of the original,
+				// each laid out as its storage class takes it (layoutFree).
+				tempLF := e.backend.layoutFree(spvenums.StorageClassFunction)
+				origSC, scErr := addressSpaceToStorageClass(ptrType.Space)
+				if scErr != nil {
+					return scErr
+				}
+				origLF := e.backend.layoutFree(origSC)
+				pointeeTypeID, typeErr := e.backend.layoutTypeID(ptrType.Base, !tempLF)
+				if typeErr != nil {
+					return fmt.Errorf("call spill pointee type: %w", typeErr)
+				}
+				origTypeID, typeErr := e.backend.layoutTypeID(ptrType.Base, !origLF)
 				if typeErr != nil {
 					return fmt.Errorf("call spill pointee type: %w", typeErr)
 				}
 
 				// Create a Function-scope temporary variable
-				ptrTypeID := e.backend.emitPointerType(StorageClassFunction, pointeeTypeID)
+				ptrTypeID := e.backend.emitPointerType(spvenums.StorageClassFunction, pointeeTypeID)
 				tempVarID := e.backend.builder.AllocID()
 				ib := e.newIB()
 				ib.AddWord(ptrTypeID)
 				ib.AddWord(tempVarID)
-				ib.AddWord(uint32(StorageClassFunction))
-				e.funcBuilder.Variables = append(e.funcBuilder.Variables, ib.Build(OpVariable))
+				ib.AddWord(uint32(spvenums.StorageClassFunction))
+				e.funcBuilder.Variables = append(e.funcBuilder.Variables, ib.Build(spvenums.OpVariable))
 
 				// Copy-in: OpLoad from original, OpStore to temp
-				loadedValue := e.backend.builder.AddLoad(pointeeTypeID, argID)
+				loadedValue, relayoutErr := e.backend.relayout(ptrType.Base,
+					e.backend.builder.AddLoad(origTypeID, argID), origLF, tempLF)
+				if relayoutErr != nil {
+					return relayoutErr
+				}
 				e.backend.builder.AddStore(tempVarID, loadedValue)
 
 				// Track for write-back after the call
 				spills = append(spills, spilledPointerArg{
-					tempVarID:     tempVarID,
-					originalPtrID: argID,
-					pointeeTypeID: pointeeTypeID,
+					tempVarID:          tempVarID,
+					originalPtrID:      argID,
+					pointeeTypeID:      pointeeTypeID,
+					pointee:            ptrType.Base,
+					tempLayoutFree:     tempLF,
+					originalLayoutFree: origLF,
 				})
 
 				// Use temp variable as the argument
@@ -9514,12 +10462,16 @@ func (e *ExpressionEmitter) emitCall(call ir.StmtCall) error {
 	for _, argID := range argIDs {
 		builder.AddWord(argID)
 	}
-	e.backend.builder.funcAppend(builder.Build(OpFunctionCall))
+	e.backend.builder.funcAppend(builder.Build(spvenums.OpFunctionCall))
 
 	// Copy-out (write-back): for each spilled pointer argument, load from
 	// the temp variable and store back to the original location.
 	for _, spill := range spills {
-		wb := e.backend.builder.AddLoad(spill.pointeeTypeID, spill.tempVarID)
+		wb, err := e.backend.relayout(spill.pointee,
+			e.backend.builder.AddLoad(spill.pointeeTypeID, spill.tempVarID), spill.tempLayoutFree, spill.originalLayoutFree)
+		if err != nil {
+			return err
+		}
 		e.backend.builder.AddStore(spill.originalPtrID, wb)
 	}
 
@@ -9534,13 +10486,34 @@ func (e *ExpressionEmitter) emitCall(call ir.StmtCall) error {
 	return nil
 }
 
+// storeToLocal stores value, the value of expression h, to the local
+// variable ptr, converting it to the variable's layout-free type when locals
+// take one (layoutFree).
+func (e *ExpressionEmitter) storeToLocal(ptr uint32, h ir.ExpressionHandle, value uint32) error {
+	if e.backend.layoutFree(spvenums.StorageClassFunction) {
+		res, err := e.backend.exprType(e.function, h)
+		if err != nil {
+			return err
+		}
+		if t := res.Handle; t != nil && e.backend.typeNeedsLayoutDecoration(*t) {
+			if value, err = e.backend.copyLayout(*t, value, false); err != nil {
+				return err
+			}
+		}
+	}
+	e.backend.builder.AddStore(ptr, value)
+	return nil
+}
+
 // processDeferredStores handles deferred local variable stores after a call result
 // is available. Handles both direct (var x = func()) and complex (var x = func() - 0.5)
 // deferred stores.
 func (e *ExpressionEmitter) processDeferredStores(resultHandle ir.ExpressionHandle, resultID uint32) error {
 	// Direct: local var is initialized with this call result directly.
 	if varPtrID, ok := e.deferredCallStores[resultHandle]; ok {
-		e.backend.builder.AddStore(varPtrID, resultID)
+		if err := e.storeToLocal(varPtrID, resultHandle, resultID); err != nil {
+			return err
+		}
 		delete(e.deferredCallStores, resultHandle)
 	}
 
@@ -9554,7 +10527,9 @@ func (e *ExpressionEmitter) processDeferredStores(resultHandle ir.ExpressionHand
 		if err != nil {
 			return fmt.Errorf("deferred complex store: %w", err)
 		}
-		e.backend.builder.AddStore(s.varPtrID, initID)
+		if err := e.storeToLocal(s.varPtrID, s.initExpr, initID); err != nil {
+			return err
+		}
 	}
 	delete(e.deferredComplexStores, resultHandle)
 	return nil
@@ -9686,7 +10661,7 @@ func (e *ExpressionEmitter) emitArrayLength(expr ir.ExprArrayLength) (uint32, er
 		ib.AddWord(structID)
 		ib.AddWord(gvarID)
 		ib.AddWord(*bindingArrayIndexID)
-		e.backend.builder.funcAppend(ib.Build(OpAccessChain))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpAccessChain))
 	} else {
 		structID = gvarID
 	}
@@ -9702,7 +10677,7 @@ func (e *ExpressionEmitter) emitArrayLength(expr ir.ExprArrayLength) (uint32, er
 	ib.AddWord(resultID)
 	ib.AddWord(structID)
 	ib.AddWord(lastMemberIndex)
-	e.backend.builder.funcAppend(ib.Build(OpArrayLength))
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpArrayLength))
 
 	return resultID, nil
 }
@@ -9716,16 +10691,112 @@ func (e *ExpressionEmitter) emitSubgroupResultRef(handle ir.ExpressionHandle) (u
 	return 0, fmt.Errorf("subgroup result expression %d not yet computed", handle)
 }
 
+// emitSubgroupElect emits a SubgroupElect statement:
+// OpGroupNonUniformElect %bool %scope. No operand: the result is true for the
+// active invocation with the lowest subgroup invocation id. SPIR-V requires
+// Capability GroupNonUniform and version 1.3 (spirv.core.grammar.json, the
+// Khronos SPIR-V 1.6 grammar, opcode 333).
+func (e *ExpressionEmitter) emitSubgroupElect(stmt ir.StmtSubgroupElect) error {
+	e.backend.requireVersion(Version1_3, "a subgroup operation")
+	e.backend.addCapability(spvenums.CapabilityGroupNonUniform)
+	boolTypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarBool, Width: 1})
+	if err != nil {
+		return err
+	}
+	u32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
+	if err != nil {
+		return err
+	}
+	scopeID := e.backend.builder.AddConstant(u32TypeID, uint32(spvenums.ScopeSubgroup))
+
+	resultID := e.backend.builder.AllocID()
+	ib := e.newIB()
+	ib.AddWord(boolTypeID)
+	ib.AddWord(resultID)
+	ib.AddWord(scopeID)
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformElect))
+
+	e.exprIDs[stmt.Result] = resultID
+	return nil
+}
+
+// emitSubgroupBallotBit emits a SubgroupBallotBit statement: the ballot bit
+// operations of Capability GroupNonUniformBallot, SPIR-V 1.3 (opcodes
+// 340-344). The counts carry their group operation as an operand, as glslang
+// writes them; extract carries its index after the mask. Rust naga has no
+// ballot bit operations (card P2-IR-039, ADR-014 D3).
+func (e *ExpressionEmitter) emitSubgroupBallotBit(stmt ir.StmtSubgroupBallotBit) error {
+	e.backend.requireVersion(Version1_3, "a subgroup operation")
+	e.backend.addCapability(spvenums.CapabilityGroupNonUniformBallot)
+	u32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
+	if err != nil {
+		return err
+	}
+	scopeID := e.backend.builder.AddConstant(u32TypeID, uint32(spvenums.ScopeSubgroup))
+
+	maskID, err := e.emitExpression(stmt.Mask)
+	if err != nil {
+		return err
+	}
+	resultTypeID, err := e.resolveSubgroupTypeID(stmt.Result)
+	if err != nil {
+		return err
+	}
+
+	var opcode spvenums.Op
+	groupOp := spvenums.GroupOperationReduce
+	hasGroupOp := false
+	switch stmt.Op {
+	case ir.SubgroupInverseBallot:
+		opcode = spvenums.OpGroupNonUniformInverseBallot
+	case ir.SubgroupBallotBitExtract:
+		opcode = spvenums.OpGroupNonUniformBallotBitExtract
+	case ir.SubgroupBallotBitCount:
+		opcode, hasGroupOp = spvenums.OpGroupNonUniformBallotBitCount, true
+	case ir.SubgroupBallotBitInclusiveCount:
+		opcode, groupOp, hasGroupOp = spvenums.OpGroupNonUniformBallotBitCount, spvenums.GroupOperationInclusiveScan, true
+	case ir.SubgroupBallotBitExclusiveCount:
+		opcode, groupOp, hasGroupOp = spvenums.OpGroupNonUniformBallotBitCount, spvenums.GroupOperationExclusiveScan, true
+	case ir.SubgroupBallotFindLSB:
+		opcode = spvenums.OpGroupNonUniformBallotFindLSB
+	case ir.SubgroupBallotFindMSB:
+		opcode = spvenums.OpGroupNonUniformBallotFindMSB
+	default:
+		return unsupported.Errorf("a subgroup ballot bit operation %d: unknown operation", stmt.Op)
+	}
+
+	resultID := e.backend.builder.AllocID()
+	ib := e.newIB()
+	ib.AddWord(resultTypeID)
+	ib.AddWord(resultID)
+	ib.AddWord(scopeID)
+	if hasGroupOp {
+		ib.AddWord(uint32(groupOp))
+	}
+	ib.AddWord(maskID)
+	if stmt.Op == ir.SubgroupBallotBitExtract {
+		indexID, err := e.emitExpression(stmt.Index)
+		if err != nil {
+			return err
+		}
+		ib.AddWord(indexID)
+	}
+	e.backend.builder.funcAppend(ib.Build(opcode))
+
+	e.exprIDs[stmt.Result] = resultID
+	return nil
+}
+
 // emitSubgroupBallot emits a SubgroupBallot statement.
 func (e *ExpressionEmitter) emitSubgroupBallot(stmt ir.StmtSubgroupBallot) error {
-	e.backend.requireVersion(Version1_3)
-	e.backend.addCapability(CapabilityGroupNonUniformBallot)
+	e.backend.requireVersion(Version1_3, "a subgroup operation")
+	e.backend.addCapability(spvenums.CapabilityGroupNonUniformBallot)
 	u32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
 	if err != nil {
 		return err
 	}
 	vec4u32TypeID := e.backend.emitVectorType(u32TypeID, 4)
-	scopeID := e.backend.builder.AddConstant(u32TypeID, ScopeSubgroup)
+	scopeID := e.backend.builder.AddConstant(u32TypeID, uint32(spvenums.ScopeSubgroup))
 
 	var predicateID uint32
 	if stmt.Predicate != nil {
@@ -9744,7 +10815,7 @@ func (e *ExpressionEmitter) emitSubgroupBallot(stmt ir.StmtSubgroupBallot) error
 		trueIB := e.newIB()
 		trueIB.AddWord(boolTypeID)
 		trueIB.AddWord(predicateID)
-		e.backend.builder.types = append(e.backend.builder.types, trueIB.Build(OpConstantTrue))
+		e.backend.builder.types = append(e.backend.builder.types, trueIB.Build(spvenums.OpConstantTrue))
 	}
 
 	resultID := e.backend.builder.AllocID()
@@ -9753,7 +10824,7 @@ func (e *ExpressionEmitter) emitSubgroupBallot(stmt ir.StmtSubgroupBallot) error
 	ib.AddWord(resultID)
 	ib.AddWord(scopeID)
 	ib.AddWord(predicateID)
-	e.backend.builder.funcAppend(ib.Build(OpGroupNonUniformBallot))
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformBallot))
 
 	e.exprIDs[stmt.Result] = resultID
 	return nil
@@ -9761,12 +10832,12 @@ func (e *ExpressionEmitter) emitSubgroupBallot(stmt ir.StmtSubgroupBallot) error
 
 // emitSubgroupCollectiveOperation emits a SubgroupCollectiveOperation statement.
 func (e *ExpressionEmitter) emitSubgroupCollectiveOperation(stmt ir.StmtSubgroupCollectiveOperation) error {
-	e.backend.requireVersion(Version1_3)
+	e.backend.requireVersion(Version1_3, "a subgroup operation")
 	u32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
 	if err != nil {
 		return err
 	}
-	scopeID := e.backend.builder.AddConstant(u32TypeID, ScopeSubgroup)
+	scopeID := e.backend.builder.AddConstant(u32TypeID, uint32(spvenums.ScopeSubgroup))
 
 	argID, err := e.emitExpression(stmt.Argument)
 	if err != nil {
@@ -9781,78 +10852,93 @@ func (e *ExpressionEmitter) emitSubgroupCollectiveOperation(stmt ir.StmtSubgroup
 	// Determine the scalar kind of the argument for selecting the right opcode
 	scalarKind := e.resolveSubgroupScalarKind(stmt.Argument)
 
-	var groupOp uint32
+	var groupOp spvenums.GroupOperation
 	switch stmt.CollectiveOp {
 	case ir.CollectiveReduce:
-		groupOp = GroupOperationReduce
+		groupOp = spvenums.GroupOperationReduce
 	case ir.CollectiveInclusiveScan:
-		groupOp = GroupOperationInclusiveScan
+		groupOp = spvenums.GroupOperationInclusiveScan
 	case ir.CollectiveExclusiveScan:
-		groupOp = GroupOperationExclusiveScan
+		groupOp = spvenums.GroupOperationExclusiveScan
+	case ir.CollectiveOperationClusteredReduce:
+		// The clustered reduction needs its own capability on top of the
+		// instruction's (spirv.core.grammar.json, the ClusterSize operand;
+		// glslang emits GroupNonUniform + GroupNonUniformClustered for it,
+		// probed 2026-11-18). Card P2-IR-040, ADR-014 D4.
+		groupOp = spvenums.GroupOperationClusteredReduce
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformClustered)
+	default:
+		return unsupported.Errorf("a subgroup collective operation %d: unknown operation", stmt.CollectiveOp)
 	}
 
-	var opcode OpCode
+	var opcode spvenums.Op
 	switch stmt.Op {
 	case ir.SubgroupOperationAll:
-		e.backend.addCapability(CapabilityGroupNonUniformVote)
-		opcode = OpGroupNonUniformAll
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformVote)
+		opcode = spvenums.OpGroupNonUniformAll
 	case ir.SubgroupOperationAny:
-		e.backend.addCapability(CapabilityGroupNonUniformVote)
-		opcode = OpGroupNonUniformAny
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformVote)
+		opcode = spvenums.OpGroupNonUniformAny
+	case ir.SubgroupOperationAllEqual:
+		// AllEqual is a vote, not an arithmetic operation: the instruction
+		// takes the value directly and has no Group Operation operand
+		// (spirv.core.grammar.json, opcode 336, Capability GroupNonUniformVote).
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformVote)
+		opcode = spvenums.OpGroupNonUniformAllEqual
 	case ir.SubgroupOperationAdd:
-		e.backend.addCapability(CapabilityGroupNonUniformArithmetic)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformArithmetic)
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpGroupNonUniformFAdd
+			opcode = spvenums.OpGroupNonUniformFAdd
 		} else {
-			opcode = OpGroupNonUniformIAdd
+			opcode = spvenums.OpGroupNonUniformIAdd
 		}
 	case ir.SubgroupOperationMul:
-		e.backend.addCapability(CapabilityGroupNonUniformArithmetic)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformArithmetic)
 		if scalarKind == ir.ScalarFloat {
-			opcode = OpGroupNonUniformFMul
+			opcode = spvenums.OpGroupNonUniformFMul
 		} else {
-			opcode = OpGroupNonUniformIMul
+			opcode = spvenums.OpGroupNonUniformIMul
 		}
 	case ir.SubgroupOperationMin:
-		e.backend.addCapability(CapabilityGroupNonUniformArithmetic)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformArithmetic)
 		switch scalarKind {
 		case ir.ScalarFloat:
-			opcode = OpGroupNonUniformFMin
+			opcode = spvenums.OpGroupNonUniformFMin
 		case ir.ScalarUint:
-			opcode = OpGroupNonUniformUMin
+			opcode = spvenums.OpGroupNonUniformUMin
 		default:
-			opcode = OpGroupNonUniformSMin
+			opcode = spvenums.OpGroupNonUniformSMin
 		}
 	case ir.SubgroupOperationMax:
-		e.backend.addCapability(CapabilityGroupNonUniformArithmetic)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformArithmetic)
 		switch scalarKind {
 		case ir.ScalarFloat:
-			opcode = OpGroupNonUniformFMax
+			opcode = spvenums.OpGroupNonUniformFMax
 		case ir.ScalarUint:
-			opcode = OpGroupNonUniformUMax
+			opcode = spvenums.OpGroupNonUniformUMax
 		default:
-			opcode = OpGroupNonUniformSMax
+			opcode = spvenums.OpGroupNonUniformSMax
 		}
 	case ir.SubgroupOperationAnd:
-		e.backend.addCapability(CapabilityGroupNonUniformArithmetic)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformArithmetic)
 		if scalarKind == ir.ScalarBool {
-			opcode = OpGroupNonUniformLogicalAnd
+			opcode = spvenums.OpGroupNonUniformLogicalAnd
 		} else {
-			opcode = OpGroupNonUniformBitwiseAnd
+			opcode = spvenums.OpGroupNonUniformBitwiseAnd
 		}
 	case ir.SubgroupOperationOr:
-		e.backend.addCapability(CapabilityGroupNonUniformArithmetic)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformArithmetic)
 		if scalarKind == ir.ScalarBool {
-			opcode = OpGroupNonUniformLogicalOr
+			opcode = spvenums.OpGroupNonUniformLogicalOr
 		} else {
-			opcode = OpGroupNonUniformBitwiseOr
+			opcode = spvenums.OpGroupNonUniformBitwiseOr
 		}
 	case ir.SubgroupOperationXor:
-		e.backend.addCapability(CapabilityGroupNonUniformArithmetic)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformArithmetic)
 		if scalarKind == ir.ScalarBool {
-			opcode = OpGroupNonUniformLogicalXor
+			opcode = spvenums.OpGroupNonUniformLogicalXor
 		} else {
-			opcode = OpGroupNonUniformBitwiseXor
+			opcode = spvenums.OpGroupNonUniformBitwiseXor
 		}
 	}
 
@@ -9862,12 +10948,18 @@ func (e *ExpressionEmitter) emitSubgroupCollectiveOperation(stmt ir.StmtSubgroup
 	ib.AddWord(resultID)
 	ib.AddWord(scopeID)
 
-	// All/Any don't use GroupOperation, they just take scope + predicate
-	if stmt.Op == ir.SubgroupOperationAll || stmt.Op == ir.SubgroupOperationAny {
+	// All/Any/AllEqual don't use GroupOperation, they just take scope + value
+	if stmt.Op == ir.SubgroupOperationAll || stmt.Op == ir.SubgroupOperationAny ||
+		stmt.Op == ir.SubgroupOperationAllEqual {
 		ib.AddWord(argID)
 	} else {
-		ib.AddWord(groupOp)
+		ib.AddWord(uint32(groupOp))
 		ib.AddWord(argID)
+		if stmt.CollectiveOp == ir.CollectiveOperationClusteredReduce {
+			// The Cluster Size operand is a constant instruction (SPIR-V
+			// spec: optional, ClusteredReduce only), stored as a u32.
+			ib.AddWord(e.backend.builder.AddConstant(u32TypeID, stmt.ClusterSize))
+		}
 	}
 
 	e.backend.builder.funcAppend(ib.Build(opcode))
@@ -9877,12 +10969,12 @@ func (e *ExpressionEmitter) emitSubgroupCollectiveOperation(stmt ir.StmtSubgroup
 
 // emitSubgroupGather emits a SubgroupGather statement.
 func (e *ExpressionEmitter) emitSubgroupGather(stmt ir.StmtSubgroupGather) error {
-	e.backend.requireVersion(Version1_3)
+	e.backend.requireVersion(Version1_3, "a subgroup operation")
 	u32TypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarUint, Width: 4})
 	if err != nil {
 		return err
 	}
-	scopeID := e.backend.builder.AddConstant(u32TypeID, ScopeSubgroup)
+	scopeID := e.backend.builder.AddConstant(u32TypeID, uint32(spvenums.ScopeSubgroup))
 
 	argID, err := e.emitExpression(stmt.Argument)
 	if err != nil {
@@ -9903,68 +10995,71 @@ func (e *ExpressionEmitter) emitSubgroupGather(stmt ir.StmtSubgroupGather) error
 
 	switch mode := stmt.Mode.(type) {
 	case ir.GatherBroadcastFirst:
-		e.backend.addCapability(CapabilityGroupNonUniformBallot)
-		e.backend.builder.funcAppend(ib.Build(OpGroupNonUniformBroadcastFirst))
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformBallot)
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformBroadcastFirst))
 
 	case ir.GatherBroadcast:
-		e.backend.addCapability(CapabilityGroupNonUniformBallot)
+		// A shuffle, as Rust naga (back/spv/subgroup.rs): before SPIR-V 1.5
+		// the index of OpGroupNonUniformBroadcast must be a constant
+		// instruction, a shuffle takes any dynamically uniform one.
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformShuffle)
 		indexID, err := e.emitExpression(mode.Index)
 		if err != nil {
 			return err
 		}
 		ib.AddWord(indexID)
-		e.backend.builder.funcAppend(ib.Build(OpGroupNonUniformBroadcast))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformShuffle))
 
 	case ir.GatherShuffle:
-		e.backend.addCapability(CapabilityGroupNonUniformShuffle)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformShuffle)
 		indexID, err := e.emitExpression(mode.Index)
 		if err != nil {
 			return err
 		}
 		ib.AddWord(indexID)
-		e.backend.builder.funcAppend(ib.Build(OpGroupNonUniformShuffle))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformShuffle))
 
 	case ir.GatherShuffleDown:
-		e.backend.addCapability(CapabilityGroupNonUniformShuffleRel)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformShuffleRelative)
 		deltaID, err := e.emitExpression(mode.Delta)
 		if err != nil {
 			return err
 		}
 		ib.AddWord(deltaID)
-		e.backend.builder.funcAppend(ib.Build(OpGroupNonUniformShuffleDown))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformShuffleDown))
 
 	case ir.GatherShuffleUp:
-		e.backend.addCapability(CapabilityGroupNonUniformShuffleRel)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformShuffleRelative)
 		deltaID, err := e.emitExpression(mode.Delta)
 		if err != nil {
 			return err
 		}
 		ib.AddWord(deltaID)
-		e.backend.builder.funcAppend(ib.Build(OpGroupNonUniformShuffleUp))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformShuffleUp))
 
 	case ir.GatherShuffleXor:
-		e.backend.addCapability(CapabilityGroupNonUniformShuffle)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformShuffle)
 		maskID, err := e.emitExpression(mode.Mask)
 		if err != nil {
 			return err
 		}
 		ib.AddWord(maskID)
-		e.backend.builder.funcAppend(ib.Build(OpGroupNonUniformShuffleXor))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformShuffleXor))
 
 	case ir.GatherQuadBroadcast:
-		e.backend.addCapability(CapabilityGroupNonUniformQuad)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformQuad)
 		indexID, err := e.emitExpression(mode.Index)
 		if err != nil {
 			return err
 		}
 		ib.AddWord(indexID)
-		e.backend.builder.funcAppend(ib.Build(OpGroupNonUniformQuadBroadcast))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformQuadBroadcast))
 
 	case ir.GatherQuadSwap:
-		e.backend.addCapability(CapabilityGroupNonUniformQuad)
+		e.backend.addCapability(spvenums.CapabilityGroupNonUniformQuad)
 		dirID := e.backend.builder.AddConstant(u32TypeID, uint32(mode.Direction))
 		ib.AddWord(dirID)
-		e.backend.builder.funcAppend(ib.Build(OpGroupNonUniformQuadSwap))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpGroupNonUniformQuadSwap))
 	}
 
 	e.exprIDs[stmt.Result] = resultID
@@ -9973,7 +11068,7 @@ func (e *ExpressionEmitter) emitSubgroupGather(stmt ir.StmtSubgroupGather) error
 
 // resolveSubgroupTypeID resolves the SPIR-V type ID for a subgroup result expression.
 func (e *ExpressionEmitter) resolveSubgroupTypeID(handle ir.ExpressionHandle) (uint32, error) {
-	typeRes, err := ir.ResolveExpressionType(e.backend.module, e.function, handle)
+	typeRes, err := e.backend.exprType(e.function, handle)
 	if err != nil {
 		return 0, fmt.Errorf("cannot resolve subgroup result type: %w", err)
 	}
@@ -9993,13 +11088,13 @@ func (e *ExpressionEmitter) resolveSubgroupTypeID(handle ir.ExpressionHandle) (u
 		}
 		return e.backend.emitVectorType(scalarID, uint32(t.Size)), nil
 	default:
-		return 0, fmt.Errorf("unsupported inline subgroup result type: %T", typeRes.Value)
+		return 0, unsupported.Errorf("unsupported inline subgroup result type: %T", typeRes.Value)
 	}
 }
 
 // resolveSubgroupScalarKind extracts the scalar kind from a subgroup argument expression.
 func (e *ExpressionEmitter) resolveSubgroupScalarKind(handle ir.ExpressionHandle) ir.ScalarKind {
-	typeRes, err := ir.ResolveExpressionType(e.backend.module, e.function, handle)
+	typeRes, err := e.backend.exprType(e.function, handle)
 	if err != nil {
 		return ir.ScalarUint
 	}
@@ -10023,7 +11118,7 @@ func (e *ExpressionEmitter) resolveSubgroupScalarKind(handle ir.ExpressionHandle
 // emitRayQueryGetIntersection emits the expression to retrieve a RayIntersection struct.
 // Generates a helper function and calls it with the ray query pointer and tracker.
 func (e *ExpressionEmitter) emitRayQueryGetIntersection(expr ir.ExprRayQueryGetIntersection) (uint32, error) {
-	e.backend.addCapability(CapabilityRayQueryKHR)
+	e.backend.addCapability(spvenums.CapabilityRayQueryKHR)
 	e.backend.addExtension("SPV_KHR_ray_query")
 
 	queryID, err := e.emitPointerExpression(expr.Query)
@@ -10054,40 +11149,16 @@ func (e *ExpressionEmitter) emitRayQueryGetIntersection(expr ir.ExprRayQueryGetI
 	ib.AddWord(funcID)
 	ib.AddWord(queryID)
 	ib.AddWord(trackers.initializedTracker)
-	e.backend.builder.funcAppend(ib.Build(OpFunctionCall))
+	e.backend.builder.funcAppend(ib.Build(spvenums.OpFunctionCall))
 
 	return resultID, nil
 }
-
-// SPIR-V ray query opcodes.
-const (
-	OpRayQueryInitializeKHR                                            OpCode     = 4473
-	OpRayQueryTerminateKHR                                             OpCode     = 4474
-	OpRayQueryGenerateIntersectionKHR                                  OpCode     = 4475
-	OpRayQueryConfirmIntersectionKHR                                   OpCode     = 4476
-	OpRayQueryProceedKHR                                               OpCode     = 4477
-	OpRayQueryGetIntersectionTypeKHR                                   OpCode     = 4479
-	OpRayQueryGetRayTMinKHR                                            OpCode     = 6016
-	OpRayQueryGetRayFlagsKHR                                           OpCode     = 6017
-	OpRayQueryGetIntersectionTKHR                                      OpCode     = 6018
-	OpRayQueryGetIntersectionInstanceCustomIndexKHR                    OpCode     = 6019
-	OpRayQueryGetIntersectionInstanceIdKHR                             OpCode     = 6020
-	OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR OpCode     = 6021
-	OpRayQueryGetIntersectionGeometryIndexKHR                          OpCode     = 6022
-	OpRayQueryGetIntersectionPrimitiveIndexKHR                         OpCode     = 6023
-	OpRayQueryGetIntersectionBarycentricsKHR                           OpCode     = 6024
-	OpRayQueryGetIntersectionFrontFaceKHR                              OpCode     = 6025
-	OpRayQueryGetIntersectionObjectToWorldKHR                          OpCode     = 6031
-	OpRayQueryGetIntersectionWorldToObjectKHR                          OpCode     = 6032
-	CapabilityRayQueryKHR                                              Capability = 4472
-	RayFlagsNone                                                       uint32     = 0
-)
 
 // emitRayQuery emits a ray query statement to SPIR-V.
 // Requires SPV_KHR_ray_query extension and RayQueryKHR capability.
 // Ray query operations are emitted as calls to generated helper functions.
 func (e *ExpressionEmitter) emitRayQuery(stmt ir.StmtRayQuery) error {
-	e.backend.addCapability(CapabilityRayQueryKHR)
+	e.backend.addCapability(spvenums.CapabilityRayQueryKHR)
 	e.backend.addExtension("SPV_KHR_ray_query")
 
 	queryID, err := e.emitPointerExpression(stmt.Query)
@@ -10125,7 +11196,7 @@ func (e *ExpressionEmitter) emitRayQuery(stmt ir.StmtRayQuery) error {
 		ib.AddWord(descID)
 		ib.AddWord(trackers.initializedTracker)
 		ib.AddWord(trackers.tMaxTracker)
-		e.backend.builder.funcAppend(ib.Build(OpFunctionCall))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpFunctionCall))
 
 	case ir.RayQueryProceed:
 		boolTypeID, err := e.backend.emitScalarType(ir.ScalarType{Kind: ir.ScalarBool, Width: 1})
@@ -10141,7 +11212,7 @@ func (e *ExpressionEmitter) emitRayQuery(stmt ir.StmtRayQuery) error {
 		ib.AddWord(helperFuncID)
 		ib.AddWord(queryID)
 		ib.AddWord(trackers.initializedTracker)
-		e.backend.builder.funcAppend(ib.Build(OpFunctionCall))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpFunctionCall))
 		e.exprIDs[fun.Result] = resultID
 
 	case ir.RayQueryTerminate:
@@ -10165,7 +11236,7 @@ func (e *ExpressionEmitter) emitRayQuery(stmt ir.StmtRayQuery) error {
 		ib.AddWord(trackers.initializedTracker)
 		ib.AddWord(hitTID)
 		ib.AddWord(trackers.tMaxTracker)
-		e.backend.builder.funcAppend(ib.Build(OpFunctionCall))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpFunctionCall))
 
 	case ir.RayQueryConfirmIntersection:
 		helperFuncID := e.backend.writeRayQueryConfirmIntersection()
@@ -10177,10 +11248,10 @@ func (e *ExpressionEmitter) emitRayQuery(stmt ir.StmtRayQuery) error {
 		ib.AddWord(helperFuncID)
 		ib.AddWord(queryID)
 		ib.AddWord(trackers.initializedTracker)
-		e.backend.builder.funcAppend(ib.Build(OpFunctionCall))
+		e.backend.builder.funcAppend(ib.Build(spvenums.OpFunctionCall))
 
 	default:
-		return fmt.Errorf("unsupported ray query function: %T", stmt.Fun)
+		return unsupported.Errorf("unsupported ray query function: %T", stmt.Fun)
 	}
 
 	return nil
@@ -10205,7 +11276,7 @@ func (b *Backend) emitFrexpStructType(argType ir.TypeResolution) (uint32, error)
 	}
 
 	// Determine the integer type matching the arg's structure
-	inner := ir.TypeResInner(b.module, argType)
+	inner := argType.Inner(b.module.Types)
 	var intType uint32
 	switch t := inner.(type) {
 	case ir.ScalarType:

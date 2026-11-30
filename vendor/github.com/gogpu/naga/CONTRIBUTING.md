@@ -54,8 +54,6 @@ go test ./...
 # Run linter
 golangci-lint run
 
-# Run pre-release checks
-bash scripts/pre-release-check.sh
 ```
 
 ## Code Style
@@ -71,21 +69,27 @@ bash scripts/pre-release-check.sh
 ```
 naga/
 ├── wgsl/           # WGSL frontend (lexer, parser, AST → IR)
-├── ir/             # Intermediate representation
+├── ir/             # Intermediate representation (data only)
+├── valid/          # Validation (Rust naga's valid module)
+├── backend/        # Types every backend shares (options, errors)
 ├── spirv/          # SPIR-V backend (Vulkan)
 ├── msl/            # MSL backend (Metal)
 ├── glsl/           # GLSL backend (OpenGL)
 ├── hlsl/           # HLSL backend (DirectX 11/12)
 ├── dxil/           # DXIL backend (DirectX 12, experimental)
+├── internal/       # Shared implementation (typifier, irutil, overrides, …)
 ├── snapshot/       # Snapshot test infrastructure + golden files
 │   └── testdata/
-│       ├── in/             # Input WGSL shaders + TOML configs
-│       ├── golden/         # Our golden outputs (msl/, glsl/, hlsl/, spv/)
-│       └── reference/      # Rust naga reference outputs for comparison
+│       ├── rust/           # Rust naga's WGSL inputs + TOML params (in/) and reference outputs (out/), vendored
+│       ├── rust-derived/   # Rust naga reference outputs upstream does not commit, produced by running Rust naga
+│       ├── own/in/         # Our own test shaders
+│       └── golden/         # Our golden outputs (msl/, glsl/, hlsl/, spv/, dxil-dxc/, …)
+├── testdata/
+│   ├── readback/   # GPU readback corpus: WGSL cases with expected values (run by gogpu/wgpu)
+│   └── upstream/   # Vendored third-party shaders (gg, gfx-rs examples) with LICENSE and PROVENANCE
 ├── cmd/nagac/      # CLI compiler
 ├── cmd/spvdis/     # SPIR-V disassembler
-├── cmd/dxilval/    # DXIL validator (Windows)
-└── scripts/        # Development scripts
+└── cmd/dxilval/    # DXIL validator (Windows)
 ```
 
 ## Commit Messages
@@ -158,21 +162,66 @@ types_with_comments.msl      ← snake_case (Rust upstream name)
 1:1 mapping with Rust naga references. When adding new test shaders, use the
 same name as in the Rust naga test suite.
 
-### Reference allow-list
+### Rust reference comparison
 
-Some shaders produce intentionally different output from Rust naga. These are
-recorded in `referenceAllowList` in `snapshot/snapshot_test.go` with a reason
-string. When adding a new allow-list entry, document **why** the divergence
-exists and confirm it does not affect correctness.
+`TestRustReference` compares our output with every output Rust naga's own
+snapshot driver writes for the corpus: which backends a shader has comes from
+its `.toml` `targets` (Rust's defaults when absent), and pipeline constants are
+applied before each backend, as Rust does. Each output either matches Rust's,
+or is a recorded deviation, or the test fails — a compile error included.
+`TestRustReferenceInventory` checks that the vendored references are exactly
+the files Rust writes.
+
+Known differences live in `snapshot/rust_deviations_test.go`, one entry per
+output file:
+
+- `intentional` — we deliberately differ; the reason must say why;
+- `bug` — our output is wrong or worse; link the tracking task;
+- `unsupported` — we cannot produce the output yet; the expected compile error
+  is recorded.
+
+Entries for `intentional` and `bug` pin a fingerprint of the compared pair, so
+any change on either side fails the test until the entry is re-reviewed, and
+an entry that no longer describes a difference fails too: the list only
+shrinks. Before adding an entry, check that the whole diff is explained by its
+reason.
+
+### External tools
+
+Some tests need `spirv-val` / `spirv-dis` (SPIRV-Tools, e.g. from the Vulkan
+SDK) or `dxc`. Locally, a missing tool skips those checks with an explicit
+message. Set `NAGA_REQUIRE_TOOLS` (comma-separated tool names, or `all`) to
+turn a missing tool into a failure — CI does, so a runner without the tool
+cannot pass while checking nothing.
+
+### Test corpus
+
+The snapshot tests run over two corpora:
+
+- `snapshot/testdata/rust/` — the [Rust naga test suite](https://github.com/gfx-rs/wgpu/tree/trunk/naga/tests)
+  (WGSL inputs, their `.toml` parameters and Rust's reference outputs),
+  vendored verbatim. **Do not edit or add files there by hand**:
+  `TestRustCorpusIntegrity` checks every file against `MANIFEST.json`. New
+  upstream shaders arrive by re-syncing the whole corpus with
+  `go run ./internal/cmd/corpussync sync` — see
+  `snapshot/testdata/rust/README.md`.
+- `snapshot/testdata/own/in/` — shaders written for this project. They do not
+  count toward Rust parity.
+
+Tests read only files of this repository, its Go module dependencies and
+`t.TempDir()`, never a path on a developer's machine. Other third-party test
+inputs live in `testdata/upstream/<host>/<owner>/<repo>/`, copied verbatim with
+the upstream license, a `PROVENANCE.md` (source commit and how to refresh) and
+a `MANIFEST.json`; `TestUpstreamTrees` checks each tree. Only permissively
+licensed files (MIT, BSD, Apache-2.0, ISC, zlib, OFL, CC0, CC-BY) can go there.
 
 ### Adding a new test shader
 
-1. Copy the `.wgsl` file (and `.toml` config if any) from the
-   [Rust naga test suite](https://github.com/gfx-rs/wgpu/tree/trunk/naga/tests/in/wgsl)
-   to `snapshot/testdata/in/` — **keep the original filename**
-2. Run `UPDATE_GOLDEN=1 go test -run TestSnapshots -count=1 ./snapshot/`
-3. Run `go test -run TestRustReference -count=1 ./snapshot/` to verify parity
-4. If the output intentionally diverges, add the shader to `referenceAllowList`
+1. Add the `.wgsl` file to `snapshot/testdata/own/in/` with a name not used by
+   the Rust corpus
+2. Run `UPDATE_GOLDEN=1 go test -run TestSnapshots -count=1 ./snapshot/` and
+   review the new golden files
+3. Run `go test ./snapshot/` to check SPIR-V and DXIL validation
 
 ## Reporting Issues
 

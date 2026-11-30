@@ -12,42 +12,158 @@ const (
 	errExpectedType          = "expected type"
 )
 
+// wordFunction is the keyword `function`: the address space a variable
+// declaration in a function body may name (WGSL §var-decls), the name of the
+// function attribute target in @must_use errors, and a reserved word for
+// declarations.
+const wordFunction = "function"
+
+// Nesting limits. Without them a deeply nested source (a few hundred KB of
+// `(`, `{` or `array<`) recursed until Go's fatal, unrecoverable "stack
+// overflow" killed the host process.
+const (
+	// maxRecursionDepth is Rust naga's Parser::track_recursion bound
+	// (front/wgsl/parse/mod.rs): the parse fails once the depth reaches it.
+	// Rust counts expression, lhs_expression and statement; this parser
+	// counts the same productions (see enterRecursion's callers). It counts
+	// productions, not parentheses: in `let x = ((…));` inside a function the
+	// statement and the outer expression take two levels, so 197 parentheses
+	// fit, 198 in a global initializer, as in Rust.
+	maxRecursionDepth = 200
+
+	// maxBraceNesting is the WGSL limit "maximum nesting depth of
+	// brace-enclosed statements in a function" (WGSL §2.4 Limits), Rust's
+	// BRACE_NESTING_MAXIMUM; the function body's own braces are level 1.
+	maxBraceNesting = 127
+
+	// Rust's Error::Internal("Parser recursion limit exceeded") renders as
+	// this message with the text as its note (front/wgsl/error.rs).
+	errInternalFrontEnd = "internal WGSL front end error"
+	noteRecursionLimit  = "Parser recursion limit exceeded"
+
+	// Rust's Error::ExceededLimitForNestedBraces texts.
+	errBraceNestingLimit   = "brace nesting limit reached"
+	labelBraceNestingLimit = "limit reached at this brace"
+
+	// maxExpressionDepth bounds the height of an expression tree (edges
+	// from the root to the deepest operand). Operator chains (`1 + 1 + …`,
+	// `- - … x`, `a.b.c…`) are parsed in loops, so the recursion limit
+	// does not bound them, yet the lowerer, the validator and every backend
+	// walk the tree recursively: a million-long chain overflowed the MSL
+	// writer's stack. Rust naga has no such limit and crashes too: its CLI
+	// (14328f49, 1 MiB main stack on Windows) compiles about 1500 unary and
+	// 770 binary operators, then overflows. The WGSL spec lets an
+	// implementation refuse a program beyond its limits (§2.4); Tint refuses
+	// past 512 (kMaxExpressionDepth), and its error text is used here. 4096
+	// is above Rust's crash point, and a 4096-deep chain needs about 4 MiB
+	// of stack through the validator and every backend (measured 2026-11-08,
+	// TestDeepestAcceptedShaderFitsTheStack).
+	maxExpressionDepth = 4096
+
+	// maxStatementDepth bounds how deep statements nest once lowered: every
+	// brace level plus one per `else if`, since each link becomes the else
+	// block of the one before it and every later pass walks that nesting
+	// recursively. Rust bounds only the braces; its CLI compiles about 650
+	// else-if links and overflows its stack beyond. Tint refuses past 127
+	// (kMaxStatementDepth) with the text used here. 1024 is above Rust's
+	// crash point and needs about 4 KiB of stack per level (the validator is
+	// the deepest pass). Higher would mostly buy time: text backends indent
+	// each level, so their output grows with the square of the depth (8000
+	// links took 30 s, 2026-11-08).
+	maxStatementDepth = 1024
+)
+
+var (
+	errExpressionDepth   = fmt.Sprintf("reached max expression depth of %d", maxExpressionDepth)
+	errStatementChaining = fmt.Sprintf("statement nesting depth / chaining length exceeds limit of %d", maxStatementDepth)
+)
+
 // Parser parses WGSL tokens into an AST.
 type Parser struct {
-	tokens      []Token
-	current     int
-	errors      []ParseError
-	inForHeader bool // true when parsing for-loop init/update (no trailing semicolon)
+	// The parser keeps a one-token cursor over the streaming lexer (ADR-011):
+	// cur is the token under the cursor, prev the last consumed one.
+	lexer          *Lexer
+	cur            Token
+	prev           Token
+	errors         []ParseError
+	inForHeader    bool // true when parsing for-loop init/update (no trailing semicolon)
+	pendingEnables []Enable
+	// seenDecl is set by the first global declaration, an empty one (`;`)
+	// included: no directive may follow it.
+	seenDecl bool
+	// recursionDepth counts the nested productions Rust's track_recursion
+	// counts; braceNesting the open braces of the current function.
+	recursionDepth int
+	braceNesting   int
+	// statementDepth is braceNesting plus the `else if` links on the path
+	// to the current statement; see maxStatementDepth.
+	statementDepth int
+	// exprHeight is the height (in nodes) of the expression the last
+	// expression production returned; see maxExpressionDepth.
+	exprHeight int
+}
+
+// Errors returns every error Parse found, in source order.
+func (p *Parser) Errors() []ParseError {
+	return p.errors
 }
 
 // ParseError represents a parsing error.
 type ParseError struct {
 	Message string
 	Token   Token
+	// Label is the text of the label at Token, as Rust's; usually empty.
+	Label string
+	// Notes are Rust's notes for this error, if it has any.
+	Notes []string
 }
 
 func (e ParseError) Error() string {
 	return fmt.Sprintf("line %d, column %d: %s", e.Token.Line, e.Token.Column, e.Message)
 }
 
-// NewParser creates a new parser for the given tokens.
-func NewParser(tokens []Token) *Parser {
-	return &Parser{
-		tokens:  tokens,
-		current: 0,
+// NewParser creates a new parser that reads tokens from lexer.
+func NewParser(lexer *Lexer) *Parser {
+	p := &Parser{lexer: lexer}
+	p.cur = lexer.Next()
+	p.reportLexerError()
+	return p
+}
+
+// reportLexerError records a lexical error that has its own message, and turns
+// the token it produced into EOF so the parser does not report a second,
+// generic error at the same place.
+func (p *Parser) reportLexerError() {
+	lexErr := p.lexer.takeError()
+	if lexErr == nil {
+		return
 	}
+	p.errors = append(p.errors, ParseError{
+		Message: lexErr.Message,
+		Token: Token{
+			Kind:   TokenError,
+			Lexeme: lexErr.Lexeme,
+			Line:   lexErr.Line,
+			Column: lexErr.Column,
+		},
+		Label: lexErr.Label,
+	})
+	p.cur = Token{Kind: TokenEOF, Line: lexErr.Line, Column: lexErr.Column}
 }
 
 // Parse parses the tokens and returns a Module AST.
 func (p *Parser) Parse() (*Module, error) {
-	// Estimate declaration counts from token count for pre-allocation.
-	// Only pre-allocate for shaders with enough tokens to benefit from
-	// avoiding slice regrowth. Small shaders (< ~100 tokens) are fine
-	// with nil slice append growth.
-	nTokens := len(p.tokens)
+	// Estimate declaration counts from the source size for pre-allocation
+	// (tokens average ~4 bytes each, so about one declaration per 80 bytes).
+	// Cap the estimate: a pathological source, e.g. a megabyte of nested
+	// parentheses refused early, must not pre-allocate a slice proportional to
+	// the input — that would make the cost grow with the input again (ADR-011).
+	// Real shaders are far below the cap; above it the slice grows normally.
+	const maxPreallocDecls = 256
+	nBytes := p.lexer.SourceLen()
 	module := &Module{}
-	if nTokens > 100 {
-		estDecls := nTokens/20 + 1
+	if nBytes > 400 {
+		estDecls := min(nBytes/80+1, maxPreallocDecls)
 		module.Declarations = make([]Decl, 0, estDecls)
 		module.Functions = make([]*FunctionDecl, 0, estDecls/3+1)
 	}
@@ -55,6 +171,7 @@ func (p *Parser) Parse() (*Module, error) {
 	for !p.isAtEnd() {
 		// Skip optional semicolons between declarations (e.g., struct Foo { ... };)
 		for p.match(TokenSemicolon) {
+			p.seenDecl = true
 		}
 		if p.isAtEnd() {
 			break
@@ -67,6 +184,7 @@ func (p *Parser) Parse() (*Module, error) {
 			continue
 		}
 		if decl != nil {
+			p.seenDecl = true
 			// Preserve source order for all declarations.
 			module.Declarations = append(module.Declarations, decl)
 			switch d := decl.(type) {
@@ -86,6 +204,11 @@ func (p *Parser) Parse() (*Module, error) {
 		}
 	}
 
+	// Store parsed enable directives on the module.
+	if len(p.pendingEnables) > 0 {
+		module.Enables = p.pendingEnables
+	}
+
 	if len(p.errors) > 0 {
 		return module, fmt.Errorf("parsing failed with %d error(s): %w", len(p.errors), p.errors[0])
 	}
@@ -96,7 +219,20 @@ func (p *Parser) Parse() (*Module, error) {
 // declaration parses a top-level declaration.
 func (p *Parser) declaration() (Decl, *ParseError) {
 	// Parse attributes first
-	attrs := p.attributes()
+	attrs, err := p.attributes()
+	if err != nil {
+		return nil, err
+	}
+
+	if p.seenDecl && (p.check(TokenEnable) || p.check(TokenDiagnostic)) {
+		// The grammar has every global_directive before the first
+		// global_decl (Rust's Error::DirectiveAfterFirstGlobalDecl).
+		return nil, &ParseError{Message: "expected global declaration, but found a global directive", Token: p.peek()}
+	}
+
+	if err := p.checkGlobalAttributeTargets(attrs); err != nil {
+		return nil, err
+	}
 
 	switch {
 	case p.check(TokenFn):
@@ -104,7 +240,7 @@ func (p *Parser) declaration() (Decl, *ParseError) {
 	case p.check(TokenStruct):
 		return p.structDecl(attrs)
 	case p.check(TokenVar):
-		return p.varDecl(attrs)
+		return p.varDecl(attrs, false)
 	case p.check(TokenConst):
 		return p.constDecl()
 	case p.check(TokenLet):
@@ -114,14 +250,13 @@ func (p *Parser) declaration() (Decl, *ParseError) {
 	case p.check(TokenConstAssert):
 		return p.constAssertDecl()
 	case p.check(TokenEnable):
-		// Skip enable directives for now
-		p.advance()
-		for !p.check(TokenSemicolon) && !p.isAtEnd() {
-			p.advance()
+		enable, err := p.enableDirective()
+		if err != nil {
+			return nil, err
 		}
-		if p.check(TokenSemicolon) {
-			p.advance()
-		}
+		// Store on module but don't return as a Decl (enable is not a declaration).
+		// The caller (Parse) will store it via enableDirectives accumulated in the parser.
+		p.pendingEnables = append(p.pendingEnables, enable)
 		return nil, nil
 	case p.check(TokenDiagnostic):
 		// Skip diagnostic directives for now
@@ -146,9 +281,115 @@ func (p *Parser) declaration() (Decl, *ParseError) {
 	}
 }
 
-// attributes parses a list of attributes (@location(0), @vertex, etc.)
-func (p *Parser) attributes() []Attribute {
+// attributeTarget is the kind of module-scope declaration an attribute
+// applies to.
+type attributeTarget uint8
+
+const (
+	targetFunction attributeTarget = iota + 1
+	targetVariable
+	targetOverride
+)
+
+// attributeTargetNames name each target in the error text, after Rust
+// naga's FunctionMustUseOnNonFunction ("attribute `@must_use` is only valid
+// on function declarations").
+var attributeTargetNames = [...]string{
+	targetFunction: wordFunction,
+	targetVariable: "variable",
+	targetOverride: TokenOverride.String(),
+}
+
+// globalAttributeTargets maps each attribute that applies to one kind of
+// module-scope declaration to that kind (WGSL spec, "Attributes"; the
+// stages and entry-point attributes of the wgpu mesh-shader and
+// ray-tracing extensions are function attributes as in Rust naga's
+// Parser::global_decl). Attributes of parameters, results and struct
+// members never reach a module-scope declaration; @diagnostic is checked by
+// its own rules.
+var globalAttributeTargets = map[string]attributeTarget{
+	"vertex":           targetFunction,
+	"fragment":         targetFunction,
+	"compute":          targetFunction,
+	"task":             targetFunction,
+	"mesh":             targetFunction,
+	"payload":          targetFunction,
+	"ray_generation":   targetFunction,
+	"any_hit":          targetFunction,
+	"closest_hit":      targetFunction,
+	"miss":             targetFunction,
+	"incoming_payload": targetFunction,
+	attrWorkgroupSize:  targetFunction,
+	"early_depth_test": targetFunction,
+	"must_use":         targetFunction,
+	attrGroup:          targetVariable,
+	attrBinding:        targetVariable,
+	"id":               targetOverride,
+}
+
+// checkGlobalAttributeTargets rejects an attribute on a module-scope
+// declaration it does not apply to, a shader-creation error by the WGSL
+// spec. The next token starts the declaration. Rust naga rejects only
+// @must_use on a non-function and @group/@binding without a `var`, and
+// drops the other misplaced attributes silently; naga follows the spec.
+func (p *Parser) checkGlobalAttributeTargets(attrs []Attribute) *ParseError {
+	var target attributeTarget
+	switch p.peek().Kind {
+	case TokenFn:
+		target = targetFunction
+	case TokenVar:
+		target = targetVariable
+	case TokenOverride:
+		target = targetOverride
+	}
+	for i := range attrs {
+		want, ok := globalAttributeTargets[attrs[i].Name]
+		if !ok || want == target {
+			continue
+		}
+		name := attrs[i].NameSpan.Start
+		return &ParseError{
+			Message: fmt.Sprintf("attribute `@%s` is only valid on %s declarations", attrs[i].Name, attributeTargetNames[want]),
+			Token:   Token{Kind: TokenIdent, Lexeme: attrs[i].Name, Line: name.Line, Column: name.Column},
+		}
+	}
+	return nil
+}
+
+// attributeDiagnostic is the one attribute the WGSL spec allows on a
+// declaration more than once.
+const attributeDiagnostic = "diagnostic"
+
+// knownAttributes are the attribute names Rust naga parses anywhere: the
+// module-scope declaration attributes (Parser::global_decl), the binding
+// attributes of parameters, results and members (BindingParser::parse), the
+// member layout attributes and @diagnostic. Any other name is Rust's
+// UnknownAttribute; whether a known attribute fits its position is checked
+// separately. The spec's @const applies only to built-in functions, which
+// Rust does not accept in a shader either.
+var knownAttributes = map[string]bool{
+	attributeDiagnostic: true,
+	// Module-scope declarations.
+	"binding": true, "group": true, "id": true,
+	"vertex": true, "fragment": true, "compute": true,
+	"task": true, "mesh": true, "payload": true,
+	"ray_generation": true, "any_hit": true, "closest_hit": true, "miss": true, "incoming_payload": true,
+	"workgroup_size": true, "early_depth_test": true, "must_use": true,
+	"coherent": true, "volatile": true,
+	// Bindings of parameters, results and struct members.
+	"location": true, "builtin": true, "interpolate": true, "invariant": true,
+	"blend_src": true, "per_primitive": true,
+	// Struct member layout.
+	"size": true, "align": true,
+}
+
+// attributes parses the attribute list of one declaration. WGSL allows each
+// attribute once per declaration, except @diagnostic: a repeat is Rust naga's
+// RepeatedAttribute. The check runs before the attributes are collected, so a
+// source made of repeats cannot be amplified into an AST.
+func (p *Parser) attributes() ([]Attribute, *ParseError) {
 	var attrs []Attribute
+	seen := make(map[string]bool, 4)
 
 	for p.check(TokenAt) {
 		start := p.peek()
@@ -161,11 +402,28 @@ func (p *Parser) attributes() []Attribute {
 		}
 
 		name := p.advance()
+		if !knownAttributes[name.Lexeme] {
+			return attrs, &ParseError{
+				Message: fmt.Sprintf("unknown attribute: `%s`", name.Lexeme),
+				Token:   name,
+				Label:   "unknown attribute",
+			}
+		}
+		// @diagnostic may be applied to a declaration more than once.
+		if seen[name.Lexeme] && name.Lexeme != attributeDiagnostic {
+			return attrs, &ParseError{
+				Message: fmt.Sprintf("repeated attribute: `%s`", name.Lexeme),
+				Token:   name,
+				Label:   "repeated attribute",
+			}
+		}
+		seen[name.Lexeme] = true
 		attr := Attribute{
 			Name: name.Lexeme,
 			Span: Span{
 				Start: Position{Line: start.Line, Column: start.Column},
 			},
+			NameSpan: WordSpan(Position{Line: name.Line, Column: name.Column}, name.Lexeme),
 		}
 
 		// Check for arguments
@@ -187,7 +445,7 @@ func (p *Parser) attributes() []Attribute {
 		attrs = append(attrs, attr)
 	}
 
-	return attrs
+	return attrs, nil
 }
 
 // functionDecl parses a function declaration.
@@ -229,7 +487,11 @@ func (p *Parser) functionDecl(attrs []Attribute) (*FunctionDecl, *ParseError) {
 	var returnType Type
 	var returnAttrs []Attribute
 	if p.match(TokenArrow) {
-		returnAttrs = p.attributes()
+		attrs, err := p.attributes()
+		if err != nil {
+			return nil, err
+		}
+		returnAttrs = attrs
 		rt, err := p.typeSpec()
 		if err != nil {
 			return nil, err
@@ -258,7 +520,10 @@ func (p *Parser) functionDecl(attrs []Attribute) (*FunctionDecl, *ParseError) {
 
 // parameter parses a function parameter.
 func (p *Parser) parameter() (*Parameter, *ParseError) {
-	attrs := p.attributes()
+	attrs, err := p.attributes()
+	if err != nil {
+		return nil, err
+	}
 
 	if !p.check(TokenIdent) {
 		return nil, &ParseError{Message: errExpectedParameterName, Token: p.peek()}
@@ -327,7 +592,10 @@ func (p *Parser) structDecl(_ []Attribute) (*StructDecl, *ParseError) {
 
 // structMember parses a struct member.
 func (p *Parser) structMember() (*StructMember, *ParseError) {
-	attrs := p.attributes()
+	attrs, err := p.attributes()
+	if err != nil {
+		return nil, err
+	}
 
 	if !p.check(TokenIdent) {
 		return nil, &ParseError{Message: errExpectedMemberName, Token: p.peek()}
@@ -353,8 +621,13 @@ func (p *Parser) structMember() (*StructMember, *ParseError) {
 	}, nil
 }
 
-// varDecl parses a variable declaration.
-func (p *Parser) varDecl(attrs []Attribute) (*VarDecl, *ParseError) {
+// varDecl parses a variable declaration. local says the declaration sits in a
+// function body: WGSL §var-decls allows only the function address space there
+// ("Variables in the private, storage, uniform, workgroup, and handle address
+// spaces must only be declared in module scope"), and Rust naga rejects any
+// other word in the parser (InvalidLocalVariableAddressSpace,
+// front/wgsl/parse/mod.rs:1213) with the message and note reproduced here.
+func (p *Parser) varDecl(attrs []Attribute, local bool) (*VarDecl, *ParseError) {
 	start := p.peek()
 	if !p.match(TokenVar) {
 		return nil, &ParseError{Message: "expected 'var'", Token: p.peek()}
@@ -362,10 +635,23 @@ func (p *Parser) varDecl(attrs []Attribute) (*VarDecl, *ParseError) {
 
 	// Optional address space and access mode: var<storage, read_write>
 	var addressSpace string
+	var addressSpaceSpan Span
 	var accessMode string
 	if p.match(TokenLess) {
 		if p.check(TokenIdent) {
-			addressSpace = p.advance().Lexeme
+			asTok := p.advance()
+			if local && asTok.Lexeme != wordFunction {
+				return nil, &ParseError{
+					Message: fmt.Sprintf("invalid address space for local variable: `%s`", asTok.Lexeme),
+					Token:   asTok,
+					Notes: []string{
+						"local variables can only use 'function' address space",
+						"WGSL spec §var-decls: variables in the private, storage, uniform, workgroup and handle address spaces must only be declared in module scope",
+					},
+				}
+			}
+			addressSpace = asTok.Lexeme
+			addressSpaceSpan = WordSpan(Position{Line: asTok.Line, Column: asTok.Column}, asTok.Lexeme)
 		}
 		// Optional access mode: var<storage, read_write>
 		if p.match(TokenComma) {
@@ -406,12 +692,13 @@ func (p *Parser) varDecl(attrs []Attribute) (*VarDecl, *ParseError) {
 	}
 
 	return &VarDecl{
-		Name:         name.Lexeme,
-		Type:         varType,
-		Init:         init,
-		AddressSpace: addressSpace,
-		AccessMode:   accessMode,
-		Attributes:   attrs,
+		Name:             name.Lexeme,
+		Type:             varType,
+		Init:             init,
+		AddressSpace:     addressSpace,
+		AddressSpaceSpan: addressSpaceSpan,
+		AccessMode:       accessMode,
+		Attributes:       attrs,
 		Span: Span{
 			Start: Position{Line: start.Line, Column: start.Column},
 		},
@@ -594,6 +881,41 @@ func (p *Parser) aliasDecl() (*AliasDecl, *ParseError) {
 
 // constAssertDecl parses a const_assert declaration.
 // WGSL spec: const_assert expr; or const_assert(expr);
+// enableDirective parses an enable directive: enable ext1, ext2;
+// Returns the Enable with all listed extension names. A name that is no
+// enable-extension is Rust naga's UnknownEnableExtension (EnableExtension::
+// from_ident, naga/src/front/wgsl/parse/directive/enable_extension.rs).
+func (p *Parser) enableDirective() (Enable, *ParseError) {
+	start := p.peek()
+	p.advance() // consume 'enable'
+
+	var extensions []string
+	for {
+		if p.check(TokenSemicolon) || p.isAtEnd() {
+			break
+		}
+		tok := p.peek()
+		if !IsEnableExtension(tok.Lexeme) {
+			return Enable{}, &ParseError{Message: fmt.Sprintf("unknown enable-extension `%s`", tok.Lexeme), Token: tok}
+		}
+		extensions = append(extensions, tok.Lexeme)
+		p.advance()
+		if !p.match(TokenComma) {
+			break
+		}
+	}
+	if p.check(TokenSemicolon) {
+		p.advance()
+	}
+
+	return Enable{
+		Extensions: extensions,
+		Span: Span{
+			Start: Position{Line: start.Line, Column: start.Column},
+		},
+	}, nil
+}
+
 func (p *Parser) constAssertDecl() (*ConstAssertDecl, *ParseError) {
 	start := p.peek()
 	if !p.match(TokenConstAssert) {
@@ -634,7 +956,7 @@ func (p *Parser) typeSpec() (Type, *ParseError) {
 		if p.check(TokenLess) {
 			p.advance() // consume '<'
 
-			elemType, err := p.typeSpec()
+			elemType, err := p.templateArgType()
 			if err != nil {
 				return nil, err
 			}
@@ -683,14 +1005,16 @@ func (p *Parser) typeSpec() (Type, *ParseError) {
 			return nil, err
 		}
 
-		elemType, err := p.typeSpec()
+		elemType, err := p.templateArgType()
 		if err != nil {
 			return nil, err
 		}
 
+		// The size is a const-expression, as array's (Rust's
+		// maybe_array_size parses an expression).
 		var size Expr
 		if p.match(TokenComma) {
-			size, err = p.primary()
+			size, err = p.templateArgExpr()
 			if err != nil {
 				return nil, err
 			}
@@ -718,13 +1042,14 @@ func (p *Parser) typeSpec() (Type, *ParseError) {
 		if !p.check(TokenIdent) {
 			return nil, &ParseError{Message: "expected address space", Token: p.peek()}
 		}
-		addressSpace := p.advance().Lexeme
+		asTok := p.advance()
+		addressSpace := asTok.Lexeme
 
 		if err := p.expectErr(TokenComma); err != nil {
 			return nil, err
 		}
 
-		pointeeType, err := p.typeSpec()
+		pointeeType, err := p.templateArgType()
 		if err != nil {
 			return nil, err
 		}
@@ -741,9 +1066,10 @@ func (p *Parser) typeSpec() (Type, *ParseError) {
 		}
 
 		return &PtrType{
-			AddressSpace: addressSpace,
-			PointeeType:  pointeeType,
-			AccessMode:   accessMode,
+			AddressSpace:     addressSpace,
+			AddressSpaceSpan: WordSpan(Position{Line: asTok.Line, Column: asTok.Column}, asTok.Lexeme),
+			PointeeType:      pointeeType,
+			AccessMode:       accessMode,
 			Span: Span{
 				Start: Position{Line: tok.Line, Column: tok.Column},
 			},
@@ -763,7 +1089,7 @@ func (p *Parser) typeSpec() (Type, *ParseError) {
 		// Check for generic parameters: vec3<f32>
 		if p.match(TokenLess) {
 			for !p.check(TokenGreater) && !p.isAtEnd() {
-				paramType, err := p.typeSpec()
+				paramType, err := p.templateArgType()
 				if err != nil {
 					return nil, err
 				}
@@ -785,9 +1111,10 @@ func (p *Parser) typeSpec() (Type, *ParseError) {
 // block parses a block statement.
 func (p *Parser) block() (*BlockStmt, *ParseError) {
 	start := p.peek()
-	if err := p.expectErr(TokenLeftBrace); err != nil {
+	if err := p.openBrace(); err != nil {
 		return nil, err
 	}
+	defer p.closeBrace()
 
 	stmts := make([]Stmt, 0, 4) // most blocks have a few statements
 	for !p.check(TokenRightBrace) && !p.isAtEnd() {
@@ -812,8 +1139,21 @@ func (p *Parser) block() (*BlockStmt, *ParseError) {
 	}, nil
 }
 
-// statement parses a statement.
+// statement parses a statement. It counts toward the recursion limit, as
+// Rust's statement().
 func (p *Parser) statement() (Stmt, *ParseError) {
+	err := p.enterRecursion()
+	defer p.leaveRecursion()
+	if err != nil {
+		return nil, err
+	}
+	return p.statementKind()
+}
+
+// statementKind parses a statement without counting a recursion level: the
+// init and update clauses of a for header, which Rust parses without
+// statement().
+func (p *Parser) statementKind() (Stmt, *ParseError) {
 	switch {
 	case p.check(TokenReturn):
 		return p.returnStmt()
@@ -834,7 +1174,7 @@ func (p *Parser) statement() (Stmt, *ParseError) {
 	case p.check(TokenSwitch):
 		return p.switchStmt()
 	case p.check(TokenVar):
-		return p.varDecl(nil)
+		return p.varDecl(nil, true)
 	case p.check(TokenLet):
 		return p.letStmt()
 	case p.check(TokenConst):
@@ -873,40 +1213,66 @@ func (p *Parser) returnStmt() (*ReturnStmt, *ParseError) {
 	}, nil
 }
 
-// ifStmt parses an if statement.
+// ifStmt parses an if statement with its else-if chain.
+//
+// The chain is read in a loop, as Rust's statement() does, and nested
+// afterwards: `else if` blocks are siblings, so a long chain neither
+// recurses here nor counts toward the recursion or brace limits.
 func (p *Parser) ifStmt() (*IfStmt, *ParseError) {
-	start := p.advance() // consume 'if'
+	var chain []*IfStmt
+	var elseBlock *BlockStmt
+	// Each `else if` is nested in the one before it once lowered, and every
+	// later pass walks that nesting recursively, so each link counts as one
+	// statement level (see maxStatementDepth). Like Rust, a link is not a
+	// brace level: the 127 brace limit counts only real braces.
+	saved := p.statementDepth
+	defer func() { p.statementDepth = saved }()
+	for {
+		start := p.advance() // consume 'if'
 
-	cond, err := p.expression()
-	if err != nil {
-		return nil, err
-	}
-
-	body, err := p.block()
-	if err != nil {
-		return nil, err
-	}
-
-	var elseStmt Stmt
-	if p.match(TokenElse) {
-		if p.check(TokenIf) {
-			elseStmt, err = p.ifStmt()
-		} else {
-			elseStmt, err = p.block()
-		}
+		cond, err := p.expression()
 		if err != nil {
 			return nil, err
 		}
+
+		body, err := p.block()
+		if err != nil {
+			return nil, err
+		}
+
+		chain = append(chain, &IfStmt{
+			Condition: cond,
+			Body:      body,
+			Span: Span{
+				Start: Position{Line: start.Line, Column: start.Column},
+			},
+		})
+
+		if !p.match(TokenElse) {
+			break
+		}
+		if !p.check(TokenIf) {
+			elseBlock, err = p.block()
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
+		// The next link's body opens two levels above this one's start.
+		if p.statementDepth+2 > maxStatementDepth {
+			return nil, &ParseError{Message: errStatementChaining, Token: p.peek()}
+		}
+		p.statementDepth++
 	}
 
-	return &IfStmt{
-		Condition: cond,
-		Body:      body,
-		Else:      elseStmt,
-		Span: Span{
-			Start: Position{Line: start.Line, Column: start.Column},
-		},
-	}, nil
+	// Nest the chain: each `if` is the else of the one before it.
+	if elseBlock != nil {
+		chain[len(chain)-1].Else = elseBlock
+	}
+	for i := len(chain) - 1; i > 0; i-- {
+		chain[i-1].Else = chain[i]
+	}
+	return chain[0], nil
 }
 
 // forStmt parses a for statement.
@@ -921,7 +1287,7 @@ func (p *Parser) forStmt() (*ForStmt, *ParseError) {
 	var init Stmt
 	if !p.check(TokenSemicolon) {
 		p.inForHeader = true
-		s, err := p.statement()
+		s, err := p.statementKind()
 		p.inForHeader = false
 		if err != nil {
 			return nil, err
@@ -949,7 +1315,7 @@ func (p *Parser) forStmt() (*ForStmt, *ParseError) {
 	var update Stmt
 	if !p.check(TokenRightParen) {
 		p.inForHeader = true
-		s, err := p.statement()
+		s, err := p.statementKind()
 		p.inForHeader = false
 		if err != nil {
 			return nil, err
@@ -1006,9 +1372,10 @@ func (p *Parser) whileStmt() (*WhileStmt, *ParseError) {
 func (p *Parser) loopStmt() (*LoopStmt, *ParseError) {
 	start := p.advance() // consume 'loop'
 
-	if err := p.expectErr(TokenLeftBrace); err != nil {
+	if err := p.openBrace(); err != nil {
 		return nil, err
 	}
+	defer p.closeBrace()
 
 	// Parse body statements, stopping at 'continuing' or '}'
 	bodyStmts := make([]Stmt, 0, 4)
@@ -1061,9 +1428,10 @@ func (p *Parser) switchStmt() (*SwitchStmt, *ParseError) {
 		return nil, err
 	}
 
-	if err := p.expectErr(TokenLeftBrace); err != nil {
+	if err := p.openBrace(); err != nil {
 		return nil, err
 	}
+	defer p.closeBrace()
 
 	var cases []*SwitchCaseClause
 	for !p.check(TokenRightBrace) && !p.isAtEnd() {
@@ -1264,7 +1632,12 @@ func (p *Parser) letStmt() (*ConstDecl, *ParseError) {
 // exprOrAssignStmt parses an expression statement or assignment.
 func (p *Parser) exprOrAssignStmt() (Stmt, *ParseError) {
 	start := p.peek()
-	expr, err := p.expression()
+	// Not expression(): Rust parses a call statement's arguments one
+	// recursion level below the statement, and counting this outer
+	// expression would put them two below. An assignment's left side then
+	// counts one level fewer than Rust's lhs_expression, which only accepts
+	// more, never less.
+	expr, err := p.logicalOr()
 	if err != nil {
 		return nil, err
 	}
@@ -1290,6 +1663,7 @@ func (p *Parser) exprOrAssignStmt() (Stmt, *ParseError) {
 			Span: Span{
 				Start: Position{Line: start.Line, Column: start.Column},
 			},
+			Increment: true,
 		}, nil
 	}
 
@@ -1326,13 +1700,24 @@ func (p *Parser) exprOrAssignStmt() (Stmt, *ParseError) {
 
 // expression parses an expression.
 func (p *Parser) expression() (Expr, *ParseError) {
+	err := p.enterRecursion()
+	defer p.leaveRecursion()
+	if err != nil {
+		return nil, err
+	}
 	return p.logicalOr()
 }
 
 // templateArgExpr parses an expression inside a template argument list.
 // It handles shift/arithmetic operators but stops at > and >= tokens
-// to avoid consuming the template-closing >.
+// to avoid consuming the template-closing >. It is Rust's expression() in a
+// template list, so it counts toward the recursion limit.
 func (p *Parser) templateArgExpr() (Expr, *ParseError) {
+	err := p.enterRecursion()
+	defer p.leaveRecursion()
+	if err != nil {
+		return nil, err
+	}
 	return p.templateShift()
 }
 
@@ -1342,6 +1727,7 @@ func (p *Parser) templateShift() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	// Only allow left-shift (<<) inside template args, not right-shift (>>)
 	for p.check(TokenLessLess) {
@@ -1350,13 +1736,12 @@ func (p *Parser) templateShift() (Expr, *ParseError) {
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    op.Kind,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, op.Kind, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1366,19 +1751,19 @@ func (p *Parser) logicalOr() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.match(TokenPipePipe) {
 		right, err := p.logicalAnd()
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    TokenPipePipe,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, TokenPipePipe, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1388,19 +1773,19 @@ func (p *Parser) logicalAnd() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.match(TokenAmpAmp) {
 		right, err := p.bitwiseOr()
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    TokenAmpAmp,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, TokenAmpAmp, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1410,19 +1795,19 @@ func (p *Parser) bitwiseOr() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.match(TokenPipe) {
 		right, err := p.bitwiseXor()
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    TokenPipe,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, TokenPipe, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1432,19 +1817,19 @@ func (p *Parser) bitwiseXor() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.match(TokenCaret) {
 		right, err := p.bitwiseAnd()
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    TokenCaret,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, TokenCaret, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1454,19 +1839,19 @@ func (p *Parser) bitwiseAnd() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.match(TokenAmpersand) {
 		right, err := p.equality()
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    TokenAmpersand,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, TokenAmpersand, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1476,6 +1861,7 @@ func (p *Parser) equality() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.check(TokenEqualEqual) || p.check(TokenBangEqual) {
 		op := p.advance()
@@ -1483,13 +1869,12 @@ func (p *Parser) equality() (Expr, *ParseError) {
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    op.Kind,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, op.Kind, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1499,6 +1884,7 @@ func (p *Parser) comparison() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.check(TokenLess) || p.check(TokenGreater) ||
 		p.check(TokenLessEqual) || p.check(TokenGreaterEqual) {
@@ -1507,13 +1893,12 @@ func (p *Parser) comparison() (Expr, *ParseError) {
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    op.Kind,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, op.Kind, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1523,6 +1908,7 @@ func (p *Parser) shift() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.check(TokenLessLess) || p.check(TokenGreaterGreater) {
 		op := p.advance()
@@ -1530,13 +1916,12 @@ func (p *Parser) shift() (Expr, *ParseError) {
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    op.Kind,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, op.Kind, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1546,6 +1931,7 @@ func (p *Parser) additive() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.check(TokenPlus) || p.check(TokenMinus) {
 		op := p.advance()
@@ -1553,13 +1939,12 @@ func (p *Parser) additive() (Expr, *ParseError) {
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    op.Kind,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, op.Kind, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
@@ -1569,6 +1954,7 @@ func (p *Parser) multiplicative() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	h := p.exprHeight
 
 	for p.check(TokenStar) || p.check(TokenSlash) || p.check(TokenPercent) {
 		op := p.advance()
@@ -1576,35 +1962,49 @@ func (p *Parser) multiplicative() (Expr, *ParseError) {
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{
-			Left:  left,
-			Op:    op.Kind,
-			Right: right,
+		if left, h, err = p.binaryNode(left, h, op.Kind, right); err != nil {
+			return nil, err
 		}
 	}
 
+	p.exprHeight = h
 	return left, nil
 }
 
 // unary parses unary expressions.
+//
+// The prefix operators are collected in a loop and applied innermost first,
+// as Rust's unary_expression: a chain of them neither recurses nor counts
+// toward the recursion limit.
 func (p *Parser) unary() (Expr, *ParseError) {
-	if p.check(TokenMinus) || p.check(TokenBang) || p.check(TokenTilde) ||
+	var ops []Token
+	for p.check(TokenMinus) || p.check(TokenBang) || p.check(TokenTilde) ||
 		p.check(TokenAmpersand) || p.check(TokenStar) {
-		op := p.advance()
-		operand, err := p.unary()
-		if err != nil {
+		ops = append(ops, p.advance())
+	}
+
+	expr, err := p.postfix()
+	if err != nil {
+		return nil, err
+	}
+	if len(ops) > 0 {
+		h := p.exprHeight + len(ops)
+		if err := p.checkExprHeight(h, ops[0]); err != nil {
 			return nil, err
 		}
-		return &UnaryExpr{
+		p.exprHeight = h
+	}
+	for i := len(ops) - 1; i >= 0; i-- {
+		op := ops[i]
+		expr = &UnaryExpr{
 			Op:      op.Kind,
-			Operand: operand,
+			Operand: expr,
 			Span: Span{
 				Start: Position{Line: op.Line, Column: op.Column},
 			},
-		}, nil
+		}
 	}
-
-	return p.postfix()
+	return expr, nil
 }
 
 // postfix parses postfix expressions (calls, indexing, member access).
@@ -1613,22 +2013,29 @@ func (p *Parser) postfix() (Expr, *ParseError) {
 	if err != nil {
 		return nil, err
 	}
+	// h is the height of expr; each postfix operation adds a level over
+	// the higher of expr and its operands.
+	h := p.exprHeight
 
 	for {
+		start := p.peek()
 		if p.match(TokenLeftParen) {
 			// Function call
 			args := make([]Expr, 0, 4)
+			argsHeight := 0
 			for !p.check(TokenRightParen) && !p.isAtEnd() {
 				arg, err := p.expression()
 				if err != nil {
 					return nil, err
 				}
+				argsHeight = max(argsHeight, p.exprHeight)
 				args = append(args, arg)
 				if !p.match(TokenComma) {
 					break
 				}
 			}
 			p.expect(TokenRightParen)
+			h = 1 + max(h, argsHeight)
 
 			if ident, ok := expr.(*Ident); ok {
 				expr = &CallExpr{
@@ -1648,6 +2055,7 @@ func (p *Parser) postfix() (Expr, *ParseError) {
 				return nil, err
 			}
 			p.expect(TokenRightBracket)
+			h = 1 + max(h, p.exprHeight)
 			expr = &IndexExpr{
 				Expr:  expr,
 				Index: index,
@@ -1658,6 +2066,7 @@ func (p *Parser) postfix() (Expr, *ParseError) {
 				return nil, &ParseError{Message: errExpectedMemberName, Token: p.peek()}
 			}
 			member := p.advance()
+			h++
 			expr = &MemberExpr{
 				Expr:   expr,
 				Member: member.Lexeme,
@@ -1665,14 +2074,19 @@ func (p *Parser) postfix() (Expr, *ParseError) {
 		} else {
 			break
 		}
+		if err := p.checkExprHeight(h, start); err != nil {
+			return nil, err
+		}
 	}
 
+	p.exprHeight = h
 	return expr, nil
 }
 
 // primary parses primary expressions.
 func (p *Parser) primary() (Expr, *ParseError) {
 	tok := p.peek()
+	p.exprHeight = 1 // a leaf; the cases below that have operands raise it
 
 	switch tok.Kind {
 	case TokenIntLiteral, TokenFloatLiteral:
@@ -1702,7 +2116,7 @@ func (p *Parser) primary() (Expr, *ParseError) {
 			if err := p.expectErr(TokenLess); err != nil {
 				return nil, err
 			}
-			targetType, err := p.typeSpec()
+			targetType, err := p.templateArgType()
 			if err != nil {
 				return nil, err
 			}
@@ -1717,6 +2131,10 @@ func (p *Parser) primary() (Expr, *ParseError) {
 				return nil, err
 			}
 			if err := p.expectErr(TokenRightParen); err != nil {
+				return nil, err
+			}
+			p.exprHeight++ // over its argument
+			if err := p.checkExprHeight(p.exprHeight, tok); err != nil {
 				return nil, err
 			}
 			return &BitcastExpr{
@@ -1753,6 +2171,9 @@ func (p *Parser) primary() (Expr, *ParseError) {
 			if err != nil {
 				return nil, err
 			}
+			// The type's template expressions are not operands; postfix
+			// adds the constructor arguments.
+			p.exprHeight = 1
 			return &ConstructExpr{
 				Type: typeExpr,
 				Span: Span{
@@ -1768,25 +2189,113 @@ func (p *Parser) primary() (Expr, *ParseError) {
 	}
 }
 
+// Nesting limits
+
+// enterRecursion counts one more nested production, as Rust's
+// Parser::track_recursion, and fails once the depth reaches
+// maxRecursionDepth. Every call is paired with a deferred leaveRecursion,
+// so the depth unwinds on error paths too.
+func (p *Parser) enterRecursion() *ParseError {
+	p.recursionDepth++
+	if p.recursionDepth >= maxRecursionDepth {
+		return &ParseError{
+			Message: errInternalFrontEnd,
+			Token:   p.peek(),
+			Notes:   []string{noteRecursionLimit},
+		}
+	}
+	return nil
+}
+
+func (p *Parser) leaveRecursion() {
+	p.recursionDepth--
+}
+
+// openBrace consumes the `{` of a brace-enclosed statement and enters one
+// more brace level, as Rust's increase_brace_nesting. On success the caller
+// defers closeBrace.
+func (p *Parser) openBrace() *ParseError {
+	brace := p.peek()
+	if err := p.expectErr(TokenLeftBrace); err != nil {
+		return err
+	}
+	if p.braceNesting+1 > maxBraceNesting {
+		return &ParseError{
+			Message: errBraceNestingLimit,
+			Token:   brace,
+			Label:   labelBraceNestingLimit,
+			Notes:   []string{fmt.Sprintf("nesting limit is currently set to %d", maxBraceNesting)},
+		}
+	}
+	if p.statementDepth+1 > maxStatementDepth {
+		return &ParseError{Message: errStatementChaining, Token: brace}
+	}
+	p.braceNesting++
+	p.statementDepth++
+	return nil
+}
+
+func (p *Parser) closeBrace() {
+	p.braceNesting--
+	p.statementDepth--
+}
+
+// checkExprHeight fails when an expression of height h (in nodes) is
+// deeper than maxExpressionDepth edges.
+func (p *Parser) checkExprHeight(h int, at Token) *ParseError {
+	if h-1 > maxExpressionDepth {
+		return &ParseError{Message: errExpressionDepth, Token: at}
+	}
+	return nil
+}
+
+// binaryNode builds `left op right`, where leftHeight is left's height and
+// p.exprHeight right's, and returns it with its own height.
+func (p *Parser) binaryNode(left Expr, leftHeight int, op TokenKind, right Expr) (Expr, int, *ParseError) {
+	h := 1 + max(leftHeight, p.exprHeight)
+	if err := p.checkExprHeight(h, p.previous()); err != nil {
+		return nil, 0, err
+	}
+	return &BinaryExpr{Left: left, Op: op, Right: right}, h, nil
+}
+
+// templateArgType parses a type written as a template argument
+// (`array<T>`, `vec3<T>`, `ptr<function, T>`, `bitcast<T>`). Rust parses
+// every template argument with expression(), so each one counts toward the
+// recursion limit; the outermost type of a declaration does not.
+func (p *Parser) templateArgType() (Type, *ParseError) {
+	err := p.enterRecursion()
+	defer p.leaveRecursion()
+	if err != nil {
+		return nil, err
+	}
+	return p.typeSpec()
+}
+
 // Helper methods
 
 func (p *Parser) advance() Token {
-	if !p.isAtEnd() {
-		p.current++
+	if p.cur.Kind == TokenEOF {
+		// Match the slice-cursor behavior: advancing at EOF returns the last
+		// consumed token and does not move.
+		return p.prev
 	}
-	return p.previous()
+	p.prev = p.cur
+	p.cur = p.lexer.Next()
+	p.reportLexerError()
+	return p.prev
 }
 
 func (p *Parser) peek() Token {
-	return p.tokens[p.current]
+	return p.cur
 }
 
 func (p *Parser) previous() Token {
-	return p.tokens[p.current-1]
+	return p.prev
 }
 
 func (p *Parser) isAtEnd() bool {
-	return p.peek().Kind == TokenEOF
+	return p.cur.Kind == TokenEOF
 }
 
 func (p *Parser) check(kind TokenKind) bool {
@@ -1869,9 +2378,9 @@ func (p *Parser) expectTemplateClose() *ParseError {
 // splitGreaterGreater splits a >> token into two > tokens, consuming the first.
 // This handles the WGSL angle bracket ambiguity in nested template args (e.g., vec3<f32>>).
 func (p *Parser) splitGreaterGreater() {
-	tok := p.tokens[p.current]
+	tok := p.cur
 	// Replace >> with a single > at position+1
-	p.tokens[p.current] = Token{
+	p.cur = Token{
 		Kind:   TokenGreater,
 		Lexeme: ">",
 		Line:   tok.Line,
@@ -1883,9 +2392,9 @@ func (p *Parser) splitGreaterGreater() {
 // splitGreaterEqual splits a >= token into > and = tokens, consuming the >.
 // This handles the WGSL template disambiguation: array<i32, 1 << 1>=...
 func (p *Parser) splitGreaterEqual() {
-	tok := p.tokens[p.current]
+	tok := p.cur
 	// Replace >= with = at position+1
-	p.tokens[p.current] = Token{
+	p.cur = Token{
 		Kind:   TokenEqual,
 		Lexeme: "=",
 		Line:   tok.Line,
@@ -1896,9 +2405,9 @@ func (p *Parser) splitGreaterEqual() {
 
 // splitGreaterGreaterEqual splits a >>= token into > and >= tokens, consuming the >.
 func (p *Parser) splitGreaterGreaterEqual() {
-	tok := p.tokens[p.current]
+	tok := p.cur
 	// Replace >>= with >= at position+1
-	p.tokens[p.current] = Token{
+	p.cur = Token{
 		Kind:   TokenGreaterEqual,
 		Lexeme: ">=",
 		Line:   tok.Line,

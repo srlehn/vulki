@@ -6,6 +6,20 @@ type Expression struct {
 	Kind ExpressionKind
 }
 
+// NeedsPreEmit reports whether e is evaluated before the function runs and
+// must not be covered by an Emit statement (Rust naga's
+// Expression::needs_pre_emit): a literal, a constant, an override, a zero
+// value, a global or local variable or a function argument.
+func (e Expression) NeedsPreEmit() bool {
+	switch e.Kind.(type) {
+	case Literal, ExprConstant, ExprOverride, ExprZeroValue,
+		ExprGlobalVariable, ExprFunctionArgument, ExprLocalVariable:
+		return true
+	default:
+		return false
+	}
+}
+
 // ExpressionKind represents the different kinds of expressions.
 type ExpressionKind interface {
 	expressionKind()
@@ -39,6 +53,18 @@ func (LiteralF16) literalValue() {}
 type LiteralF32 float32
 
 func (LiteralF32) literalValue() {}
+
+// LiteralU16 represents a 16-bit unsigned integer literal (u16, enable
+// wgpu_int16; Rust naga's Literal::U16).
+type LiteralU16 uint16
+
+func (LiteralU16) literalValue() {}
+
+// LiteralI16 represents a 16-bit signed integer literal (i16, enable
+// wgpu_int16; Rust naga's Literal::I16).
+type LiteralI16 int16
+
+func (LiteralI16) literalValue() {}
 
 // LiteralU32 represents a 32-bit unsigned integer literal.
 type LiteralU32 uint32
@@ -171,7 +197,7 @@ func (ExprGlobalVariable) expressionKind() {}
 // ExprLocalVariable references a local variable.
 // Produces a pointer to the variable's value.
 type ExprLocalVariable struct {
-	Variable uint32 // Index into Function.LocalVars
+	Variable LocalVariableHandle // Index into Function.LocalVars
 }
 
 func (ExprLocalVariable) expressionKind() {}
@@ -182,110 +208,6 @@ type ExprLoad struct {
 }
 
 func (ExprLoad) expressionKind() {}
-
-// ExprAlias is a transparent passthrough that resolves to another expression.
-//
-// # Backend visibility invariant
-//
-// ExprAlias is a DXIL-internal IR kind. It MUST NOT appear in any module
-// produced by parsing alone: the WGSL frontend never synthesizes it.
-// The only production site is the DXIL backend's mem2reg pass
-// (dxil/internal/passes/mem2reg). Other backends (MSL/GLSL/HLSL/SPIR-V)
-// process the original module (or their own CloneModuleForOverrides
-// clone) and never invoke mem2reg, so they never observe this kind.
-// Their expression-kind type switches treat unknown kinds as errors
-// (e.g. msl/expressions.go writeExpressionInline default returns
-// "unsupported expression kind"), which gives a clear failure mode if
-// the invariant is ever violated.
-//
-// The runtime invariant is verified by TestNoDxilOnlyKindsAfterParse
-// in package ir, which parses every shader in snapshot/testdata/in
-// and asserts no ExprAlias / ExprPhi appears in the resulting module.
-//
-// # Production
-//
-// It is produced by the DXIL backend's mem2reg pass when a promoted local
-// variable's load is rewritten to refer directly to the value last stored
-// into that variable (or, on the first load, to the variable's initializer
-// or a zero value). The DXIL emitter resolves it by returning the source
-// expression's value ID without emitting any instruction of its own.
-//
-// Reference parity: corresponds to the value-substitution step inside LLVM's
-// PromoteMemoryToRegister pass — once an alloca is promoted, every load is
-// rewritten to use the dominating store's stored value, and the load
-// instruction is erased. We achieve the same effect at the IR level with
-// this alias indirection so the existing emit pipeline continues to walk
-// the function's expression arena unmodified.
-type ExprAlias struct {
-	Source ExpressionHandle
-}
-
-func (ExprAlias) expressionKind() {}
-
-// PhiPredKey identifies which structured-CFG predecessor an ExprPhi
-// incoming value flows from. Reference: LLVM PromoteMemoryToRegister.cpp
-// rename pass tracks IncomingVals per predecessor BB; in our structured
-// IR the predecessor is one of a small set of named edges.
-type PhiPredKey uint8
-
-const (
-	// PhiPredIfAccept — value at end of StmtIf.Accept body.
-	PhiPredIfAccept PhiPredKey = iota
-	// PhiPredIfReject — value at end of StmtIf.Reject body (or pre-if value
-	// when Reject is empty / variable not stored there).
-	PhiPredIfReject
-	// PhiPredLoopInit — value at loop header from the pre-loop fall-through edge.
-	PhiPredLoopInit
-	// PhiPredLoopBackEdge — value at loop header from the back-edge
-	// (end of StmtLoop.Continuing or StmtLoop.Body when Continuing is empty).
-	PhiPredLoopBackEdge
-	// PhiPredSwitchCase — base for switch-case predecessors. The actual
-	// predecessor index = uint(PhiPredSwitchCase) + caseIdx, encoded in the
-	// CaseIdx field on PhiIncoming.
-	PhiPredSwitchCase
-	// PhiPredFallThrough — pre-construct value (e.g. into a switch merge
-	// when no case writes to the variable; rarely used in practice but kept
-	// for completeness).
-	PhiPredFallThrough
-)
-
-// PhiIncoming is one (predecessor, value) pair attached to an ExprPhi.
-// PredKey identifies the structured-CFG edge the value flows along.
-// CaseIdx is meaningful only when PredKey == PhiPredSwitchCase.
-type PhiIncoming struct {
-	PredKey PhiPredKey
-	CaseIdx uint32
-	Value   ExpressionHandle
-}
-
-// ExprPhi is an SSA phi node merging values from multiple structured-CFG
-// predecessors.
-//
-// # Backend visibility invariant
-//
-// Same as ExprAlias: DXIL-internal kind, never produced by parsing alone,
-// only synthesized by dxil/internal/passes/mem2reg. Verified by
-// TestNoDxilOnlyKindsAfterParse in package ir.
-//
-// # Production
-//
-// Produced by the DXIL backend's mem2reg pass at if/switch merge points
-// and at loop headers when a promoted local variable is stored on more
-// than one incoming path. The DXIL emitter lowers it to LLVM's
-// FUNC_CODE_INST_PHI at the bitcode-level basic-block prologue, with
-// each incoming value's per-predecessor value-ID resolved via emit-time
-// snapshots taken at the end of each predecessor branch.
-//
-// Reference parity: matches LLVM PromoteMemoryToRegister.cpp's phi
-// insertion at the iterated dominance frontier of defining blocks.
-// Structured CFG makes IDF computation trivial: the merge point is
-// the statement after the StmtIf/StmtSwitch, or the header of a
-// StmtLoop body.
-type ExprPhi struct {
-	Incoming []PhiIncoming
-}
-
-func (ExprPhi) expressionKind() {}
 
 // ExprImageSample samples a point from a sampled or depth image.
 type ExprImageSample struct {
@@ -384,6 +306,33 @@ func (ImageQueryNumLayers) imageQuery() {}
 type ImageQueryNumSamples struct{}
 
 func (ImageQueryNumSamples) imageQuery() {}
+
+// ImageQueryLod queries the levels of detail a sample at Coordinate would use:
+// component x is the level the sampler selects, component y the unclamped
+// level. It is GLSL's textureQueryLod and SPIR-V's OpImageQueryLod, whose
+// result is that float2.
+//
+// Rust naga's ImageQuery has no counterpart: no Rust frontend produces this
+// query and no Rust backend writes it, so this is a deviation from Rust, kept
+// because a GLSL source this frontend accepts must lower to IR the backends
+// can write.
+//
+// The query carries its sampler and coordinate rather than deriving them from
+// ExprImageQuery.Image: SPIR-V's operand set is exactly
+// {sampled image, coordinate}, the sampled image is OpTypeSampledImage, and
+// this IR has no value that combines an image with a sampler (Rust reaches a
+// sampling instruction through Expression::ImageSample, which performs the
+// sample rather than naming the pair). The MSL and HLSL writers need both for
+// calculate_*_lod / CalculateLevelOfDetail as well, so an ImageQueryLod
+// without them could not be written by any backend. The coordinate is the
+// spatial texture coordinate without the array layer, which is what
+// textureQueryLod takes.
+type ImageQueryLod struct {
+	Sampler    ExpressionHandle
+	Coordinate ExpressionHandle
+}
+
+func (ImageQueryLod) imageQuery() {}
 
 // ExprUnary applies a unary operator to an expression.
 type ExprUnary struct {
@@ -571,17 +520,17 @@ const (
 	MathRefract      // Refract vector
 
 	// Computational functions
-	MathSign        // Sign of value (-1, 0, or 1)
-	MathFma         // Fused multiply-add
-	MathMix         // Linear interpolation
-	MathStep        // Step function
-	MathSmoothStep  // Smooth step function
-	MathSqrt        // Square root
-	MathInverseSqrt // Inverse square root
-	MathInverse     // Matrix inverse
-	MathTranspose   // Matrix transpose
-	MathDeterminant // Matrix determinant
-	MathQuantizeF16 // Round to 16-bit float precision
+	MathSign          // Sign of value (-1, 0, or 1)
+	MathFma           // Fused multiply-add
+	MathMix           // Linear interpolation
+	MathStep          // Step function
+	MathSmoothStep    // Smooth step function
+	MathSqrt          // Square root
+	MathInverseSqrt   // Inverse square root
+	MathInverse       // Matrix inverse
+	MathTranspose     // Matrix transpose
+	MathDeterminant   // Matrix determinant
+	MathQuantizeToF16 // Round to 16-bit float precision
 
 	// Bit manipulation functions
 	MathCountTrailingZeros // Count trailing zero bits
@@ -650,8 +599,12 @@ type ExprAtomicResult struct {
 func (ExprAtomicResult) expressionKind() {}
 
 // ExprWorkGroupUniformLoadResult represents the result of a workgroup uniform load.
-// Created by StmtWorkGroupUniformLoad, holds the loaded value.
-type ExprWorkGroupUniformLoadResult struct{}
+// Created by StmtWorkGroupUniformLoad, holds the loaded value. Ty is the type
+// of that value: the pointee, or T for an atomic<T> (Rust naga's
+// WorkGroupUniformLoadResult { ty }).
+type ExprWorkGroupUniformLoadResult struct {
+	Ty TypeHandle
+}
 
 func (ExprWorkGroupUniformLoadResult) expressionKind() {}
 
@@ -677,8 +630,9 @@ type ExprSubgroupBallotResult struct{}
 
 func (ExprSubgroupBallotResult) expressionKind() {}
 
-// ExprSubgroupOperationResult represents the result of a SubgroupCollectiveOperation
-// or SubgroupGather statement. The Type field holds the result type.
+// ExprSubgroupOperationResult represents the result of a subgroup operation
+// statement: SubgroupCollectiveOperation, SubgroupGather, SubgroupElect and
+// SubgroupBallotBit. The Type field holds the result type.
 type ExprSubgroupOperationResult struct {
 	Type TypeHandle
 }
@@ -698,6 +652,12 @@ const (
 	SubgroupOperationAnd
 	SubgroupOperationOr
 	SubgroupOperationXor
+	// SubgroupOperationAllEqual is subgroupAllEqual / OpGroupNonUniformAllEqual:
+	// true when the argument is the same for all active invocations. It is a
+	// reduction only — no scan form exists — and its result type is bool, not
+	// the argument's type. Appended after Xor so the existing values keep
+	// their numbers. Rust naga has no AllEqual (card P2-IR-038, ADR-014).
+	SubgroupOperationAllEqual
 )
 
 // CollectiveOperation represents how subgroup results are combined.
@@ -707,6 +667,17 @@ const (
 	CollectiveReduce        CollectiveOperation = iota // Reduce across all invocations
 	CollectiveInclusiveScan                            // Inclusive prefix scan
 	CollectiveExclusiveScan                            // Exclusive prefix scan
+	// CollectiveOperationClusteredReduce is the clustered reduction of the
+	// clustered subgroup family (GLSL's subgroupClustered<op>, SPIR-V's
+	// ClusteredReduce group operation): the operation is computed within each
+	// cluster of ClusterSize consecutive invocations. GLSL defines the cluster
+	// size as "an integral constant expression. At least 1. A power of 2."
+	// (GL_KHR_shader_subgroup §3.8), so StmtSubgroupCollectiveOperation stores
+	// it as a constant, and this operation is the only reader of that field.
+	// Appended after ExclusiveScan so the existing values keep their numbers.
+	// Rust naga has no clustered operation (the valid::SubgroupOperationSet bit
+	// 6 it reserved stays commented out there) — card P2-IR-040, ADR-014 D4.
+	CollectiveOperationClusteredReduce
 )
 
 // GatherMode represents the specific behavior of a SubgroupGather statement.

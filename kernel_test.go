@@ -181,6 +181,8 @@ func TestKernelUniformBindingDirectVulkan(t *testing.T) {
 }
 
 const fullSubgroupLaneWGSL = `
+enable subgroups;
+
 struct Values {
     data: array<u32, 64>,
 }
@@ -263,6 +265,8 @@ func TestKernelFullSubgroupsDirectVulkan(t *testing.T) {
 }
 
 const subgroupSizeReportWGSL = `
+enable subgroups;
+
 struct Values {
     data: array<u32, 64>,
 }
