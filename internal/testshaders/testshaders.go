@@ -82,6 +82,12 @@ var SubgroupOperations string
 //go:embed subgroup_size_report.wgsl
 var SubgroupSizeReport string
 
+// SumLoop stores the sum of the runtime-sized array at binding 0 in its first
+// element, using a loop and no all() call.
+//
+//go:embed sum_loop.wgsl
+var SumLoop string
+
 // UniformParameter stores local index times factor plus bias from the
 // uniform block at binding 0 into four u32 values at binding 1.
 //

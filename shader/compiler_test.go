@@ -288,6 +288,24 @@ func TestCompileRestrictsBufferIndices(t *testing.T) {
 	t.Fatal("module has no UMin bounding the buffer index")
 }
 
+// Compile keeps the compiler's loop bounding: every loop gets a vec2<u32>
+// counter whose all-zero test is the only OpAll in a source without all().
+func TestCompileBoundsLoops(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	module, err := Compile(testshaders.SumLoop)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	const opAll = 155
+	for _, instruction := range spirvInstructions(t, module) {
+		if instruction[0]&0xffff == opAll {
+			return
+		}
+	}
+	t.Fatal("module has no loop counter test")
+}
+
 // spirvInstructions splits a module after its five-word header into
 // instructions, each starting with its word count and opcode word.
 func spirvInstructions(t *testing.T, module []byte) [][]uint32 {

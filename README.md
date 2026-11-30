@@ -214,10 +214,12 @@ Kernels that use subgroup builtins or operations must start with the
 `enable subgroups;` directive, which Naga 0.22 enforces as WGSL requires.
 `shader.Compile` inserts bounds checks: an out-of-bounds array, vector,
 matrix, or buffer index is replaced with the last valid index, as WebGPU
-requires, because vulki does not enable Vulkan's robust buffer access. Loops
-get no inserted counters. Validation admits subgroup operations and rejects
-every other optional WGSL feature, such as 16- and 64-bit scalar types,
-because vulki enables no Vulkan device feature for them.
+requires, because vulki does not enable Vulkan's robust buffer access. Every
+loop also carries a counter that eventually breaks out of it, so a driver
+compiler cannot treat the loop as endless, which is undefined behavior.
+Validation admits subgroup operations and rejects every other optional WGSL
+feature, such as 16- and 64-bit scalar types, because vulki enables no Vulkan
+device feature for them.
 
 Use `BufferUniform` for a fixed-size `var<uniform>` parameter block. Uniform
 bindings are read-only, and the bound buffer must not exceed

@@ -105,13 +105,15 @@ func defaultCompileConfig() compileConfig {
 const allowedCapabilities = valid.CapSubgroup | valid.CapSubgroupBarrier
 
 // nagaOptions maps config onto the compiler options. Beyond the version and
-// debug choices it keeps the compiler's default bounds checks: an
-// out-of-bounds array, vector, matrix, or buffer index is replaced with the
-// last valid one, because vulki does not enable Vulkan's robust buffer access
-// and an unchecked out-of-bounds access is undefined behavior. Loops get no
-// inserted counters, so they keep the instructions their source spells out;
-// the validator admits only allowedCapabilities. Integer division helpers and
-// workgroup memory zeroing keep the compiler defaults.
+// debug choices it keeps the compiler's safety defaults. An out-of-bounds
+// array, vector, matrix, or buffer index is replaced with the last valid one,
+// because vulki does not enable Vulkan's robust buffer access and an
+// unchecked out-of-bounds access is undefined behavior. Every loop carries a
+// counter that eventually breaks out of it, because an endless loop is
+// undefined behavior too: a driver compiler may delete such a loop and the
+// bounds checks around it. The validator admits only allowedCapabilities.
+// Integer division helpers, workgroup memory zeroing, and ray-query
+// initialization tracking keep the compiler defaults as well.
 func (config compileConfig) nagaOptions() naga.CompileOptions {
 	options := naga.DefaultOptions()
 	switch config.version {
@@ -121,8 +123,6 @@ func (config compileConfig) nagaOptions() naga.CompileOptions {
 		options.SPIRV.Version = spirv.Version1_3
 	}
 	options.SPIRV.Debug = config.debug
-	options.SPIRV.SkipLoopBounding = true
-	options.SPIRV.SkipRayQueryInitTracking = true
 	options.Capabilities = allowedCapabilities
 	options.SkipValidation = config.skipValidation
 	return options
