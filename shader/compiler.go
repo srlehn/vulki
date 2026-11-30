@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/gogpu/naga"
-	"github.com/gogpu/naga/backend"
 	"github.com/gogpu/naga/spirv"
 	"github.com/gogpu/naga/valid"
 )
@@ -106,11 +105,13 @@ func defaultCompileConfig() compileConfig {
 const allowedCapabilities = valid.CapSubgroup | valid.CapSubgroupBarrier
 
 // nagaOptions maps config onto the compiler options. Beyond the version and
-// debug choices it fixes the code generation policy Compile has always used:
-// no inserted index or buffer bounds checks and no inserted loop counters, so
-// kernels keep the instructions their source spells out; the validator admits
-// only allowedCapabilities. Integer division helpers and workgroup memory
-// zeroing keep the compiler defaults, which match the earlier output.
+// debug choices it keeps the compiler's default bounds checks: an
+// out-of-bounds array, vector, matrix, or buffer index is replaced with the
+// last valid one, because vulki does not enable Vulkan's robust buffer access
+// and an unchecked out-of-bounds access is undefined behavior. Loops get no
+// inserted counters, so they keep the instructions their source spells out;
+// the validator admits only allowedCapabilities. Integer division helpers and
+// workgroup memory zeroing keep the compiler defaults.
 func (config compileConfig) nagaOptions() naga.CompileOptions {
 	options := naga.DefaultOptions()
 	switch config.version {
@@ -122,12 +123,6 @@ func (config compileConfig) nagaOptions() naga.CompileOptions {
 	options.SPIRV.Debug = config.debug
 	options.SPIRV.SkipLoopBounding = true
 	options.SPIRV.SkipRayQueryInitTracking = true
-	options.SPIRV.BoundsCheckPolicies = backend.BoundsCheckPolicies{
-		Index:        backend.BoundsCheckUnchecked,
-		Buffer:       backend.BoundsCheckUnchecked,
-		ImageLoad:    backend.BoundsCheckUnchecked,
-		BindingArray: backend.BoundsCheckUnchecked,
-	}
 	options.Capabilities = allowedCapabilities
 	options.SkipValidation = config.skipValidation
 	return options

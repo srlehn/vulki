@@ -57,6 +57,12 @@ var IndirectDouble string
 //go:embed int16_storage.wgsl
 var Int16Storage string
 
+// OutOfBoundsIndex stores 7 at the runtime-sized binding 1 under the index
+// held in the first u32 of binding 0, which tests set past the end.
+//
+//go:embed out_of_bounds_index.wgsl
+var OutOfBoundsIndex string
+
 // OverrideWorkgroup sizes its workgroup with an override whose default is 8
 // and stores that value at each global invocation of binding 0.
 //

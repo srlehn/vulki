@@ -267,25 +267,62 @@ func TestCompileAppliesOverrideDefaults(t *testing.T) {
 	}
 }
 
+// Compile keeps the compiler's Restrict policy, which bounds a runtime buffer
+// index by its unsigned minimum with the last valid index.
+func TestCompileRestrictsBufferIndices(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	module, err := Compile(testshaders.OutOfBoundsIndex)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	const (
+		opExtInst = 12
+		glslUMin  = 38
+	)
+	for _, instruction := range spirvInstructions(t, module) {
+		if instruction[0]&0xffff == opExtInst && len(instruction) >= 5 && instruction[4] == glslUMin {
+			return
+		}
+	}
+	t.Fatal("module has no UMin bounding the buffer index")
+}
+
+// spirvInstructions splits a module after its five-word header into
+// instructions, each starting with its word count and opcode word.
+func spirvInstructions(t *testing.T, module []byte) [][]uint32 {
+	t.Helper()
+	if len(module) < 20 || len(module)%4 != 0 {
+		t.Fatalf("SPIR-V module has %d bytes", len(module))
+	}
+	words := make([]uint32, len(module)/4)
+	for index := range words {
+		words[index] = binary.LittleEndian.Uint32(module[4*index:])
+	}
+	var instructions [][]uint32
+	for index := 5; index < len(words); {
+		count := int(words[index] >> 16)
+		if count == 0 || index+count > len(words) {
+			t.Fatalf("malformed SPIR-V instruction at word %d", index)
+		}
+		instructions = append(instructions, words[index:index+count])
+		index += count
+	}
+	return instructions
+}
+
 // spirvLocalSize returns the operands of the module's LocalSize execution
-// mode, walking the instruction stream after the five-word header.
+// mode.
 func spirvLocalSize(t *testing.T, module []byte) ([3]uint32, bool) {
 	t.Helper()
 	const (
 		opExecutionMode = 16
 		localSizeMode   = 17
 	)
-	word := func(index int) uint32 { return binary.LittleEndian.Uint32(module[4*index:]) }
-	for index := 5; 4*index+4 <= len(module); {
-		instruction := word(index)
-		count, opcode := int(instruction>>16), instruction&0xffff
-		if count == 0 || 4*(index+count) > len(module) {
-			t.Fatalf("malformed SPIR-V instruction at word %d", index)
+	for _, instruction := range spirvInstructions(t, module) {
+		if instruction[0]&0xffff == opExecutionMode && len(instruction) >= 6 && instruction[2] == localSizeMode {
+			return [3]uint32(instruction[3:6]), true
 		}
-		if opcode == opExecutionMode && count >= 6 && word(index+2) == localSizeMode {
-			return [3]uint32{word(index + 3), word(index + 4), word(index + 5)}, true
-		}
-		index += count
 	}
 	return [3]uint32{}, false
 }

@@ -13,6 +13,63 @@ import (
 	"github.com/srlehn/vulki/vk"
 )
 
+// Compiled kernels replace an out-of-bounds buffer index with the last valid
+// one, so a write past the bound range lands in its last element instead of
+// in memory the buffer does not own.
+func TestKernelRestrictsOutOfBoundsIndicesDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	kernel, err := device.NewKernel(KernelOptions{
+		WGSL: testshaders.OutOfBoundsIndex,
+		Bindings: []BindingLayout{
+			{Binding: 0, Access: BufferReadOnly},
+			{Binding: 1, Access: BufferReadWrite},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewKernel: %v", err)
+	}
+	defer kernel.Close()
+	indices, err := device.NewBuffer(4)
+	if err != nil {
+		t.Fatalf("indices buffer: %v", err)
+	}
+	defer indices.Close()
+	values, err := device.NewBuffer(4 * 4)
+	if err != nil {
+		t.Fatalf("values buffer: %v", err)
+	}
+	defer values.Close()
+	if err := indices.Upload(binary.LittleEndian.AppendUint32(nil, 10)); err != nil {
+		t.Fatalf("indices Upload: %v", err)
+	}
+	if err := values.Upload(make([]byte, 4*4)); err != nil {
+		t.Fatalf("values Upload: %v", err)
+	}
+	bindings, err := kernel.NewBindings(BindBuffer(0, indices), BindBuffer(1, values))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	defer bindings.Close()
+	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("DispatchAndWait: %v", err)
+	}
+
+	result := make([]byte, 4*4)
+	if err := values.Download(result); err != nil {
+		t.Fatalf("values Download: %v", err)
+	}
+	for index, want := range []uint32{0, 0, 0, 7} {
+		if got := binary.LittleEndian.Uint32(result[4*index:]); got != want {
+			t.Fatalf("values[%d] = %d, want %d", index, got, want)
+		}
+	}
+}
+
 func TestKernelReusesTwoBindingSetsDirectVulkan(t *testing.T) {
 	device, err := Open()
 	if err != nil {
