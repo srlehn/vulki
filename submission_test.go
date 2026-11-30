@@ -1644,3 +1644,230 @@ func TestDeviceCloseRejectsSubmitWaitingForAConflict(t *testing.T) {
 	}
 	fixture.requireNoNativeLeaks(t)
 }
+
+// newSlotRecording records one upload slot into buffer, so the recording
+// writes buffer, and returns it sealed with the slot written.
+func newSlotRecording(t *testing.T, device *Device, buffer *Buffer) (*Recording, *Recorder, *UploadSlot) {
+	t.Helper()
+	recorder, err := device.NewReusableRecorder()
+	if err != nil {
+		t.Fatalf("NewReusableRecorder: %v", err)
+	}
+	slot, err := recorder.UploadSlot(buffer, 0, buffer.Size())
+	if err != nil {
+		t.Fatalf("UploadSlot: %v", err)
+	}
+	recording := sealForTest(t, recorder)
+	if err := slot.Write(make([]byte, buffer.Size())); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	return recording, recorder, slot
+}
+
+// submitAsync submits recordings on another goroutine.
+func submitAsync(device *Device, recordings ...*Recording) (<-chan *Submission, <-chan error) {
+	submissions := make(chan *Submission, 1)
+	errs := make(chan error, 1)
+	go func() {
+		submission, err := device.Submit(recordings...)
+		submissions <- submission
+		errs <- err
+	}()
+	return submissions, errs
+}
+
+func TestConcurrentSubmitsOfOneRecordingNeverWaitForTheWinner(t *testing.T) {
+	for attempt := range 50 {
+		fixture := newRecordingFixture(8)
+		device := fixture.device
+		buffer, err := device.NewBuffer(8)
+		if err != nil {
+			t.Fatalf("NewBuffer: %v", err)
+		}
+		recording, _, _ := newSlotRecording(t, device, buffer)
+		// Both callers are joined before anyone observes the winner: the loser
+		// must not wait for a completion that only Wait or Poll would release.
+		firstSubmission, firstErr := submitAsync(device, recording)
+		secondSubmission, secondErr := submitAsync(device, recording)
+		results := []struct {
+			submission *Submission
+			err        error
+		}{}
+		for _, pair := range []struct {
+			submissions <-chan *Submission
+			errs        <-chan error
+		}{{firstSubmission, firstErr}, {secondSubmission, secondErr}} {
+			select {
+			case submission := <-pair.submissions:
+				results = append(results, struct {
+					submission *Submission
+					err        error
+				}{submission, <-pair.errs})
+			case <-time.After(submissionTestTimeout):
+				t.Fatalf("attempt %d: a concurrent submit did not return before Wait", attempt)
+			}
+		}
+		var winners []*Submission
+		for _, result := range results {
+			if result.err == nil {
+				winners = append(winners, result.submission)
+			}
+		}
+		if len(winners) != 1 {
+			t.Fatalf("attempt %d: %d of 2 concurrent submits succeeded, want exactly 1 (errors %v, %v)",
+				attempt, len(winners), results[0].err, results[1].err)
+		}
+		if err := winners[0].Wait(); err != nil {
+			t.Fatalf("attempt %d: Wait: %v", attempt, err)
+		}
+		if err := recording.Close(); err != nil {
+			t.Fatalf("attempt %d: Recording.Close: %v", attempt, err)
+		}
+		if err := device.Close(); err != nil {
+			t.Fatalf("attempt %d: Device.Close: %v", attempt, err)
+		}
+		fixture.requireNoNativeLeaks(t)
+	}
+}
+
+func TestClaimedRecordingRefusesCompetingSubmitAndSlotWrite(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	buffer, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	blocker, _, _ := newSlotRecording(t, device, buffer)
+	target, targetRecorder, slot := newSlotRecording(t, device, buffer)
+	blocked, err := blocker.Submit()
+	if err != nil {
+		t.Fatalf("blocker Submit: %v", err)
+	}
+	// The target conflicts with the blocker, so its submit claims it and
+	// waits for the blocker's completion to be observed.
+	claimedSubmission, claimedErr := submitAsync(device, target)
+	waitForPendingSubmissions(t, device, 1)
+	targetRecorder.mu.Lock()
+	state := targetRecorder.state
+	targetRecorder.mu.Unlock()
+	if state != recorderClaimed {
+		t.Fatalf("target state while its submit waits = %d, want claimed", state)
+	}
+	_, competingErr := submitAsync(device, target)
+	if err := receiveError(t, competingErr, "the competing submit"); err == nil {
+		t.Fatal("competing submit of a claimed recording succeeded")
+	}
+	if err := slot.Write(make([]byte, 8)); err == nil {
+		t.Fatal("slot write succeeded while a submit holds the recording")
+	}
+	if err := blocked.Wait(); err != nil {
+		t.Fatalf("blocker Wait: %v", err)
+	}
+	if err := receiveError(t, claimedErr, "the claimed submit"); err != nil {
+		t.Fatalf("claimed submit after the conflict cleared: %v", err)
+	}
+	if err := (<-claimedSubmission).Wait(); err != nil {
+		t.Fatalf("target Wait: %v", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
+
+func TestCloseCancelsSubmitWaitingForItsReservation(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	shared, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("shared NewBuffer: %v", err)
+	}
+	private, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("private NewBuffer: %v", err)
+	}
+	blocker, _, _ := newSlotRecording(t, device, shared)
+	target, targetRecorder, _ := newSlotRecording(t, device, shared)
+	partner, partnerRecorder, _ := newSlotRecording(t, device, private)
+	blocked, err := blocker.Submit()
+	if err != nil {
+		t.Fatalf("blocker Submit: %v", err)
+	}
+	_, fusedErr := submitAsync(device, target, partner)
+	waitForPendingSubmissions(t, device, 1)
+
+	// Close wins before the queue submission: it cancels the waiting submit
+	// and releases the target without anyone observing the blocker.
+	closed := make(chan error, 1)
+	go func() { closed <- target.Close() }()
+	if err := receiveError(t, closed, "Close of the claimed recording"); err != nil {
+		t.Fatalf("Recording.Close: %v", err)
+	}
+	if err := receiveError(t, fusedErr, "the cancelled submit"); !errors.Is(err, errSubmissionCanceled) {
+		t.Fatalf("cancelled submit error = %v, want the cancellation", err)
+	}
+	waitForPendingSubmissions(t, device, 0)
+	targetRecorder.mu.Lock()
+	targetState := targetRecorder.state
+	targetRecorder.mu.Unlock()
+	partnerRecorder.mu.Lock()
+	partnerState := partnerRecorder.state
+	partnerRecorder.mu.Unlock()
+	if targetState != recorderClosed || partnerState != recorderSealed {
+		t.Fatalf("states after cancellation = %d, %d, want closed target and sealed partner",
+			targetState, partnerState)
+	}
+	// The partner was returned unclaimed and submits on its own.
+	submission, err := partner.Submit()
+	if err != nil {
+		t.Fatalf("partner Submit after cancellation: %v", err)
+	}
+	if err := submission.Wait(); err != nil {
+		t.Fatalf("partner Wait: %v", err)
+	}
+	if err := blocked.Wait(); err != nil {
+		t.Fatalf("blocker Wait: %v", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
+
+func TestCloseObservesCompletionWhileAConflictingSubmitWaits(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	buffer, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	first, _, _ := newSlotRecording(t, device, buffer)
+	second, _, _ := newSlotRecording(t, device, buffer)
+	if _, err := first.Submit(); err != nil {
+		t.Fatalf("first Submit: %v", err)
+	}
+	// The second submit waits for the first, which nobody observes except the
+	// Close below. A fused submit of both must fail without holding the first
+	// recording, so that Close can still observe its completion.
+	secondSubmission, secondErr := submitAsync(device, second)
+	waitForPendingSubmissions(t, device, 1)
+	_, fusedErr := submitAsync(device, first, second)
+	if err := receiveError(t, fusedErr, "the fused submit"); err == nil {
+		t.Fatal("fused submit of an in-flight and a claimed recording succeeded")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- first.Close() }()
+	if err := receiveError(t, closed, "Close of the in-flight recording"); err != nil {
+		t.Fatalf("Recording.Close: %v", err)
+	}
+	if err := receiveError(t, secondErr, "the waiting submit"); err != nil {
+		t.Fatalf("waiting submit after Close observed the conflict: %v", err)
+	}
+	if err := (<-secondSubmission).Wait(); err != nil {
+		t.Fatalf("second Wait: %v", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}

@@ -143,6 +143,8 @@ func (s *UploadSlot) Write(data []byte) error {
 	defer r.mu.Unlock()
 	switch r.state {
 	case recorderRecording, recorderSealed:
+	case recorderClaimed:
+		return errRecordingClaimed()
 	case recorderPending:
 		return errRecordingPending()
 	case recorderUnknown:
@@ -181,8 +183,10 @@ func (rec *Recording) Submit() (*Submission, error) {
 // Close releases the recording and everything it retained, returning its
 // command buffer and staging to the device pools. While a submission is in
 // flight, Close waits for it to complete, does not fill the recording's
-// download destinations, and then releases. A one-shot recording whose
-// submission completed has already released itself, so Close returns nil.
+// download destinations, and then releases. A Submit that has claimed the
+// recording but not yet reached the queue is cancelled instead, and Close
+// releases at once. A one-shot recording whose submission completed has
+// already released itself, so Close returns nil.
 //
 // When completion cannot be established, Close returns an error matching
 // ErrDeviceUnavailable and the resources stay retained until the Device is
@@ -194,13 +198,20 @@ func (rec *Recording) Close() error {
 	r := rec.recorder
 	r.mu.Lock()
 	switch r.state {
-	case recorderSealed:
+	case recorderSealed, recorderClaimed:
 		defer r.mu.Unlock()
 		state, err := r.device.beginOperation()
 		if err != nil {
 			return err
 		}
 		defer r.device.endOperation()
+		if r.state == recorderClaimed {
+			// A Submit waiting for its reservation never touches a native
+			// handle before confirming its claim under this mutex, so the
+			// recording is released at once and the Submit is cancelled.
+			r.device.cancelSubmission(r.claim)
+			r.claim = nil
+		}
 		return r.finish(state, recorderClosed, recorderRecycleCommands, recorderRecycleTransfers)
 	case recorderPending:
 		// Completion runs through the submission, which locks the submission
@@ -238,6 +249,8 @@ func (r *Recorder) requireSubmittable() error {
 	case recorderSealed:
 	case recorderRecording:
 		return fmt.Errorf("vulki: recorder must be sealed before submission")
+	case recorderClaimed:
+		return errRecordingClaimed()
 	case recorderPending:
 		return errRecordingPending()
 	case recorderUnknown:
@@ -288,6 +301,10 @@ func (r *Recorder) markReplayUnknown() {
 		r.state = recorderUnknown
 		r.inflight = nil
 	}
+}
+
+func errRecordingClaimed() error {
+	return fmt.Errorf("vulki: recording is being submitted by another call")
 }
 
 func errRecordingPending() error {

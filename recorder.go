@@ -18,6 +18,9 @@ const (
 	recorderRecording recorderState = iota + 1
 	// recorderSealed is a sealed Recording with no submission in flight.
 	recorderSealed
+	// recorderClaimed is a sealed Recording that a Submit call has claimed and
+	// not yet handed to the queue.
+	recorderClaimed
 	// recorderPending is a sealed Recording whose submission has not had its
 	// completion observed.
 	recorderPending
@@ -59,16 +62,18 @@ type Recorder struct {
 	// referenced. It stays submittable, but is discarded rather than returned
 	// to the idle pool on release.
 	submitFailed bool
-	inflight     *Submission
-	releaseErr   error
-	buffers      []*Buffer
-	bindingSets  []*BindingSet
-	transfers    []recorderTransfer
-	slots        []*UploadSlot
-	resources    submissionResources
-	tsPool       vk.QueryPool
-	tsLabels     []string
-	tsOpen       bool
+	// claim identifies the Submit call that holds a claimed recording.
+	claim       *submissionReservation
+	inflight    *Submission
+	releaseErr  error
+	buffers     []*Buffer
+	bindingSets []*BindingSet
+	transfers   []recorderTransfer
+	slots       []*UploadSlot
+	resources   submissionResources
+	tsPool      vk.QueryPool
+	tsLabels    []string
+	tsOpen      bool
 	// pendingBarriers holds the current run of consecutive barriers, recorded
 	// as one vkCmdPipelineBarrier by flushBarriers.
 	pendingBarriers    []vk.BufferMemoryBarrier
@@ -1042,6 +1047,9 @@ func (r *Recorder) closeFromDevice() error {
 	if r.state == recorderPending || r.state == recorderUnknown {
 		transferDisposition = recorderDiscardTransfers
 	}
+	// Device close has already refused every waiting submit and waited for it
+	// to return, so a claim can only be left behind by a submit that is gone.
+	r.claim = nil
 	r.inflight = nil
 	return r.finish(state, recorderClosed, recorderDiscardCommands, transferDisposition)
 }

@@ -60,38 +60,87 @@ func submissionResourcesConflict(left, right submissionResources) bool {
 	return false
 }
 
+// submissionReservation tracks the buffer accesses of one queue submission.
+// Its resources are compared only by buffer identity, never dereferenced for a
+// native handle, so a reservation stays valid even if a buffer it names has
+// been closed in the meantime.
 type submissionReservation struct {
 	resources submissionResources
 	active    bool
+	// canceled, guarded by Device.submissionMu, makes a waiting reservation
+	// give up instead of being granted.
+	canceled bool
 }
+
+// errSubmissionCanceled reports a submit whose recording was closed while the
+// submit waited for its reservation.
+var errSubmissionCanceled = errors.New("vulki: a submitted recording was closed before it reached the queue")
 
 func (d *Device) acquireSubmission(resources submissionResources) (*submissionReservation, error) {
 	reservation := &submissionReservation{resources: resources}
+	if err := d.waitForSubmission(reservation); err != nil {
+		return nil, err
+	}
+	return reservation, nil
+}
+
+// waitForSubmission blocks until reservation conflicts with no active or
+// earlier waiting submission and then grants it. It returns an error instead
+// when earlier completion is unknown, the device closes, or cancelSubmission
+// cancels the reservation.
+func (d *Device) waitForSubmission(reservation *submissionReservation) error {
 	d.submissionMu.Lock()
 	if d.submissionCond == nil {
 		d.submissionCond = sync.NewCond(&d.submissionMu)
 	}
 	if err := d.submissionRefusalLocked(); err != nil {
 		d.submissionMu.Unlock()
-		return nil, err
+		return err
+	}
+	if reservation.canceled {
+		d.submissionMu.Unlock()
+		return errSubmissionCanceled
 	}
 	d.pendingSubmissions = append(d.pendingSubmissions, reservation)
 	for {
-		if err := d.submissionRefusalLocked(); err != nil {
+		err := d.submissionRefusalLocked()
+		if err == nil && reservation.canceled {
+			err = errSubmissionCanceled
+		}
+		if err != nil {
 			d.pendingSubmissions = removeSubmissionReservation(d.pendingSubmissions, reservation)
 			d.submissionCond.Broadcast()
 			d.submissionMu.Unlock()
-			return nil, err
+			return err
 		}
 		if d.canActivateSubmissionLocked(reservation) {
 			d.pendingSubmissions = removeSubmissionReservation(d.pendingSubmissions, reservation)
 			reservation.active = true
 			d.activeSubmissions = append(d.activeSubmissions, reservation)
 			d.submissionMu.Unlock()
-			return reservation, nil
+			return nil
 		}
 		d.submissionCond.Wait()
 	}
+}
+
+// cancelSubmission makes a reservation that has not been granted fail at once
+// and stop holding back the submissions queued behind it. A reservation that
+// was already granted is unaffected; its submitter releases it after finding
+// its recordings closed.
+func (d *Device) cancelSubmission(reservation *submissionReservation) {
+	if d == nil || reservation == nil {
+		return
+	}
+	d.submissionMu.Lock()
+	reservation.canceled = true
+	if !reservation.active {
+		d.pendingSubmissions = removeSubmissionReservation(d.pendingSubmissions, reservation)
+	}
+	if d.submissionCond != nil {
+		d.submissionCond.Broadcast()
+	}
+	d.submissionMu.Unlock()
 }
 
 // submissionRefusalLocked reports why a new or waiting reservation must not be
@@ -247,6 +296,11 @@ type Submission struct {
 // recording stays sealed and can be submitted again or closed; a recording
 // whose queue submission failed discards its command buffer on release
 // instead of returning it to the device pool.
+//
+// Submit claims its recordings before it waits for a conflicting submission
+// to complete, and it holds no recording lock while it waits. A concurrent
+// Submit naming a claimed recording fails at once, and closing a claimed
+// recording during the wait cancels this Submit.
 func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 	if len(recordings) == 0 {
 		return nil, fmt.Errorf("vulki: submit requires at least one recording")
@@ -270,12 +324,30 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 		return nil, err
 	}
 	defer d.endOperation()
-	// Lock in device-child order rather than argument order, so concurrent
-	// submissions of the same recordings in different orders cannot deadlock.
+	// Recording mutexes are always taken in device-child order rather than
+	// argument order, so concurrent submits of the same recordings in
+	// different orders cannot deadlock.
 	locked := slices.Clone(recorders)
 	slices.SortStableFunc(locked, func(first, second *Recorder) int {
 		return cmp.Compare(first.childID, second.childID)
 	})
+	reservation, err := claimRecordings(recorders, locked)
+	if err != nil {
+		return nil, err
+	}
+	// The wait for a conflicting submission holds no recording mutex, so Close,
+	// slot writes, and the completion of other submissions proceed meanwhile,
+	// and a competing submit of a claimed recording fails at once.
+	fence, err := d.acquireFenceResource(state)
+	if err != nil {
+		releaseClaims(locked, reservation)
+		return nil, fmt.Errorf("vulki: acquire submission fence: %w", err)
+	}
+	if err := d.waitForSubmission(reservation); err != nil {
+		d.releaseUnusedFenceResource(state, fence)
+		releaseClaims(locked, reservation)
+		return nil, fmt.Errorf("vulki: reserve submission resources: %w", err)
+	}
 	for _, recorder := range locked {
 		recorder.mu.Lock()
 	}
@@ -284,26 +356,17 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 			recorder.mu.Unlock()
 		}
 	}()
-	// A recording with a submission in flight is refused here, before the
-	// hazard reservation, so a submit blocked on a conflict never holds the
-	// mutex of a recording that the conflicting submission must complete.
+	// Close may have released a claimed recording during the wait. No native
+	// handle of the batch is used before every claim is confirmed.
 	for _, recorder := range recorders {
-		if err := recorder.requireSubmittable(); err != nil {
-			return nil, err
+		if recorder.state != recorderClaimed || recorder.claim != reservation {
+			d.releaseSubmission(reservation)
+			d.releaseUnusedFenceResource(state, fence)
+			for _, other := range recorders {
+				other.unclaimLocked(reservation)
+			}
+			return nil, errSubmissionCanceled
 		}
-	}
-	fence, err := d.acquireFenceResource(state)
-	if err != nil {
-		return nil, fmt.Errorf("vulki: acquire submission fence: %w", err)
-	}
-	var merged submissionResources
-	for _, recorder := range recorders {
-		merged.merge(recorder.resources)
-	}
-	reservation, err := d.acquireSubmission(merged)
-	if err != nil {
-		d.releaseUnusedFenceResource(state, fence)
-		return nil, fmt.Errorf("vulki: reserve submission resources: %w", err)
 	}
 	commands := make([]vk.CommandBuffer, len(recorders))
 	for index, recorder := range recorders {
@@ -323,6 +386,7 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 			}, err)
 			for _, recorder := range recorders {
 				recorder.state = recorderUnknown
+				recorder.claim = nil
 				recorder.submitted = true
 				recorder.inflight = nil
 			}
@@ -334,6 +398,7 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 		d.releaseSubmission(reservation)
 		d.discardFenceResource(state, fence)
 		for _, recorder := range recorders {
+			recorder.unclaimLocked(reservation)
 			recorder.submitFailed = true
 		}
 		return nil, fmt.Errorf("vulki: submit recordings: %w", err)
@@ -347,6 +412,7 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 	}
 	for _, recorder := range recorders {
 		recorder.state = recorderPending
+		recorder.claim = nil
 		recorder.submitted = true
 		recorder.inflight = submission
 	}
@@ -366,6 +432,55 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 		return nil, err
 	}
 	return submission, nil
+}
+
+// claimRecordings validates every recording under its mutex, taking locked in
+// device-child order, and marks the whole batch as claimed by the returned
+// reservation, which holds a snapshot of the batch's buffer accesses. All the
+// mutexes are released again before it returns. A recording that is not
+// submittable, including one claimed by a concurrent submit, rejects the whole
+// batch without claiming any of it.
+func claimRecordings(recorders, locked []*Recorder) (*submissionReservation, error) {
+	for _, recorder := range locked {
+		recorder.mu.Lock()
+	}
+	defer func() {
+		for _, recorder := range locked {
+			recorder.mu.Unlock()
+		}
+	}()
+	for _, recorder := range recorders {
+		if err := recorder.requireSubmittable(); err != nil {
+			return nil, err
+		}
+	}
+	reservation := &submissionReservation{}
+	for _, recorder := range recorders {
+		reservation.resources.merge(recorder.resources)
+		recorder.state = recorderClaimed
+		recorder.claim = reservation
+	}
+	return reservation, nil
+}
+
+// releaseClaims returns the recordings still claimed by reservation to the
+// sealed state after a submit gave up before reaching the queue. Each mutex is
+// taken on its own.
+func releaseClaims(locked []*Recorder, reservation *submissionReservation) {
+	for _, recorder := range locked {
+		recorder.mu.Lock()
+		recorder.unclaimLocked(reservation)
+		recorder.mu.Unlock()
+	}
+}
+
+// unclaimLocked returns r to the sealed state if reservation still claims it.
+// The caller holds r.mu.
+func (r *Recorder) unclaimLocked(reservation *submissionReservation) {
+	if r.state == recorderClaimed && r.claim == reservation {
+		r.state = recorderSealed
+		r.claim = nil
+	}
 }
 
 // Wait blocks until the submission completes, fills recorded download
