@@ -74,6 +74,16 @@ type Recorder struct {
 	pendingBarriers    []vk.BufferMemoryBarrier
 	pendingSource      vk.PipelineStageFlags
 	pendingDestination vk.PipelineStageFlags
+	// retainedBuffers, retainedSets, and resourceIndex index buffers,
+	// bindingSets, and resources, so recording a command that names an
+	// already retained object costs a map lookup instead of a scan.
+	retainedBuffers map[*Buffer]struct{}
+	retainedSets    map[*BindingSet]struct{}
+	resourceIndex   map[*Buffer]int
+	// setScratch and copyScratch carry the single descriptor set or copy
+	// region of a command to the driver without a per-call allocation.
+	setScratch  [1]vk.DescriptorSet
+	copyScratch [1]vk.BufferCopy
 }
 
 type recorderTransfer struct {
@@ -173,7 +183,7 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 	}
 	handle := buffer.buffer
 	r.retainBufferLocked(buffer)
-	r.resources.add(buffer, submissionWrite)
+	r.addResource(buffer, submissionWrite)
 	buffer.mu.Unlock()
 	words := make([]uint32, len(data)/4)
 	aligned := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), len(data))
@@ -519,10 +529,8 @@ func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) e
 		},
 	)
 	r.flushBarriers(state)
-	state.ops.copyBuffer(state.deviceFns, r.command, buffer.buffer, transfer.buffer, []vk.BufferCopy{{
-		SrcOffset: offset,
-		Size:      uint64(len(destination)),
-	}})
+	r.copyScratch[0] = vk.BufferCopy{SrcOffset: offset, Size: uint64(len(destination))}
+	state.ops.copyBuffer(state.deviceFns, r.command, buffer.buffer, transfer.buffer, r.copyScratch[:])
 	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageHostBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
@@ -531,7 +539,7 @@ func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) e
 		Buffer: transfer.buffer, Size: uint64(len(destination)),
 	})
 	r.retainBufferLocked(buffer)
-	r.resources.add(buffer, submissionRead)
+	r.addResource(buffer, submissionRead)
 	r.transfers = append(r.transfers, recorderTransfer{
 		resource: transfer, destination: destination, reusable: true,
 	})
@@ -569,7 +577,7 @@ func (r *Recorder) Fill(buffer *Buffer, offset, size uint64, value uint32) error
 	}
 	handle := buffer.buffer
 	r.retainBufferLocked(buffer)
-	r.resources.add(buffer, submissionWrite)
+	r.addResource(buffer, submissionWrite)
 	buffer.mu.Unlock()
 
 	state, err := r.device.beginOperation()
@@ -670,11 +678,8 @@ func (r *Recorder) Copy(
 		Buffer: destinationHandle, Offset: destinationOffset, Size: size,
 	})
 	r.flushBarriers(state)
-	state.ops.copyBuffer(state.deviceFns, r.command, sourceHandle, destinationHandle, []vk.BufferCopy{{
-		SrcOffset: sourceOffset,
-		DstOffset: destinationOffset,
-		Size:      size,
-	}})
+	r.copyScratch[0] = vk.BufferCopy{SrcOffset: sourceOffset, DstOffset: destinationOffset, Size: size}
+	state.ops.copyBuffer(state.deviceFns, r.command, sourceHandle, destinationHandle, r.copyScratch[:])
 	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
@@ -703,7 +708,7 @@ func (r *Recorder) retainForAccess(buffer *Buffer, access submissionAccess) {
 	buffer.mu.Lock()
 	defer buffer.mu.Unlock()
 	r.retainBufferLocked(buffer)
-	r.resources.add(buffer, access)
+	r.addResource(buffer, access)
 }
 
 // Barrier records a compute-to-compute memory dependency for buffers.
@@ -779,16 +784,22 @@ func (r *Recorder) Dispatch(kernel *Kernel, bindings *BindingSet, groups Workgro
 	}
 	defer r.device.endOperation()
 	r.retainBindingSet(bindings)
-	r.resources.merge(bindings.resources)
 	r.flushBarriers(state)
-	state.kernelOps.bindPipeline(state.deviceFns, r.command, vk.PipelineBindPointCompute, kernel.pipeline)
-	state.kernelOps.bindDescriptorSets(
-		state.deviceFns, r.command, vk.PipelineBindPointCompute,
-		kernel.pipelineLayout, 0, []vk.DescriptorSet{bindings.set},
-	)
+	r.bindDispatch(state, kernel, bindings)
 	state.kernelOps.dispatch(state.deviceFns, r.command, groups.X, groups.Y, groups.Z)
 	bindings.mu.Unlock()
 	return nil
+}
+
+// bindDispatch binds the kernel pipeline and binding set for the next
+// dispatch. The caller holds bindings.mu and has flushed pending barriers.
+func (r *Recorder) bindDispatch(state *deviceState, kernel *Kernel, bindings *BindingSet) {
+	state.kernelOps.bindPipeline(state.deviceFns, r.command, vk.PipelineBindPointCompute, kernel.pipeline)
+	r.setScratch[0] = bindings.set
+	state.kernelOps.bindDescriptorSets(
+		state.deviceFns, r.command, vk.PipelineBindPointCompute,
+		kernel.pipelineLayout, 0, r.setScratch[:],
+	)
 }
 
 // DispatchIndirectCommandSize is the byte size of the dispatch arguments read
@@ -835,7 +846,7 @@ func (r *Recorder) DispatchIndirect(kernel *Kernel, bindings *BindingSet, argume
 	}
 	handle := arguments.buffer
 	r.retainBufferLocked(arguments)
-	r.resources.add(arguments, submissionRead)
+	r.addResource(arguments, submissionRead)
 	arguments.mu.Unlock()
 	state, err := r.device.beginOperation()
 	if err != nil {
@@ -846,7 +857,6 @@ func (r *Recorder) DispatchIndirect(kernel *Kernel, bindings *BindingSet, argume
 	defer bindings.mu.Unlock()
 
 	r.retainBindingSet(bindings)
-	r.resources.merge(bindings.resources)
 	r.queueBarrier(
 		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
 		vk.PipelineStageDrawIndirectBit,
@@ -859,11 +869,7 @@ func (r *Recorder) DispatchIndirect(kernel *Kernel, bindings *BindingSet, argume
 		},
 	)
 	r.flushBarriers(state)
-	state.kernelOps.bindPipeline(state.deviceFns, r.command, vk.PipelineBindPointCompute, kernel.pipeline)
-	state.kernelOps.bindDescriptorSets(
-		state.deviceFns, r.command, vk.PipelineBindPointCompute,
-		kernel.pipelineLayout, 0, []vk.DescriptorSet{bindings.set},
-	)
+	r.bindDispatch(state, kernel, bindings)
 	if err := state.kernelOps.dispatchIndirect(state.deviceFns, r.command, handle, offset); err != nil {
 		return fmt.Errorf("vulki: record indirect dispatch: %w", err)
 	}
@@ -925,19 +931,55 @@ func (r *Recorder) requireRecording() error {
 }
 
 func (r *Recorder) retainBufferLocked(buffer *Buffer) {
-	if slices.Contains(r.buffers, buffer) {
+	if _, ok := r.retainedBuffers[buffer]; ok {
 		return
 	}
+	if r.retainedBuffers == nil {
+		r.retainedBuffers = make(map[*Buffer]struct{})
+	}
+	r.retainedBuffers[buffer] = struct{}{}
 	buffer.references++
 	r.buffers = append(r.buffers, buffer)
 }
 
+// retainBindingSet retains set and, the first time only, adds the buffer
+// accesses it declares. A binding set is immutable, so its accesses are
+// already tracked whenever it is retained again.
 func (r *Recorder) retainBindingSet(set *BindingSet) {
-	if slices.Contains(r.bindingSets, set) {
+	if _, ok := r.retainedSets[set]; ok {
 		return
 	}
+	if r.retainedSets == nil {
+		r.retainedSets = make(map[*BindingSet]struct{})
+	}
+	r.retainedSets[set] = struct{}{}
 	set.recorders++
 	r.bindingSets = append(r.bindingSets, set)
+	for _, resource := range set.resources {
+		r.addResource(resource.buffer, resource.access)
+	}
+}
+
+// addResource records how the submission accesses buffer, merging a write
+// into an earlier read of the same buffer.
+func (r *Recorder) addResource(buffer *Buffer, access submissionAccess) {
+	if buffer == nil {
+		return
+	}
+	if r.resourceIndex == nil {
+		r.resourceIndex = make(map[*Buffer]int, len(r.resources)+1)
+		for index, resource := range r.resources {
+			r.resourceIndex[resource.buffer] = index
+		}
+	}
+	if index, ok := r.resourceIndex[buffer]; ok {
+		if access == submissionWrite {
+			r.resources[index].access = submissionWrite
+		}
+		return
+	}
+	r.resourceIndex[buffer] = len(r.resources)
+	r.resources = append(r.resources, submissionResource{buffer: buffer, access: access})
 }
 
 func (r *Recorder) finish(
@@ -991,6 +1033,7 @@ func (r *Recorder) closeNative(
 	}
 	r.slots = nil
 	r.resources = nil
+	r.resourceIndex = nil
 	return commandErr
 }
 
@@ -1017,6 +1060,7 @@ func (r *Recorder) releaseReferences() {
 		buffer.mu.Unlock()
 	}
 	r.buffers = nil
+	r.retainedBuffers = nil
 	for _, set := range r.bindingSets {
 		set.mu.Lock()
 		if set.recorders > 0 {
@@ -1025,4 +1069,5 @@ func (r *Recorder) releaseReferences() {
 		set.mu.Unlock()
 	}
 	r.bindingSets = nil
+	r.retainedSets = nil
 }

@@ -79,81 +79,88 @@ func loadDeviceFuncs(instFuncs *InstanceFuncs, device Device, register func(any,
 	}
 	f := &DeviceFuncs{}
 
-	resolve := func(target any, name string) error {
-		addr := instFuncs.GetDeviceProcAddr(device, name)
-		if addr == 0 {
-			return fmt.Errorf("vk: device function %s not found", name)
-		}
-		register(target, addr)
-		return nil
-	}
-
 	type entry struct {
 		target any
 		name   string
+		// bind, when set, binds the entry point to a direct call closure from
+		// command_calls.go instead of registering target.
+		bind func(addr uintptr)
 	}
+	resolve := func(e entry) error {
+		addr := instFuncs.GetDeviceProcAddr(device, e.name)
+		if addr == 0 {
+			return fmt.Errorf("vk: device function %s not found", e.name)
+		}
+		if e.bind != nil {
+			e.bind(addr)
+			return nil
+		}
+		register(e.target, addr)
+		return nil
+	}
+
 	// Resolve destruction first so the caller can release its device after a
 	// later resolution failure.
-	if err := resolve(&f.destroyDevice, "vkDestroyDevice"); err != nil {
+	if err := resolve(entry{target: &f.destroyDevice, name: "vkDestroyDevice"}); err != nil {
 		return nil, err
 	}
 
 	entries := []entry{
-		{&f.getDeviceQueue, "vkGetDeviceQueue"},
-		{&f.createBuffer, "vkCreateBuffer"},
-		{&f.destroyBuffer, "vkDestroyBuffer"},
-		{&f.getBufferMemoryRequirements, "vkGetBufferMemoryRequirements"},
-		{&f.allocateMemory, "vkAllocateMemory"},
-		{&f.freeMemory, "vkFreeMemory"},
-		{&f.bindBufferMemory, "vkBindBufferMemory"},
-		{&f.mapMemory, "vkMapMemory"},
-		{&f.unmapMemory, "vkUnmapMemory"},
-		{&f.createShaderModule, "vkCreateShaderModule"},
-		{&f.destroyShaderModule, "vkDestroyShaderModule"},
-		{&f.createDescriptorSetLayout, "vkCreateDescriptorSetLayout"},
-		{&f.destroyDescriptorSetLayout, "vkDestroyDescriptorSetLayout"},
-		{&f.createPipelineLayout, "vkCreatePipelineLayout"},
-		{&f.destroyPipelineLayout, "vkDestroyPipelineLayout"},
-		{&f.createPipelineCache, "vkCreatePipelineCache"},
-		{&f.destroyPipelineCache, "vkDestroyPipelineCache"},
-		{&f.getPipelineCacheData, "vkGetPipelineCacheData"},
-		{&f.createComputePipelines, "vkCreateComputePipelines"},
-		{&f.destroyPipeline, "vkDestroyPipeline"},
-		{&f.createDescriptorPool, "vkCreateDescriptorPool"},
-		{&f.destroyDescriptorPool, "vkDestroyDescriptorPool"},
-		{&f.allocateDescriptorSets, "vkAllocateDescriptorSets"},
-		{&f.updateDescriptorSets, "vkUpdateDescriptorSets"},
-		{&f.createCommandPool, "vkCreateCommandPool"},
-		{&f.destroyCommandPool, "vkDestroyCommandPool"},
-		{&f.allocateCommandBuffers, "vkAllocateCommandBuffers"},
-		{&f.beginCommandBuffer, "vkBeginCommandBuffer"},
-		{&f.endCommandBuffer, "vkEndCommandBuffer"},
-		{&f.cmdBindPipeline, "vkCmdBindPipeline"},
-		{&f.cmdBindDescriptorSets, "vkCmdBindDescriptorSets"},
-		{&f.cmdDispatch, "vkCmdDispatch"},
-		{&f.cmdDispatchIndirect, "vkCmdDispatchIndirect"},
-		{&f.cmdFillBuffer, "vkCmdFillBuffer"},
-		{&f.cmdCopyBuffer, "vkCmdCopyBuffer"},
-		{&f.cmdPipelineBarrier, "vkCmdPipelineBarrier"},
-		{&f.createFence, "vkCreateFence"},
-		{&f.destroyFence, "vkDestroyFence"},
-		{&f.createQueryPool, "vkCreateQueryPool"},
-		{&f.destroyQueryPool, "vkDestroyQueryPool"},
-		{&f.cmdResetQueryPool, "vkCmdResetQueryPool"},
-		{&f.cmdWriteTimestamp, "vkCmdWriteTimestamp"},
-		{&f.getQueryPoolResults, "vkGetQueryPoolResults"},
-		{&f.waitForFences, "vkWaitForFences"},
-		{&f.resetFences, "vkResetFences"},
-		{&f.resetCommandBuffer, "vkResetCommandBuffer"},
-		{&f.queueSubmit, "vkQueueSubmit"},
-		{&f.flushMappedMemoryRanges, "vkFlushMappedMemoryRanges"},
-		{&f.invalidateMappedMemoryRanges, "vkInvalidateMappedMemoryRanges"},
-		{&f.deviceWaitIdle, "vkDeviceWaitIdle"},
-		{&f.cmdUpdateBuffer, "vkCmdUpdateBuffer"},
+		{&f.getDeviceQueue, "vkGetDeviceQueue", nil},
+		{&f.createBuffer, "vkCreateBuffer", nil},
+		{&f.destroyBuffer, "vkDestroyBuffer", nil},
+		{&f.getBufferMemoryRequirements, "vkGetBufferMemoryRequirements", nil},
+		{&f.allocateMemory, "vkAllocateMemory", nil},
+		{&f.freeMemory, "vkFreeMemory", nil},
+		{&f.bindBufferMemory, "vkBindBufferMemory", nil},
+		{&f.mapMemory, "vkMapMemory", nil},
+		{&f.unmapMemory, "vkUnmapMemory", nil},
+		{&f.createShaderModule, "vkCreateShaderModule", nil},
+		{&f.destroyShaderModule, "vkDestroyShaderModule", nil},
+		{&f.createDescriptorSetLayout, "vkCreateDescriptorSetLayout", nil},
+		{&f.destroyDescriptorSetLayout, "vkDestroyDescriptorSetLayout", nil},
+		{&f.createPipelineLayout, "vkCreatePipelineLayout", nil},
+		{&f.destroyPipelineLayout, "vkDestroyPipelineLayout", nil},
+		{&f.createPipelineCache, "vkCreatePipelineCache", nil},
+		{&f.destroyPipelineCache, "vkDestroyPipelineCache", nil},
+		{&f.getPipelineCacheData, "vkGetPipelineCacheData", nil},
+		{&f.createComputePipelines, "vkCreateComputePipelines", nil},
+		{&f.destroyPipeline, "vkDestroyPipeline", nil},
+		{&f.createDescriptorPool, "vkCreateDescriptorPool", nil},
+		{&f.destroyDescriptorPool, "vkDestroyDescriptorPool", nil},
+		{&f.allocateDescriptorSets, "vkAllocateDescriptorSets", nil},
+		{&f.updateDescriptorSets, "vkUpdateDescriptorSets", nil},
+		{&f.createCommandPool, "vkCreateCommandPool", nil},
+		{&f.destroyCommandPool, "vkDestroyCommandPool", nil},
+		{&f.allocateCommandBuffers, "vkAllocateCommandBuffers", nil},
+		{&f.beginCommandBuffer, "vkBeginCommandBuffer", nil},
+		{&f.endCommandBuffer, "vkEndCommandBuffer", nil},
+		{nil, "vkCmdBindPipeline", func(addr uintptr) { f.cmdBindPipeline = bindCmdBindPipeline(addr) }},
+		{nil, "vkCmdBindDescriptorSets", func(addr uintptr) { f.cmdBindDescriptorSets = bindCmdBindDescriptorSets(addr) }},
+		{nil, "vkCmdDispatch", func(addr uintptr) { f.cmdDispatch = bindCmdDispatch(addr) }},
+		{nil, "vkCmdDispatchIndirect", func(addr uintptr) { f.cmdDispatchIndirect = bindCmdDispatchIndirect(addr) }},
+		{nil, "vkCmdFillBuffer", func(addr uintptr) { f.cmdFillBuffer = bindCmdFillBuffer(addr) }},
+		{nil, "vkCmdCopyBuffer", func(addr uintptr) { f.cmdCopyBuffer = bindCmdCopyBuffer(addr) }},
+		{nil, "vkCmdPipelineBarrier", func(addr uintptr) { f.cmdPipelineBarrier = bindCmdPipelineBarrier(addr) }},
+		{&f.createFence, "vkCreateFence", nil},
+		{&f.destroyFence, "vkDestroyFence", nil},
+		{&f.createQueryPool, "vkCreateQueryPool", nil},
+		{&f.destroyQueryPool, "vkDestroyQueryPool", nil},
+		{nil, "vkCmdResetQueryPool", func(addr uintptr) { f.cmdResetQueryPool = bindCmdResetQueryPool(addr) }},
+		{nil, "vkCmdWriteTimestamp", func(addr uintptr) { f.cmdWriteTimestamp = bindCmdWriteTimestamp(addr) }},
+		{&f.getQueryPoolResults, "vkGetQueryPoolResults", nil},
+		{&f.waitForFences, "vkWaitForFences", nil},
+		{&f.resetFences, "vkResetFences", nil},
+		{&f.resetCommandBuffer, "vkResetCommandBuffer", nil},
+		{&f.queueSubmit, "vkQueueSubmit", nil},
+		{&f.flushMappedMemoryRanges, "vkFlushMappedMemoryRanges", nil},
+		{&f.invalidateMappedMemoryRanges, "vkInvalidateMappedMemoryRanges", nil},
+		{&f.deviceWaitIdle, "vkDeviceWaitIdle", nil},
+		{nil, "vkCmdUpdateBuffer", func(addr uintptr) { f.cmdUpdateBuffer = bindCmdUpdateBuffer(addr) }},
 	}
 
 	for _, e := range entries {
-		if err := resolve(e.target, e.name); err != nil {
+		if err := resolve(e); err != nil {
 			return f, err
 		}
 	}

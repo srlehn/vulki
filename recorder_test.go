@@ -1714,6 +1714,90 @@ func TestRecorderAbortStateIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestRecorderSteadyStateCallsDoNotAllocate(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	configureFakeTransferOps(device, make([]byte, 64))
+	device.state.ops.fillBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, uint64, uint32) error {
+		return nil
+	}
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	operations.bindPipeline = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {}
+	operations.bindDescriptorSets = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet,
+	) {
+	}
+	operations.dispatch = func(*vk.DeviceFuncs, vk.CommandBuffer, uint32, uint32, uint32) {}
+	operations.dispatchIndirect = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64) error { return nil }
+	device.state.kernelOps = operations
+	newBuffer := func(size uint64) *Buffer {
+		buffer, err := device.NewBuffer(size)
+		if err != nil {
+			t.Fatalf("NewBuffer: %v", err)
+		}
+		return buffer
+	}
+	values, arguments := newBuffer(64), newBuffer(DispatchIndirectCommandSize)
+	source, destination := newBuffer(64), newBuffer(64)
+	kernel := &Kernel{device: device, descriptorLayout: 2, layouts: map[uint32]BufferAccess{0: BufferReadWrite}}
+	bindings, err := kernel.NewBindings(BindBuffer(0, values))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+	round := func() {
+		if err := recorder.Fill(values, 0, 16, 0); err != nil {
+			t.Fatalf("Fill: %v", err)
+		}
+		if err := recorder.Barrier(values); err != nil {
+			t.Fatalf("Barrier: %v", err)
+		}
+		if err := recorder.Dispatch(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if err := recorder.DispatchIndirect(kernel, bindings, arguments, 0); err != nil {
+			t.Fatalf("DispatchIndirect: %v", err)
+		}
+		if err := recorder.Copy(destination, 0, source, 0, 64); err != nil {
+			t.Fatalf("Copy: %v", err)
+		}
+	}
+	// The first round retains every object and sizes the pending barrier
+	// storage; later rounds must only record.
+	round()
+	if allocations := testing.AllocsPerRun(100, round); allocations != 0 {
+		t.Fatalf("steady-state round allocates %v times, want 0", allocations)
+	}
+	want := map[*Buffer]submissionAccess{
+		values: submissionWrite, arguments: submissionRead,
+		source: submissionRead, destination: submissionWrite,
+	}
+	if len(recorder.resources) != len(want) || len(recorder.buffers) != len(want) {
+		t.Fatalf("tracked resources = %d and buffers = %d after repeated rounds, want %d each",
+			len(recorder.resources), len(recorder.buffers), len(want))
+	}
+	for _, resource := range recorder.resources {
+		if want[resource.buffer] != resource.access {
+			t.Fatalf("buffer access = %d, want %d", resource.access, want[resource.buffer])
+		}
+	}
+	if len(recorder.bindingSets) != 1 || bindings.recorders != 1 {
+		t.Fatalf("binding set retained %d times with %d recorder references, want 1 each",
+			len(recorder.bindingSets), bindings.recorders)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("Recorder.Close: %v", err)
+	}
+	if err := bindings.Close(); err != nil {
+		t.Fatalf("bindings Close: %v", err)
+	}
+	for _, buffer := range []*Buffer{values, arguments, source, destination} {
+		if err := buffer.Close(); err != nil {
+			t.Fatalf("buffer Close: %v", err)
+		}
+	}
+}
+
 // barrierCall is one recorded vkCmdPipelineBarrier.
 type barrierCall struct {
 	source, destination vk.PipelineStageFlags

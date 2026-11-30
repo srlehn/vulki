@@ -1,8 +1,11 @@
 package vulki
 
 import (
+	"fmt"
 	"runtime"
 	"testing"
+
+	"github.com/srlehn/vulki/vk"
 )
 
 // BenchmarkRecorderCalls measures the host cost of recording per recorder
@@ -104,4 +107,76 @@ func BenchmarkRecorderCalls(b *testing.B) {
 	calls := float64(b.N * rounds * callsPerRound)
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/calls, "ns/call")
 	b.ReportMetric(float64(after.Mallocs-before.Mallocs)/calls, "allocs/call")
+}
+
+// BenchmarkRecorderBookkeeping measures vulki's own per-call recording cost
+// with injected no-op driver operations while a recording retains many
+// buffers and binding sets, as a large device-resident graph does. The cost
+// per call should not grow with the number of retained objects.
+func BenchmarkRecorderBookkeeping(b *testing.B) {
+	for _, retained := range []int{16, 1024} {
+		b.Run(fmt.Sprintf("retained=%d", retained), func(b *testing.B) {
+			device, _, _ := fakeBufferDevice("")
+			device.state.ops.bufferBarriers = func(
+				*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineStageFlags, vk.PipelineStageFlags, []vk.BufferMemoryBarrier,
+			) {
+			}
+			var cleanup []string
+			operations := fakeKernelOperations("", &cleanup)
+			operations.bindPipeline = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {}
+			operations.bindDescriptorSets = func(
+				*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet,
+			) {
+			}
+			operations.dispatch = func(*vk.DeviceFuncs, vk.CommandBuffer, uint32, uint32, uint32) {}
+			device.state.kernelOps = operations
+			const bindingsPerSet = 4
+			kernel := &Kernel{device: device, descriptorLayout: 2, layouts: map[uint32]BufferAccess{
+				0: BufferReadOnly, 1: BufferReadOnly, 2: BufferReadWrite, 3: BufferReadWrite,
+			}}
+			buffers := make([]*Buffer, retained)
+			for index := range buffers {
+				buffer, err := device.NewBuffer(64)
+				if err != nil {
+					b.Fatalf("NewBuffer: %v", err)
+				}
+				buffers[index] = buffer
+			}
+			sets := make([]*BindingSet, retained/bindingsPerSet)
+			for index := range sets {
+				base := index * bindingsPerSet
+				set, err := kernel.NewBindings(
+					BindBuffer(0, buffers[base]), BindBuffer(1, buffers[base+1]),
+					BindBuffer(2, buffers[base+2]), BindBuffer(3, buffers[base+3]),
+				)
+				if err != nil {
+					b.Fatalf("NewBindings: %v", err)
+				}
+				sets[index] = set
+			}
+			recorder := &Recorder{device: device, state: recorderRecording}
+			groups := Workgroups{X: 1, Y: 1, Z: 1}
+			for _, set := range sets {
+				if err := recorder.Dispatch(kernel, set, groups); err != nil {
+					b.Fatalf("Dispatch: %v", err)
+				}
+			}
+			const callsPerLoop = 2 * 64
+			b.ResetTimer()
+			for b.Loop() {
+				for index := range 64 {
+					set := sets[index*len(sets)/64]
+					if err := recorder.Dispatch(kernel, set, groups); err != nil {
+						b.Fatalf("Dispatch: %v", err)
+					}
+					if err := recorder.Barrier(buffers[index*len(buffers)/64]); err != nil {
+						b.Fatalf("Barrier: %v", err)
+					}
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*callsPerLoop), "ns/call")
+			_ = recorder.Close()
+		})
+	}
 }
