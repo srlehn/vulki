@@ -124,17 +124,25 @@ func (d *Device) waitForSubmission(reservation *submissionReservation) error {
 	}
 }
 
-// cancelSubmission makes a reservation that has not been granted fail at once
-// and stop holding back the submissions queued behind it. A reservation that
-// was already granted is unaffected; its submitter releases it after finding
-// its recordings closed.
+// cancelSubmission cancels the reservation of a claimed batch: a waiting
+// reservation fails at once, and a granted one is released, so neither keeps
+// holding back the submissions behind it. Recording.Close calls it while
+// holding the mutex of a claimed recording, and a claimed batch reaches the
+// queue only after confirming its claim under that mutex, so releasing a
+// granted reservation never uncovers a queued submission. It must happen
+// before Close releases buffer references: a blocking transfer may hold such
+// a buffer's mutex while it waits behind this very reservation. The submitter
+// later finds its claim gone, and its own release is then a no-op.
 func (d *Device) cancelSubmission(reservation *submissionReservation) {
 	if d == nil || reservation == nil {
 		return
 	}
 	d.submissionMu.Lock()
 	reservation.canceled = true
-	if !reservation.active {
+	if reservation.active {
+		d.activeSubmissions = removeSubmissionReservation(d.activeSubmissions, reservation)
+		reservation.active = false
+	} else {
 		d.pendingSubmissions = removeSubmissionReservation(d.pendingSubmissions, reservation)
 	}
 	if d.submissionCond != nil {

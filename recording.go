@@ -206,9 +206,11 @@ func (rec *Recording) Close() error {
 		}
 		defer r.device.endOperation()
 		if r.state == recorderClaimed {
-			// A Submit waiting for its reservation never touches a native
-			// handle before confirming its claim under this mutex, so the
-			// recording is released at once and the Submit is cancelled.
+			// A claimed Submit never touches a native handle before confirming
+			// its claim under this mutex, so the recording is released at once
+			// and the Submit is cancelled. Its reservation is released first,
+			// even if already granted, because releasing buffer references
+			// below may wait for a transfer that waits behind it.
 			r.device.cancelSubmission(r.claim)
 			r.claim = nil
 		}

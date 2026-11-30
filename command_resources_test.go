@@ -10,7 +10,11 @@ import (
 	"github.com/srlehn/vulki/vk"
 )
 
+// commandResourceCounts counts native command resource operations. The fakes
+// update it under mu because concurrent submissions recycle resources from
+// several goroutines; tests read it after synchronizing with those goroutines.
 type commandResourceCounts struct {
+	mu             sync.Mutex
 	poolCreates    int
 	poolDestroys   int
 	bufferCreates  int
@@ -25,16 +29,22 @@ func configureCommandResourceTestOps(device *Device, counts *commandResourceCoun
 	device.state.ops.createCommandPool = func(
 		_ *vk.DeviceFuncs, _ vk.Device, info *vk.CommandPoolCreateInfo,
 	) (vk.CommandPool, error) {
+		counts.mu.Lock()
+		defer counts.mu.Unlock()
 		counts.poolCreates++
 		counts.poolCreateInfo = append(counts.poolCreateInfo, *info)
 		return vk.CommandPool(100 + counts.poolCreates), nil
 	}
 	device.state.ops.destroyCommandPool = func(*vk.DeviceFuncs, vk.Device, vk.CommandPool) {
+		counts.mu.Lock()
+		defer counts.mu.Unlock()
 		counts.poolDestroys++
 	}
 	device.state.ops.allocateCommandBuffers = func(
 		*vk.DeviceFuncs, vk.Device, *vk.CommandBufferAllocateInfo,
 	) ([]vk.CommandBuffer, error) {
+		counts.mu.Lock()
+		defer counts.mu.Unlock()
 		counts.bufferCreates++
 		return []vk.CommandBuffer{vk.CommandBuffer(200 + counts.bufferCreates)}, nil
 	}
@@ -45,19 +55,27 @@ func configureCommandResourceTestOps(device *Device, counts *commandResourceCoun
 	device.state.ops.resetCommandBuffer = func(
 		*vk.DeviceFuncs, vk.CommandBuffer, vk.CommandBufferResetFlags,
 	) error {
+		counts.mu.Lock()
+		defer counts.mu.Unlock()
 		counts.commandResets++
 		return nil
 	}
 	device.state.ops.createFence = func(
 		*vk.DeviceFuncs, vk.Device, *vk.FenceCreateInfo,
 	) (vk.Fence, error) {
+		counts.mu.Lock()
+		defer counts.mu.Unlock()
 		counts.fenceCreates++
 		return vk.Fence(300 + counts.fenceCreates), nil
 	}
 	device.state.ops.destroyFence = func(*vk.DeviceFuncs, vk.Device, vk.Fence) {
+		counts.mu.Lock()
+		defer counts.mu.Unlock()
 		counts.fenceDestroys++
 	}
 	device.state.ops.resetFences = func(*vk.DeviceFuncs, vk.Device, []vk.Fence) error {
+		counts.mu.Lock()
+		defer counts.mu.Unlock()
 		counts.fenceResets++
 		return nil
 	}

@@ -1871,3 +1871,69 @@ func TestCloseObservesCompletionWhileAConflictingSubmitWaits(t *testing.T) {
 	}
 	fixture.requireNoNativeLeaks(t)
 }
+
+func TestCloseReleasesGrantedReservationOfAClaimedSubmit(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	shared, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("shared NewBuffer: %v", err)
+	}
+	private, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("private NewBuffer: %v", err)
+	}
+	// The partner is created first, so the fused submit locks it first when
+	// it returns from its reservation wait.
+	partner, partnerRecorder, _ := newSlotRecording(t, device, private)
+	target, _, _ := newSlotRecording(t, device, shared)
+	blocker, _, _ := newSlotRecording(t, device, shared)
+	blocked, err := blocker.Submit()
+	if err != nil {
+		t.Fatalf("blocker Submit: %v", err)
+	}
+	_, fusedErr := submitAsync(device, partner, target)
+	waitForPendingSubmissions(t, device, 1)
+	// A blocking upload holds the shared buffer's mutex while it waits behind
+	// the fused submit.
+	uploaded := make(chan error, 1)
+	go func() { uploaded <- shared.UploadAt(0, make([]byte, 8)) }()
+	waitForPendingSubmissions(t, device, 2)
+
+	// Stall the fused submit right after its reservation is granted.
+	partnerRecorder.mu.Lock()
+	if err := blocked.Wait(); err != nil {
+		partnerRecorder.mu.Unlock()
+		t.Fatalf("blocker Wait: %v", err)
+	}
+	waitForActiveSubmissions(t, device, 1)
+
+	// Close must release the granted reservation before it waits for the
+	// shared buffer, or it waits for the upload, the upload waits for the
+	// fused submit, and the fused submit waits for Close.
+	closed := make(chan error, 1)
+	go func() { closed <- target.Close() }()
+	closeErr := receiveError(t, closed, "Close of the claimed recording")
+	uploadErr := receiveError(t, uploaded, "the blocking upload")
+	partnerRecorder.mu.Unlock()
+	if closeErr != nil {
+		t.Fatalf("Recording.Close: %v", closeErr)
+	}
+	if uploadErr != nil {
+		t.Fatalf("UploadAt after the cancellation: %v", uploadErr)
+	}
+	if err := receiveError(t, fusedErr, "the cancelled submit"); !errors.Is(err, errSubmissionCanceled) {
+		t.Fatalf("cancelled submit error = %v, want the cancellation", err)
+	}
+	waitForActiveSubmissions(t, device, 0)
+	partnerRecorder.mu.Lock()
+	partnerState := partnerRecorder.state
+	partnerRecorder.mu.Unlock()
+	if partnerState != recorderSealed {
+		t.Fatalf("partner state after cancellation = %d, want sealed", partnerState)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
