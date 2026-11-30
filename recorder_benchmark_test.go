@@ -1,0 +1,107 @@
+package vulki
+
+import (
+	"runtime"
+	"testing"
+)
+
+// BenchmarkRecorderCalls measures the host cost of recording per recorder
+// call on a direct Vulkan device. Each round records a mix shaped like a
+// device-resident pipeline: a counter fill, explicit barriers, a dispatch, an
+// indirect dispatch with another kernel, and a device copy. Recordings are
+// sealed and closed without being submitted, so only recording is measured;
+// the recorder lease, Seal, and Close are amortized over every call.
+func BenchmarkRecorderCalls(b *testing.B) {
+	device, err := Open()
+	if err != nil {
+		b.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+	newBuffer := func(size uint64) *Buffer {
+		buffer, err := device.NewBuffer(size)
+		if err != nil {
+			b.Fatalf("NewBuffer: %v", err)
+		}
+		b.Cleanup(func() { _ = buffer.Close() })
+		return buffer
+	}
+	values := newBuffer(64 * 4)
+	indirectValues := newBuffer(128 * 4)
+	counters := newBuffer(16)
+	arguments := newBuffer(DispatchIndirectCommandSize)
+	copySource := newBuffer(256)
+	copyDestination := newBuffer(256)
+	newKernel := func(wgsl string, buffer *Buffer) (*Kernel, *BindingSet) {
+		kernel, err := device.NewKernel(KernelOptions{
+			WGSL:     wgsl,
+			Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
+		})
+		if err != nil {
+			b.Fatalf("NewKernel: %v", err)
+		}
+		bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+		if err != nil {
+			b.Fatalf("NewBindings: %v", err)
+		}
+		b.Cleanup(func() {
+			_ = bindings.Close()
+			_ = kernel.Close()
+		})
+		return kernel, bindings
+	}
+	direct, directBindings := newKernel(inPlaceDoubleWGSL, values)
+	indirect, indirectBindings := newKernel(indirectDoubleWGSL, indirectValues)
+
+	const rounds = 100
+	const callsPerRound = 7
+	record := func() {
+		recorder, err := device.NewRecorder()
+		if err != nil {
+			b.Fatalf("NewRecorder: %v", err)
+		}
+		for range rounds {
+			if err := recorder.Fill(counters, 0, 16, 0); err != nil {
+				b.Fatalf("Fill: %v", err)
+			}
+			if err := recorder.Barrier(counters); err != nil {
+				b.Fatalf("Barrier: %v", err)
+			}
+			if err := recorder.Dispatch(direct, directBindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+				b.Fatalf("Dispatch: %v", err)
+			}
+			if err := recorder.Barrier(values); err != nil {
+				b.Fatalf("Barrier: %v", err)
+			}
+			if err := recorder.DispatchIndirect(indirect, indirectBindings, arguments, 0); err != nil {
+				b.Fatalf("DispatchIndirect: %v", err)
+			}
+			if err := recorder.Barrier(indirectValues); err != nil {
+				b.Fatalf("Barrier: %v", err)
+			}
+			if err := recorder.Copy(copyDestination, 0, copySource, 0, 256); err != nil {
+				b.Fatalf("Copy: %v", err)
+			}
+		}
+		recording, err := recorder.Seal()
+		if err != nil {
+			b.Fatalf("Seal: %v", err)
+		}
+		if err := recording.Close(); err != nil {
+			b.Fatalf("Recording.Close: %v", err)
+		}
+	}
+	// Warm the command resource pool so the loop measures steady state.
+	record()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	b.ResetTimer()
+	for b.Loop() {
+		record()
+	}
+	b.StopTimer()
+	runtime.ReadMemStats(&after)
+	calls := float64(b.N * rounds * callsPerRound)
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/calls, "ns/call")
+	b.ReportMetric(float64(after.Mallocs-before.Mallocs)/calls, "allocs/call")
+}
