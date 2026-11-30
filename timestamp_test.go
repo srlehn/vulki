@@ -64,6 +64,21 @@ func configureNoopSubmitOps(device *Device) {
 	device.state.ops.waitForFences = func(*vk.DeviceFuncs, vk.Device, []vk.Fence, bool, uint64) error { return nil }
 }
 
+// submitTimed seals recorder, submits its recording once, waits, and returns
+// the spans the submission reports for it.
+func submitTimed(t *testing.T, recorder *Recorder) ([]TimestampSpan, error) {
+	t.Helper()
+	recording := sealForTest(t, recorder)
+	submission, err := recording.Submit()
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if err := submission.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	return submission.Timestamps(recording)
+}
+
 func TestRecorderTimestampsMeasureSpansAndCleanUp(t *testing.T) {
 	device, _, _ := fakeBufferDevice("")
 	fakes := &timestampFakes{rawValues: []uint64{100, 150, 200, 260}}
@@ -83,13 +98,18 @@ func TestRecorderTimestampsMeasureSpansAndCleanUp(t *testing.T) {
 	if err := recorder.TimestampEnd("second"); err != nil {
 		t.Fatalf("second TimestampEnd: %v", err)
 	}
-	if _, err := recorder.Timestamps(); err == nil {
+	recording := sealForTest(t, recorder)
+	submission, err := recording.Submit()
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if _, err := submission.Timestamps(recording); err == nil {
 		t.Fatal("Timestamps succeeded before completion was observed")
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
+	if err := submission.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
 	}
-	spans, err := recorder.Timestamps()
+	spans, err := submission.Timestamps(recording)
 	if err != nil {
 		t.Fatalf("Timestamps: %v", err)
 	}
@@ -133,18 +153,12 @@ func TestRecorderTimestampsUnsupportedDegradeAndEmpty(t *testing.T) {
 	if err := recorder.TimestampEnd("span"); err != nil {
 		t.Fatalf("TimestampEnd: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
-	}
-	if _, err := recorder.Timestamps(); !errors.Is(err, ErrTimestampsUnsupported) {
+	if _, err := submitTimed(t, recorder); !errors.Is(err, ErrTimestampsUnsupported) {
 		t.Fatalf("Timestamps error = %v, want ErrTimestampsUnsupported", err)
 	}
 
 	empty := &Recorder{device: device, state: recorderRecording}
-	if err := empty.SubmitAndWait(); err != nil {
-		t.Fatalf("empty SubmitAndWait: %v", err)
-	}
-	spans, err := empty.Timestamps()
+	spans, err := submitTimed(t, empty)
 	if err != nil {
 		t.Fatalf("empty Timestamps: %v", err)
 	}
@@ -170,11 +184,11 @@ func TestRecorderTimestampPairingValidation(t *testing.T) {
 	if err := recorder.TimestampEnd("wrong"); err == nil {
 		t.Fatal("mismatched TimestampEnd succeeded")
 	}
-	if _, err := device.Submit(recorder); err == nil {
-		t.Fatal("Submit succeeded with an open timestamp span")
+	if _, err := recorder.Seal(); err == nil {
+		t.Fatal("Seal succeeded with an open timestamp span")
 	}
 	if recorder.state != recorderRecording {
-		t.Fatalf("recorder state after rejected submit = %d, want recording", recorder.state)
+		t.Fatalf("recorder state after rejected Seal = %d, want recording", recorder.state)
 	}
 	if err := recorder.TimestampEnd("outer"); err != nil {
 		t.Fatalf("TimestampEnd: %v", err)
@@ -192,11 +206,11 @@ func TestRecorderTimestampPairingValidation(t *testing.T) {
 	}
 	if err := recorder.TimestampBegin("overflow"); err == nil {
 		t.Fatalf("TimestampBegin succeeded beyond %d spans", MaxTimestampSpans)
-	} else if want := fmt.Sprintf("vulki: at most %d timestamp spans per submission", MaxTimestampSpans); err.Error() != want {
+	} else if want := fmt.Sprintf("vulki: at most %d timestamp spans per recording", MaxTimestampSpans); err.Error() != want {
 		t.Fatalf("overflow error = %q, want %q", err, want)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit and wait: %v", err)
 	}
 }
 
@@ -213,10 +227,7 @@ func TestRecorderTimestampMaskWraparound(t *testing.T) {
 	if err := recorder.TimestampEnd("wrap"); err != nil {
 		t.Fatalf("TimestampEnd: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
-	}
-	spans, err := recorder.Timestamps()
+	spans, err := submitTimed(t, recorder)
 	if err != nil {
 		t.Fatalf("Timestamps: %v", err)
 	}
@@ -239,10 +250,7 @@ func TestRecorderTimestampQueryFailureIsLatched(t *testing.T) {
 	if err := recorder.TimestampEnd("span"); err != nil {
 		t.Fatalf("TimestampEnd: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
-	}
-	if _, err := recorder.Timestamps(); !errors.Is(err, queryErr) {
+	if _, err := submitTimed(t, recorder); !errors.Is(err, queryErr) {
 		t.Fatalf("Timestamps error = %v, want query failure", err)
 	}
 	if fakes.destroyedPools != 1 {
@@ -269,7 +277,7 @@ func TestRecorderTimestampsDirectVulkan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)
 	}
-	t.Cleanup(func() { _ = recorder.Abort() })
+	t.Cleanup(func() { _ = recorder.Close() })
 
 	input := make([]byte, 4096)
 	for index := range input {
@@ -288,13 +296,10 @@ func TestRecorderTimestampsDirectVulkan(t *testing.T) {
 	if err := recorder.TimestampEnd("round-trip"); err != nil {
 		t.Fatalf("TimestampEnd: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
-	}
+	spans, err := submitTimed(t, recorder)
 	if !reflect.DeepEqual(output, input) {
 		t.Fatal("timestamped round trip differs")
 	}
-	spans, err := recorder.Timestamps()
 	if errors.Is(err, ErrTimestampsUnsupported) {
 		t.Skip("device timestamps unsupported; degrade verified")
 	}

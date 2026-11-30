@@ -3,14 +3,13 @@ package vulki
 import (
 	"fmt"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/srlehn/vulki/vk"
 )
 
 // MaxTimestampSpans is the maximum number of flat timestamp spans one
-// Recorder submission can contain. Each span consumes two timestamp queries.
+// Recording can contain. Each span consumes two timestamp queries.
 const MaxTimestampSpans = 64
 
 const timestampQueryCount = 2 * MaxTimestampSpans
@@ -26,9 +25,11 @@ type TimestampSpan struct {
 
 // TimestampBegin records the start of a labeled GPU timing span. Spans are
 // flat and sequential: the previous span must be ended first, and at most
-// MaxTimestampSpans spans may be recorded per submission. On a device without
-// usable compute timestamps the span records nothing and Timestamps later
-// reports ErrTimestampsUnsupported; recording never fails for that reason.
+// MaxTimestampSpans spans may be recorded per recording. Submission.Timestamps
+// reports the measured spans once completion is observed. On a device without
+// usable compute timestamps the span records nothing and
+// Submission.Timestamps reports ErrTimestampsUnsupported; recording never
+// fails for that reason.
 func (r *Recorder) TimestampBegin(label string) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
@@ -42,7 +43,7 @@ func (r *Recorder) TimestampBegin(label string) error {
 		return fmt.Errorf("vulki: timestamp span %q is still open", r.tsLabels[len(r.tsLabels)-1])
 	}
 	if len(r.tsLabels) >= MaxTimestampSpans {
-		return fmt.Errorf("vulki: at most %d timestamp spans per submission", MaxTimestampSpans)
+		return fmt.Errorf("vulki: at most %d timestamp spans per recording", MaxTimestampSpans)
 	}
 	state, err := r.device.beginOperation()
 	if err != nil {
@@ -102,57 +103,33 @@ func (r *Recorder) TimestampEnd(label string) error {
 	return nil
 }
 
-// Timestamps returns the labeled GPU timing spans measured by this recorder,
-// in recording order. It is valid once submission completion has been
-// observed through SubmitAndWait, Submission.Wait, or Submission.Poll. On a
-// device without usable compute timestamps it returns an error matching
-// ErrTimestampsUnsupported when spans were recorded.
-func (r *Recorder) Timestamps() ([]TimestampSpan, error) {
-	if r == nil {
-		return nil, fmt.Errorf("vulki: recorder is closed")
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.tsResolved {
-		return nil, fmt.Errorf("vulki: timestamps require observed submission completion")
-	}
-	if r.tsErr != nil {
-		return nil, r.tsErr
-	}
-	return slices.Clone(r.tsResults), nil
-}
-
-// resolveTimestamps reads the recorded timestamp queries after known queue
-// completion and latches per-span durations or the retrieval error. It must
-// run before the recorder's native resources are destroyed.
-func (r *Recorder) resolveTimestamps(state *deviceState) {
-	if r.tsResolved {
-		return
-	}
-	r.tsResolved = true
+// readTimestampSpans reads the recorded timestamp queries after known queue
+// completion and before the recorder's native resources are destroyed. The
+// query pool reset is recorded in the command buffer ahead of the first
+// write, so a reusable Recording yields fresh values on every submission.
+func (r *Recorder) readTimestampSpans(state *deviceState) ([]TimestampSpan, error) {
 	if len(r.tsLabels) == 0 {
-		return
+		return nil, nil
 	}
 	if !state.timestampsSupported() || r.tsPool == 0 {
-		r.tsErr = ErrTimestampsUnsupported
-		return
+		return nil, ErrTimestampsUnsupported
 	}
 	raw := make([]uint64, 2*len(r.tsLabels))
 	if err := state.ops.queryPoolResults(state.deviceFns, state.device, r.tsPool, 0, raw, 0); err != nil {
-		r.tsErr = fmt.Errorf("vulki: read timestamp queries: %w", err)
-		return
+		return nil, fmt.Errorf("vulki: read timestamp queries: %w", err)
 	}
 	mask := uint64(math.MaxUint64)
 	if bits := state.timestampValidBits; bits < 64 {
 		mask = 1<<bits - 1
 	}
 	period := float64(state.timestampPeriod)
-	r.tsResults = make([]TimestampSpan, len(r.tsLabels))
+	spans := make([]TimestampSpan, len(r.tsLabels))
 	for index, label := range r.tsLabels {
 		delta := (raw[2*index+1] - raw[2*index]) & mask
-		r.tsResults[index] = TimestampSpan{
+		spans[index] = TimestampSpan{
 			Label:    label,
 			Duration: time.Duration(float64(delta) * period),
 		}
 	}
+	return spans, nil
 }

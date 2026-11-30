@@ -114,11 +114,11 @@ func TestRecorderBatchesUpdateAndDispatchesDirectVulkan(t *testing.T) {
 	if err := bindings.Close(); err == nil {
 		t.Fatal("binding set closed while retained by recorder")
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit and wait: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err == nil {
-		t.Fatal("second SubmitAndWait succeeded")
+	if err := submitAndWait(recorder); err == nil {
+		t.Fatal("second submit and wait succeeded")
 	}
 
 	encoded := make([]byte, 64*4)
@@ -171,8 +171,8 @@ func TestRecorderArbitraryUploadAndDownloadDirectVulkan(t *testing.T) {
 	if err := recorder.Download(buffer, 3, output); err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit and wait: %v", err)
 	}
 	if !bytes.Equal(output, want) {
 		t.Fatal("recorded arbitrary-size round trip differs")
@@ -229,8 +229,8 @@ func TestRecorderUploadRegionsFeedDispatchDirectVulkan(t *testing.T) {
 	if err := recorder.Download(buffer, 0, output); err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit and wait: %v", err)
 	}
 	for index, got := range decodeFloat32s(output) {
 		if got != values[index]*2 {
@@ -288,8 +288,8 @@ func TestRecorderFillAndCopyDirectVulkan(t *testing.T) {
 	if err := recorder.Download(destination, 0, copied); err != nil {
 		t.Fatalf("destination Download: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit and wait: %v", err)
 	}
 
 	want := append([]byte(nil), initial...)
@@ -392,8 +392,8 @@ func TestRecorderDispatchIndirectDirectVulkan(t *testing.T) {
 	if err := recorder.Download(arguments, 0, recordedArguments); err != nil {
 		t.Fatalf("arguments Download: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit and wait: %v", err)
 	}
 
 	for index, want := range []uint32{1, 1, 1} {
@@ -534,7 +534,7 @@ func TestRecorderAbortReleasesTransferAndBuffer(t *testing.T) {
 	if err := buffer.Close(); err == nil {
 		t.Fatal("buffer closed while retained by recorder")
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 	if got := idleTransferCountForTest(device); got != 1 {
@@ -701,7 +701,7 @@ func TestRecorderUploadRegionsRecordsOneCopyPerDestination(t *testing.T) {
 	if err := buffer.Close(); err == nil {
 		t.Fatal("buffer closed while retained by the recorder")
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 	if err := buffer.Close(); err != nil {
@@ -780,7 +780,7 @@ func TestRecorderUploadRegionsGroupsCopiesByDestination(t *testing.T) {
 			t.Fatalf("destination access = %d, want a write", resource.access)
 		}
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 	if err := first.Close(); err != nil {
@@ -911,7 +911,7 @@ func TestRecorderUploadRegionsIgnoresEmptyRegions(t *testing.T) {
 	if len(recording.barriers[0]) != 1 || len(recording.barriers[1]) != 1 {
 		t.Fatalf("barriers = %v, want one per recorded region", recording.barriers)
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 }
@@ -951,7 +951,7 @@ func TestRecorderUploadRegionsReusesReservationAboveIdleBudget(t *testing.T) {
 	if got := len(recorder.transfers); got != 1 {
 		t.Fatalf("staging leases = %d, want one for the batch", got)
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 	if len(*events) != 0 {
@@ -967,7 +967,7 @@ func TestRecorderUploadRegionsReusesReservationAboveIdleBudget(t *testing.T) {
 	if got := *createCount; got != 2 {
 		t.Fatalf("buffer creations after the smaller upload = %d, want the reservation reused", got)
 	}
-	if err := next.Abort(); err != nil {
+	if err := next.Close(); err != nil {
 		t.Fatalf("later Abort: %v", err)
 	}
 	if err := buffer.Close(); err != nil {
@@ -1040,9 +1040,9 @@ func TestRecorderInvalidationFailureDiscardsDownloadTransfer(t *testing.T) {
 	if err := recorder.Download(buffer, 0, destination); err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	err = recorder.SubmitAndWait()
+	err = submitAndWait(recorder)
 	if !errors.Is(err, invalidateErr) {
-		t.Fatalf("SubmitAndWait error = %v, want invalidation failure", err)
+		t.Fatalf("submit and wait error = %v, want invalidation failure", err)
 	}
 	if !unmapped {
 		t.Fatal("download memory remained mapped after invalidation failure")
@@ -1091,7 +1091,7 @@ func TestRecorderMultipleUploadsHoldExclusiveTransferLeases(t *testing.T) {
 	if first == second || first.buffer == second.buffer || first.memory == second.memory {
 		t.Fatal("multiple uploads share an active transfer lease")
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 	if got := idleTransferCountForTest(device); got != 2 {
@@ -1137,8 +1137,8 @@ func TestRecorderReusesTransfersAfterKnownCompletion(t *testing.T) {
 		if err := recorder.Download(buffer, 0, destination); err != nil {
 			t.Fatalf("Download: %v", err)
 		}
-		if err := recorder.SubmitAndWait(); err != nil {
-			t.Fatalf("SubmitAndWait: %v", err)
+		if err := submitAndWait(recorder); err != nil {
+			t.Fatalf("submit and wait: %v", err)
 		}
 	}
 
@@ -1188,10 +1188,10 @@ func TestRecorderSubmitFailureReturnsUnsubmittedTransfer(t *testing.T) {
 	if err := recorder.Upload(buffer, 0, []byte{1}); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); !errors.Is(err, submitErr) {
-		t.Fatalf("SubmitAndWait error = %v, want submit failure", err)
+	if err := submitAndWait(recorder); !errors.Is(err, submitErr) {
+		t.Fatalf("submit and wait error = %v, want submit failure", err)
 	}
-	if recorder.state != recorderAborted {
+	if recorder.state != recorderClosed {
 		t.Fatalf("recorder state = %d, want aborted", recorder.state)
 	}
 	if destroyedFences != 1 {
@@ -1255,10 +1255,10 @@ func TestRecorderWaitFailureRetainsResourcesUntilDeviceCleanup(t *testing.T) {
 	if err := recorder.Upload(buffer, 0, []byte{1, 2, 3}); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); !errors.Is(err, waitErr) {
-		t.Fatalf("SubmitAndWait error = %v, want wait failure", err)
+	if err := submitAndWait(recorder); !errors.Is(err, waitErr) {
+		t.Fatalf("submit and wait error = %v, want wait failure", err)
 	}
-	if recorder.state != recorderCompletionUnknown {
+	if recorder.state != recorderUnknown {
 		t.Fatalf("recorder state = %d, want completion unknown", recorder.state)
 	}
 	if destroyedFences != 0 || destroyedPools != 0 || len(*events) != 0 {
@@ -1271,11 +1271,11 @@ func TestRecorderWaitFailureRetainsResourcesUntilDeviceCleanup(t *testing.T) {
 	if err := buffer.Close(); err == nil {
 		t.Fatal("buffer closed while uncertain submission retained it")
 	}
-	if err := recorder.Abort(); err != nil {
-		t.Fatalf("Abort after uncertain wait: %v", err)
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("Recorder.Close after uncertain wait: %v", err)
 	}
 	if destroyedFences != 0 || destroyedPools != 0 || len(*events) != 0 {
-		t.Fatal("Abort released resources with unknown completion")
+		t.Fatal("Recorder.Close released resources with unknown completion")
 	}
 
 	if err := device.Close(); err != nil {
@@ -1362,7 +1362,7 @@ func TestRecorderFillRecordsValueBetweenBarriers(t *testing.T) {
 	if err := buffer.Close(); err == nil {
 		t.Fatal("filled buffer closed while retained by the recorder")
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 	if err := buffer.Close(); err != nil {
@@ -1447,7 +1447,7 @@ func TestRecorderCopyRecordsRegionBetweenBarriers(t *testing.T) {
 	if err := destination.Close(); err == nil {
 		t.Fatal("destination closed while retained by the recorder")
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 	if err := source.Close(); err != nil {
@@ -1518,7 +1518,7 @@ func TestRecorderFillAndCopyRejectInvalidInput(t *testing.T) {
 	if len(recorder.resources) != 1 || recorder.resources[0].access != submissionWrite {
 		t.Fatalf("same-buffer resources = %v, want one write", recorder.resources)
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 }
@@ -1589,7 +1589,7 @@ func TestRecorderDispatchIndirectRecordsBarrierAndRetainsArguments(t *testing.T)
 	if err := arguments.Close(); err == nil {
 		t.Fatal("argument buffer closed while retained by the recorder")
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 	if err := arguments.Close(); err != nil {
@@ -1670,10 +1670,10 @@ func TestRecorderAbortStateIsIdempotent(t *testing.T) {
 		command:  2,
 		state:    recorderRecording,
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("second Abort: %v", err)
 	}
 	if destroyed != 0 {
@@ -1688,8 +1688,8 @@ func TestRecorderAbortStateIsIdempotent(t *testing.T) {
 	if err := recorder.Dispatch(nil, nil, Workgroups{X: 1, Y: 1, Z: 1}); err == nil {
 		t.Fatal("Dispatch after Abort succeeded")
 	}
-	if err := recorder.SubmitAndWait(); err == nil {
-		t.Fatal("SubmitAndWait after Abort succeeded")
+	if err := submitAndWait(recorder); err == nil {
+		t.Fatal("submit and wait after Close succeeded")
 	}
 	device.drainCommandResources(device.state)
 	if destroyed != 1 {

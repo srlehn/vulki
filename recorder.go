@@ -2,7 +2,6 @@ package vulki
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -15,10 +14,18 @@ import (
 type recorderState uint8
 
 const (
+	// recorderRecording accepts commands.
 	recorderRecording recorderState = iota + 1
-	recorderSubmitted
-	recorderAborted
-	recorderCompletionUnknown
+	// recorderSealed is a sealed Recording with no submission in flight.
+	recorderSealed
+	// recorderPending is a sealed Recording whose submission has not had its
+	// completion observed.
+	recorderPending
+	// recorderUnknown is a sealed Recording whose submission completion could
+	// not be established; its resources stay retained until device close.
+	recorderUnknown
+	// recorderClosed has released its resources.
+	recorderClosed
 )
 
 type recorderTransferDisposition uint8
@@ -35,26 +42,33 @@ const (
 	recorderDiscardCommands
 )
 
-// Recorder batches buffer updates, barriers, and dispatches into one queue
-// submission. A Recorder is not safe for concurrent method calls. Separate
-// recorders may submit concurrently when their buffer access is compatible.
+// Recorder records buffer transfers, updates, barriers, and dispatches into
+// one command buffer, which Seal turns into a Recording for submission. A
+// Recorder is not safe for concurrent method calls.
 type Recorder struct {
-	mu          sync.Mutex
-	device      *Device
-	childID     uint64
-	commands    *commandResource
-	command     vk.CommandBuffer
-	state       recorderState
-	buffers     []*Buffer
-	bindingSets []*BindingSet
-	transfers   []recorderTransfer
-	resources   submissionResources
-	tsPool      vk.QueryPool
-	tsLabels    []string
-	tsOpen      bool
-	tsResolved  bool
-	tsResults   []TimestampSpan
-	tsErr       error
+	mu        sync.Mutex
+	device    *Device
+	childID   uint64
+	commands  *commandResource
+	command   vk.CommandBuffer
+	state     recorderState
+	reusable  bool
+	submitted bool
+	closing   bool
+	// submitFailed marks a command buffer that a failed queue submission
+	// referenced. It stays submittable, but is discarded rather than returned
+	// to the idle pool on release.
+	submitFailed bool
+	inflight     *Submission
+	releaseErr   error
+	buffers      []*Buffer
+	bindingSets  []*BindingSet
+	transfers    []recorderTransfer
+	slots        []*UploadSlot
+	resources    submissionResources
+	tsPool       vk.QueryPool
+	tsLabels     []string
+	tsOpen       bool
 }
 
 type recorderTransfer struct {
@@ -63,8 +77,26 @@ type recorderTransfer struct {
 	reusable    bool
 }
 
-// NewRecorder begins a command recording owned by d.
+// NewRecorder begins a one-shot command recording owned by d. Its Recording is
+// submitted once and releases its resources when that submission completes.
+// The command buffer carries the one-time-submit usage, which lets drivers
+// execute it faster than a reusable one. It records host uploads with Upload
+// and UploadRegions.
 func (d *Device) NewRecorder() (*Recorder, error) {
+	return d.newRecorder(false)
+}
+
+// NewReusableRecorder begins a command recording owned by d whose Recording
+// can be submitted many times without recording again. Host data that changes
+// per submission goes through UploadSlot; Upload and UploadRegions are
+// refused, because a fixed upload would be copied from host memory again on
+// every submission. Upload fixed data once with a one-shot recording and Copy
+// it inside the reusable one instead.
+func (d *Device) NewReusableRecorder() (*Recorder, error) {
+	return d.newRecorder(true)
+}
+
+func (d *Device) newRecorder(reusable bool) (*Recorder, error) {
 	state, err := d.beginOperation()
 	if err != nil {
 		return nil, err
@@ -80,10 +112,13 @@ func (d *Device) NewRecorder() (*Recorder, error) {
 		commands: commands,
 		command:  commands.command,
 		state:    recorderRecording,
+		reusable: reusable,
 	}
-	begin := vk.CommandBufferBeginInfo{
-		SType: vk.StructureTypeCommandBufferBeginInfo,
-		Flags: vk.CommandBufferUsageOneTimeSubmitBit,
+	// A reusable command buffer is resubmitted after each observed completion,
+	// which the one-time-submit usage forbids.
+	begin := vk.CommandBufferBeginInfo{SType: vk.StructureTypeCommandBufferBeginInfo}
+	if !reusable {
+		begin.Flags = vk.CommandBufferUsageOneTimeSubmitBit
 	}
 	if err := state.ops.beginCommandBuffer(state.deviceFns, recorder.command, &begin); err != nil {
 		d.discardCommandResource(state, commands)
@@ -102,7 +137,9 @@ func (d *Device) NewRecorder() (*Recorder, error) {
 }
 
 // Update records an inline buffer update. Offset and data length must be
-// divisible by four, and data must not exceed 65536 bytes.
+// divisible by four, and data must not exceed 65536 bytes. The data becomes
+// part of the command buffer, so every submission of a sealed Recording writes
+// the same bytes; use UploadSlot for data that changes between submissions.
 func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
@@ -174,7 +211,7 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 
 // Upload records an arbitrary-size host upload to buffer at byte offset. The
 // input is copied before Upload returns and may be reused immediately. It is
-// the single-region case of UploadRegions.
+// the single-region case of UploadRegions and requires a one-shot recorder.
 func (r *Recorder) Upload(buffer *Buffer, offset uint64, data []byte) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
@@ -218,7 +255,7 @@ type uploadGroup struct {
 // Destination ranges must not overlap, because Vulkan forbids writing one
 // location through more than one region of a copy. Empty regions are validated
 // and then ignored, and a batch with no non-empty region records nothing and
-// returns nil.
+// returns nil. UploadRegions requires a one-shot recorder.
 func (r *Recorder) UploadRegions(regions ...UploadRegion) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
@@ -232,19 +269,37 @@ func (r *Recorder) uploadRegions(regions []UploadRegion) error {
 	if err := r.requireRecording(); err != nil {
 		return err
 	}
+	if r.reusable {
+		return fmt.Errorf("vulki: a reusable recorder takes host data through UploadSlot; " +
+			"upload fixed data with a one-shot recording and Copy it")
+	}
 	groups, total, err := r.planUploadRegions(regions)
 	if err != nil || total == 0 {
 		return err
 	}
+	_, err = r.recordUpload(groups, total, func(state *deviceState, transfer *transferResource) error {
+		return writeUploadStaging(state, transfer, regions, total)
+	})
+	return err
+}
 
+// recordUpload acquires one staging resource of total bytes, lets fill write
+// it when fill is not nil, and records the copies of every group between one
+// pre-barrier and one post-barrier command. The staging lease is retained by
+// the recording and returned for callers that rewrite it later.
+func (r *Recorder) recordUpload(
+	groups []uploadGroup,
+	total uint64,
+	fill func(*deviceState, *transferResource) error,
+) (*transferResource, error) {
 	state, err := r.device.beginOperation()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer r.device.endOperation()
 	transfer, err := r.device.acquireTransfer(state, TransferUpload, total)
 	if err != nil {
-		return fmt.Errorf("vulki: prepare recorded upload: %w", err)
+		return nil, fmt.Errorf("vulki: prepare recorded upload: %w", err)
 	}
 	keepTransfer := false
 	defer func() {
@@ -252,8 +307,10 @@ func (r *Recorder) uploadRegions(regions []UploadRegion) error {
 			r.device.discardTransfer(state, transfer)
 		}
 	}()
-	if err := writeUploadStaging(state, transfer, regions, total); err != nil {
-		return err
+	if fill != nil {
+		if err := fill(state, transfer); err != nil {
+			return nil, err
+		}
 	}
 
 	count := 0
@@ -301,7 +358,7 @@ func (r *Recorder) uploadRegions(regions []UploadRegion) error {
 	}
 	r.transfers = append(r.transfers, recorderTransfer{resource: transfer, reusable: true})
 	keepTransfer = true
-	return nil
+	return transfer, nil
 }
 
 // planUploadRegions validates every region and groups the non-empty ones by
@@ -399,9 +456,11 @@ func writeUploadStaging(
 }
 
 // Download records a readback from buffer at byte offset. The destination is
-// filled after GPU completion, when SubmitAndWait returns or, after Submit,
-// when Submission.Wait or Submission.Poll observes completion. The caller must
-// not access or modify destination until then.
+// filled when Submission.Wait or Submission.Poll observes completion, and the
+// caller must not access or modify it until then. The destination is fixed at
+// record time: every completed submission of a reusable Recording refills it.
+// A submission whose Recording was closed before completion leaves it
+// untouched.
 func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
@@ -819,108 +878,51 @@ func (r *Recorder) DispatchIndirect(kernel *Kernel, bindings *BindingSet, argume
 	return nil
 }
 
-// Submit ends recording, submits once without waiting, and hands completion
-// tracking to the returned Submission. It may be called only while recording.
-// After Submit succeeds the Recorder accepts no further commands; the caller
-// must observe completion through Submission.Wait or Submission.Poll before
-// reusing recorded download destinations. On error the recording is aborted
-// and its resources are released.
-func (r *Recorder) Submit() (*Submission, error) {
+// Close discards a recording that has not been sealed and releases its
+// resources. After Seal it does nothing, because the Recording owns the
+// resources; close the Recording instead. Repeated calls return nil.
+func (r *Recorder) Close() error {
 	if r == nil {
-		return nil, fmt.Errorf("vulki: recorder is closed")
+		return nil
 	}
-	return r.device.Submit(r)
-}
-
-// SubmitAndWait ends recording, submits once, waits for completion, and closes
-// the Recorder. It may be called only while recording. If submission succeeds
-// but completion cannot be established, referenced resources remain retained
-// until the Device is closed.
-func (r *Recorder) SubmitAndWait() error {
-	submission, err := r.Submit()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != recorderRecording {
+		return nil
+	}
+	state, err := r.device.beginOperation()
 	if err != nil {
 		return err
 	}
-	return submission.Wait()
+	defer r.device.endOperation()
+	return r.finish(state, recorderClosed, recorderRecycleCommands, recorderRecycleTransfers)
 }
 
-// completeSubmitted fills recorded download destinations and releases the
-// recorder after its queue submission is known to have completed.
-func (r *Recorder) completeSubmitted(state *deviceState) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.state != recorderCompletionUnknown {
-		return nil
-	}
-	r.resolveTimestamps(state)
-	readErr := r.readDownloads(state)
-	finishErr := r.finish(
-		state,
-		recorderSubmitted,
-		recorderRecycleCommands,
-		recorderRecycleTransfers,
-	)
-	return errors.Join(readErr, finishErr)
-}
-
-// Abort discards an unsubmitted recording and releases its resources.
-// Repeated calls return nil.
-func (r *Recorder) Abort() error {
-	return r.abort(false)
-}
-
-// Close is equivalent to Abort for a recording and is otherwise a no-op.
-func (r *Recorder) Close() error {
-	return r.Abort()
-}
-
+// closeFromDevice releases the recorder in any live state. Device close has
+// already waited for the queue to go idle, but command buffers are discarded
+// because the pools are drained next, and staging of a submission whose
+// completion was never observed is not trusted for reuse.
 func (r *Recorder) closeFromDevice() error {
-	return r.abort(true)
-}
-
-func (r *Recorder) abort(fromDevice bool) error {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.state != recorderRecording && (!fromDevice || r.state != recorderCompletionUnknown) {
+	if r.state == recorderClosed {
 		return nil
 	}
-	var state *deviceState
-	if fromDevice {
-		r.device.mu.Lock()
-		state = r.device.state
-		r.device.mu.Unlock()
-		if state == nil {
-			return fmt.Errorf("vulki: recorder owner is closed")
-		}
-	} else {
-		var err error
-		state, err = r.device.beginOperation()
-		if err != nil {
-			return err
-		}
-		defer r.device.endOperation()
+	r.device.mu.Lock()
+	state := r.device.state
+	r.device.mu.Unlock()
+	if state == nil {
+		return fmt.Errorf("vulki: recorder owner is closed")
 	}
-	if r.state == recorderCompletionUnknown {
-		return r.finish(
-			state,
-			recorderSubmitted,
-			recorderDiscardCommands,
-			recorderDiscardTransfers,
-		)
+	transferDisposition := recorderRecycleTransfers
+	if r.state == recorderPending || r.state == recorderUnknown {
+		transferDisposition = recorderDiscardTransfers
 	}
-	commandDisposition := recorderRecycleCommands
-	if fromDevice {
-		commandDisposition = recorderDiscardCommands
-	}
-	return r.finish(
-		state,
-		recorderAborted,
-		commandDisposition,
-		recorderRecycleTransfers,
-	)
+	r.inflight = nil
+	return r.finish(state, recorderClosed, recorderDiscardCommands, transferDisposition)
 }
 
 func (r *Recorder) requireRecording() error {
@@ -952,6 +954,9 @@ func (r *Recorder) finish(
 	commandDisposition recorderCommandDisposition,
 	transferDisposition recorderTransferDisposition,
 ) error {
+	if r.submitFailed {
+		commandDisposition = recorderDiscardCommands
+	}
 	err := r.closeNative(state, commandDisposition, transferDisposition)
 	r.releaseReferences()
 	r.state = final
@@ -989,6 +994,10 @@ func (r *Recorder) closeNative(
 		transfer.destination = nil
 	}
 	r.transfers = nil
+	for _, slot := range r.slots {
+		slot.transfer = nil
+	}
+	r.slots = nil
 	r.resources = nil
 	return commandErr
 }

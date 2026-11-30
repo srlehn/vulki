@@ -96,9 +96,9 @@ func TestDeviceErrReportsLostDeviceAndRefusesSubmissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add first recorder: %v", err)
 	}
-	err = first.SubmitAndWait()
+	err = submitAndWait(first)
 	if !errors.Is(err, ErrDeviceLost) {
-		t.Fatalf("SubmitAndWait error %v does not match ErrDeviceLost", err)
+		t.Fatalf("submit and wait error %v does not match ErrDeviceLost", err)
 	}
 	if errors.Is(err, ErrDeviceUnavailable) {
 		t.Fatalf("first failure %v matches ErrDeviceUnavailable, want cause only", err)
@@ -120,7 +120,7 @@ func TestDeviceErrReportsLostDeviceAndRefusesSubmissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add second recorder: %v", err)
 	}
-	err = second.SubmitAndWait()
+	err = submitAndWait(second)
 	if !errors.Is(err, ErrDeviceUnavailable) || !errors.Is(err, ErrDeviceLost) {
 		t.Fatalf("refused submission error %v does not match both sentinels", err)
 	}

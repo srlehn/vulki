@@ -98,5 +98,14 @@ func ExampleRecorder() {
 	if err := recorder.Dispatch(kernel, bindings, vulki.Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
 		return
 	}
-	_ = recorder.SubmitAndWait()
+	recording, err := recorder.Seal()
+	if err != nil {
+		return
+	}
+	defer recording.Close()
+	submission, err := recording.Submit()
+	if err != nil {
+		return
+	}
+	_ = submission.Wait()
 }

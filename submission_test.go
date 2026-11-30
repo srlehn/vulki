@@ -249,7 +249,7 @@ func TestRecorderConcurrentSharedReadDirectVulkan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new first recorder: %v", err)
 	}
-	t.Cleanup(func() { _ = firstRecorder.Abort() })
+	t.Cleanup(func() { _ = firstRecorder.Close() })
 	if err := firstRecorder.Dispatch(kernel, firstBindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
 		t.Fatalf("record first dispatch: %v", err)
 	}
@@ -257,17 +257,17 @@ func TestRecorderConcurrentSharedReadDirectVulkan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new second recorder: %v", err)
 	}
-	t.Cleanup(func() { _ = secondRecorder.Abort() })
+	t.Cleanup(func() { _ = secondRecorder.Close() })
 	if err := secondRecorder.Dispatch(kernel, secondBindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
 		t.Fatalf("record second dispatch: %v", err)
 	}
 
 	results := make(chan error, 2)
-	go func() { results <- firstRecorder.SubmitAndWait() }()
-	go func() { results <- secondRecorder.SubmitAndWait() }()
+	go func() { results <- submitAndWait(firstRecorder) }()
+	go func() { results <- submitAndWait(secondRecorder) }()
 	for index := 0; index < 2; index++ {
 		if err := receiveError(t, results, "direct Vulkan recorder result"); err != nil {
-			t.Fatalf("SubmitAndWait: %v", err)
+			t.Fatalf("submit and wait: %v", err)
 		}
 	}
 	for name, output := range map[string]*Buffer{
@@ -317,7 +317,7 @@ func TestRecorderWriteHazardWaitsForCompletion(t *testing.T) {
 		resources: submissionResources{{buffer: buffer, access: submissionWrite}},
 	}
 	results := make(chan error, 2)
-	go func() { results <- first.SubmitAndWait() }()
+	go func() { results <- submitAndWait(first) }()
 	if fence := receiveFence(t, submitted, "first submission"); fence != 1 {
 		t.Fatalf("first submitted fence = %d, want 1", fence)
 	}
@@ -325,7 +325,7 @@ func TestRecorderWriteHazardWaitsForCompletion(t *testing.T) {
 		t.Fatalf("first waited fence = %d, want 1", fence)
 	}
 
-	go func() { results <- second.SubmitAndWait() }()
+	go func() { results <- submitAndWait(second) }()
 	waitForPendingSubmissions(t, device, 1)
 	select {
 	case fence := <-submitted:
@@ -335,7 +335,7 @@ func TestRecorderWriteHazardWaitsForCompletion(t *testing.T) {
 
 	releaseFirst()
 	if err := receiveError(t, results, "first submission result"); err != nil {
-		t.Fatalf("first SubmitAndWait: %v", err)
+		t.Fatalf("first submit and wait: %v", err)
 	}
 	if fence := receiveFence(t, submitted, "second submission"); fence != 2 {
 		t.Fatalf("second submitted fence = %d, want 2", fence)
@@ -345,7 +345,7 @@ func TestRecorderWriteHazardWaitsForCompletion(t *testing.T) {
 	}
 	releaseSecond()
 	if err := receiveError(t, results, "second submission result"); err != nil {
-		t.Fatalf("second SubmitAndWait: %v", err)
+		t.Fatalf("second submit and wait: %v", err)
 	}
 }
 
@@ -386,8 +386,8 @@ func TestDeviceCloseWaitsForConcurrentSubmissionWaits(t *testing.T) {
 		device: device, state: recorderRecording,
 		resources: submissionResources{{buffer: secondBuffer, access: submissionWrite}},
 	}
-	go func() { results <- first.SubmitAndWait() }()
-	go func() { results <- second.SubmitAndWait() }()
+	go func() { results <- submitAndWait(first) }()
+	go func() { results <- submitAndWait(second) }()
 	receiveFence(t, submitted, "first close-test submission")
 	receiveFence(t, submitted, "second close-test submission")
 	receiveFence(t, waiting, "first close-test wait")
@@ -403,7 +403,7 @@ func TestDeviceCloseWaitsForConcurrentSubmissionWaits(t *testing.T) {
 	}
 	releaseFirst()
 	if err := receiveError(t, results, "first close-test result"); err != nil {
-		t.Fatalf("first SubmitAndWait: %v", err)
+		t.Fatalf("first submit and wait: %v", err)
 	}
 	select {
 	case <-waitIdle:
@@ -412,7 +412,7 @@ func TestDeviceCloseWaitsForConcurrentSubmissionWaits(t *testing.T) {
 	}
 	releaseSecond()
 	if err := receiveError(t, results, "second close-test result"); err != nil {
-		t.Fatalf("second SubmitAndWait: %v", err)
+		t.Fatalf("second submit and wait: %v", err)
 	}
 	select {
 	case <-waitIdle:
@@ -455,8 +455,8 @@ func TestRecorderWaitFailureRejectsLaterSubmissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add first recorder: %v", err)
 	}
-	if err := first.SubmitAndWait(); !errors.Is(err, waitErr) {
-		t.Fatalf("first SubmitAndWait error = %v, want wait failure", err)
+	if err := submitAndWait(first); !errors.Is(err, waitErr) {
+		t.Fatalf("first submit and wait error = %v, want wait failure", err)
 	}
 
 	second := &Recorder{
@@ -467,8 +467,8 @@ func TestRecorderWaitFailureRejectsLaterSubmissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add second recorder: %v", err)
 	}
-	if err := second.SubmitAndWait(); !errors.Is(err, waitErr) {
-		t.Fatalf("second SubmitAndWait error = %v, want earlier wait failure", err)
+	if err := submitAndWait(second); !errors.Is(err, waitErr) {
+		t.Fatalf("second submit and wait error = %v, want earlier wait failure", err)
 	}
 	if got := queueSubmits.Load(); got != 1 {
 		t.Fatalf("queue submissions after uncertain completion = %d, want 1", got)
@@ -590,7 +590,7 @@ func TestSubmissionPollObservesCompletionWithoutBlocking(t *testing.T) {
 	if err := recorder.Download(buffer, 0, destination); err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	submission, err := recorder.Submit()
+	submission, err := sealAndSubmit(recorder)
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
@@ -626,7 +626,7 @@ func TestSubmissionPollObservesCompletionWithoutBlocking(t *testing.T) {
 	if !reflect.DeepEqual(destination, []byte{1, 2, 3, 4}) {
 		t.Fatalf("destination after completion = %v, want uploaded bytes", destination)
 	}
-	if recorder.state != recorderSubmitted {
+	if recorder.state != recorderClosed {
 		t.Fatalf("recorder state = %d, want submitted", recorder.state)
 	}
 	if destroyedFences != 0 {
@@ -685,12 +685,12 @@ func TestDeviceSubmitFusesBatchesInOneQueueSubmission(t *testing.T) {
 	if err := second.Download(buffer, 0, secondDestination); err != nil {
 		t.Fatalf("second Download: %v", err)
 	}
-	submission, err := device.Submit(first, second)
+	submission, err := device.Submit(sealForTest(t, first), sealForTest(t, second))
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
-	if first.state != recorderCompletionUnknown || second.state != recorderCompletionUnknown {
-		t.Fatalf("recorder states = %d, %d, want completion unknown", first.state, second.state)
+	if first.state != recorderPending || second.state != recorderPending {
+		t.Fatalf("recorder states = %d, %d, want pending", first.state, second.state)
 	}
 	if err := submission.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
@@ -705,8 +705,8 @@ func TestDeviceSubmitFusesBatchesInOneQueueSubmission(t *testing.T) {
 	if !reflect.DeepEqual(firstDestination, mapped) || !reflect.DeepEqual(secondDestination, mapped) {
 		t.Fatalf("destinations = %v, %v, want mapped bytes", firstDestination, secondDestination)
 	}
-	if first.state != recorderSubmitted || second.state != recorderSubmitted {
-		t.Fatalf("recorder states after Wait = %d, %d, want submitted", first.state, second.state)
+	if first.state != recorderClosed || second.state != recorderClosed {
+		t.Fatalf("one-shot states after Wait = %d, %d, want released", first.state, second.state)
 	}
 	if err := buffer.Close(); err != nil {
 		t.Fatalf("buffer Close: %v", err)
@@ -714,21 +714,28 @@ func TestDeviceSubmitFusesBatchesInOneQueueSubmission(t *testing.T) {
 	device.drainTransferPool(device.state)
 }
 
-func TestDeviceSubmitValidatesRecorders(t *testing.T) {
+func TestDeviceSubmitValidatesRecordings(t *testing.T) {
 	device, _, _ := fakeBufferDevice("")
+	device.state.ops.endCommandBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer) error { return nil }
 	other, _, _ := fakeBufferDevice("")
+	other.state.ops.endCommandBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer) error { return nil }
 	recorder := &Recorder{device: device, state: recorderRecording}
-	foreign := &Recorder{device: other, state: recorderRecording}
-	aborted := &Recorder{device: device, state: recorderAborted}
+	recording := sealForTest(t, recorder)
+	foreign := sealForTest(t, &Recorder{device: other, state: recorderRecording})
+	closed := &Recording{recorder: &Recorder{device: device, state: recorderClosed}}
+	unsealed := &Recording{recorder: &Recorder{device: device, state: recorderRecording}}
+	var nilRecording *Recording
 	tests := []struct {
 		name string
 		call func() (*Submission, error)
 	}{
-		{name: "no recorders", call: func() (*Submission, error) { return device.Submit() }},
-		{name: "nil recorder", call: func() (*Submission, error) { return device.Submit(recorder, nil) }},
-		{name: "foreign recorder", call: func() (*Submission, error) { return device.Submit(foreign) }},
-		{name: "duplicate recorder", call: func() (*Submission, error) { return device.Submit(recorder, recorder) }},
-		{name: "aborted recorder", call: func() (*Submission, error) { return device.Submit(recorder, aborted) }},
+		{name: "no recordings", call: func() (*Submission, error) { return device.Submit() }},
+		{name: "nil recording", call: func() (*Submission, error) { return device.Submit(recording, nil) }},
+		{name: "nil recording pointer", call: func() (*Submission, error) { return device.Submit(nilRecording) }},
+		{name: "foreign recording", call: func() (*Submission, error) { return device.Submit(foreign) }},
+		{name: "duplicate recording", call: func() (*Submission, error) { return device.Submit(recording, recording) }},
+		{name: "closed recording", call: func() (*Submission, error) { return device.Submit(recording, closed) }},
+		{name: "unsealed recording", call: func() (*Submission, error) { return device.Submit(unsealed) }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -737,12 +744,12 @@ func TestDeviceSubmitValidatesRecorders(t *testing.T) {
 			}
 		})
 	}
-	if recorder.state != recorderRecording {
-		t.Fatalf("recorder state after rejected submits = %d, want recording", recorder.state)
+	if recorder.state != recorderSealed {
+		t.Fatalf("recording state after rejected submits = %d, want sealed", recorder.state)
 	}
 }
 
-func TestDeviceSubmitEndFailureAbortsAllRecorders(t *testing.T) {
+func TestRecorderSealEndFailureReleasesOnlyThatRecorder(t *testing.T) {
 	endErr := errors.New("injected end failure")
 	device, _, _ := fakeBufferDevice("")
 	buffer, err := device.NewBuffer(16)
@@ -773,17 +780,24 @@ func TestDeviceSubmitEndFailureAbortsAllRecorders(t *testing.T) {
 	if err := second.Upload(buffer, 1, []byte{2}); err != nil {
 		t.Fatalf("second Upload: %v", err)
 	}
-	if _, err := device.Submit(first, second); !errors.Is(err, endErr) {
-		t.Fatalf("Submit error = %v, want end failure", err)
+	firstRecording := sealForTest(t, first)
+	if _, err := second.Seal(); !errors.Is(err, endErr) {
+		t.Fatalf("Seal error = %v, want end failure", err)
 	}
-	if first.state != recorderAborted || second.state != recorderAborted {
-		t.Fatalf("recorder states = %d, %d, want aborted", first.state, second.state)
+	if first.state != recorderSealed || second.state != recorderClosed {
+		t.Fatalf("recorder states = %d, %d, want sealed and released", first.state, second.state)
 	}
 	if createdFences != 0 {
 		t.Fatalf("created fences = %d, want 0", createdFences)
 	}
+	if got := idleTransferCountForTest(device); got != 1 {
+		t.Fatalf("idle transfers after end failure = %d, want the failed recorder's 1", got)
+	}
+	if err := firstRecording.Close(); err != nil {
+		t.Fatalf("Recording.Close: %v", err)
+	}
 	if got := idleTransferCountForTest(device); got != 2 {
-		t.Fatalf("idle transfers after end failure = %d, want 2", got)
+		t.Fatalf("idle transfers after Recording.Close = %d, want 2", got)
 	}
 	if err := buffer.Close(); err != nil {
 		t.Fatalf("buffer Close: %v", err)
@@ -791,7 +805,7 @@ func TestDeviceSubmitEndFailureAbortsAllRecorders(t *testing.T) {
 	device.drainTransferPool(device.state)
 }
 
-func TestDeviceSubmitQueueFailureAbortsAllRecorders(t *testing.T) {
+func TestDeviceSubmitQueueFailureKeepsRecordingsSealed(t *testing.T) {
 	submitErr := errors.New("injected fused submit failure")
 	device, _, _ := fakeBufferDevice("")
 	buffer, err := device.NewBuffer(16)
@@ -818,17 +832,27 @@ func TestDeviceSubmitQueueFailureAbortsAllRecorders(t *testing.T) {
 	if err := second.Upload(buffer, 1, []byte{2}); err != nil {
 		t.Fatalf("second Upload: %v", err)
 	}
-	if _, err := device.Submit(first, second); !errors.Is(err, submitErr) {
+	firstRecording, secondRecording := sealForTest(t, first), sealForTest(t, second)
+	if _, err := device.Submit(firstRecording, secondRecording); !errors.Is(err, submitErr) {
 		t.Fatalf("Submit error = %v, want submit failure", err)
 	}
-	if first.state != recorderAborted || second.state != recorderAborted {
-		t.Fatalf("recorder states = %d, %d, want aborted", first.state, second.state)
+	if first.state != recorderSealed || second.state != recorderSealed {
+		t.Fatalf("recording states = %d, %d, want sealed", first.state, second.state)
 	}
 	if destroyedFences != 1 {
 		t.Fatalf("destroyed fences = %d, want 1", destroyedFences)
 	}
+	if got := idleTransferCountForTest(device); got != 0 {
+		t.Fatalf("idle transfers after submit failure = %d, want 0 held by the recordings", got)
+	}
+	if err := firstRecording.Close(); err != nil {
+		t.Fatalf("first Recording.Close: %v", err)
+	}
+	if err := secondRecording.Close(); err != nil {
+		t.Fatalf("second Recording.Close: %v", err)
+	}
 	if got := idleTransferCountForTest(device); got != 2 {
-		t.Fatalf("idle transfers after submit failure = %d, want 2", got)
+		t.Fatalf("idle transfers after Recording.Close = %d, want 2", got)
 	}
 	if err := buffer.Close(); err != nil {
 		t.Fatalf("buffer Close: %v", err)
@@ -874,11 +898,11 @@ func TestSubmitPipelinesTwoBatchesBeforeWaiting(t *testing.T) {
 		device: device, state: recorderRecording,
 		resources: submissionResources{{buffer: secondBuffer, access: submissionWrite}},
 	}
-	firstSubmission, err := first.Submit()
+	firstSubmission, err := sealAndSubmit(first)
 	if err != nil {
 		t.Fatalf("first Submit: %v", err)
 	}
-	secondSubmission, err := second.Submit()
+	secondSubmission, err := sealAndSubmit(second)
 	if err != nil {
 		t.Fatalf("second Submit: %v", err)
 	}
@@ -897,7 +921,7 @@ func TestSubmitPipelinesTwoBatchesBeforeWaiting(t *testing.T) {
 	if err := firstSubmission.Wait(); err != nil {
 		t.Fatalf("first Wait: %v", err)
 	}
-	if first.state != recorderSubmitted || second.state != recorderSubmitted {
+	if first.state != recorderClosed || second.state != recorderClosed {
 		t.Fatalf("recorder states = %d, %d, want submitted", first.state, second.state)
 	}
 	device.submissionMu.Lock()
@@ -932,7 +956,7 @@ func TestSubmissionWaitFailureLatchesResultAndRefusesLaterSubmits(t *testing.T) 
 		device: device, state: recorderRecording,
 		resources: submissionResources{{buffer: buffer, access: submissionWrite}},
 	}
-	submission, err := recorder.Submit()
+	submission, err := sealAndSubmit(recorder)
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
@@ -955,7 +979,7 @@ func TestSubmissionWaitFailureLatchesResultAndRefusesLaterSubmits(t *testing.T) 
 		t.Fatalf("destroyed fences before later submit = %d, want 0", destroyedFences)
 	}
 	later := &Recorder{device: device, state: recorderRecording}
-	if _, err := later.Submit(); !errors.Is(err, ErrDeviceUnavailable) {
+	if _, err := sealAndSubmit(later); !errors.Is(err, ErrDeviceUnavailable) {
 		t.Fatalf("later Submit error = %v, want ErrDeviceUnavailable", err)
 	}
 	if err := device.Close(); err != nil {
@@ -997,7 +1021,7 @@ func TestDeviceCloseResolvesUnobservedSubmission(t *testing.T) {
 	if err := recorder.Upload(buffer, 0, []byte{1, 2, 3}); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	submission, err := recorder.Submit()
+	submission, err := sealAndSubmit(recorder)
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
@@ -1045,12 +1069,12 @@ func TestDeviceSubmitFusedAsyncDirectVulkan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new first recorder: %v", err)
 	}
-	t.Cleanup(func() { _ = first.Abort() })
+	t.Cleanup(func() { _ = first.Close() })
 	second, err := device.NewRecorder()
 	if err != nil {
 		t.Fatalf("new second recorder: %v", err)
 	}
-	t.Cleanup(func() { _ = second.Abort() })
+	t.Cleanup(func() { _ = second.Close() })
 	firstOutput := make([]byte, 1024)
 	secondOutput := make([]byte, 1024)
 	if err := first.Upload(firstBuffer, 0, firstInput); err != nil {
@@ -1066,7 +1090,7 @@ func TestDeviceSubmitFusedAsyncDirectVulkan(t *testing.T) {
 		t.Fatalf("second Download: %v", err)
 	}
 
-	submission, err := device.Submit(first, second)
+	submission, err := device.Submit(sealForTest(t, first), sealForTest(t, second))
 	if err != nil {
 		t.Fatalf("fused Submit: %v", err)
 	}
@@ -1125,7 +1149,7 @@ func TestSubmissionOverlapsRecordingDirectVulkan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new first recorder: %v", err)
 	}
-	t.Cleanup(func() { _ = first.Abort() })
+	t.Cleanup(func() { _ = first.Close() })
 	firstOutput := make([]byte, 512)
 	if err := first.Upload(firstBuffer, 0, firstInput); err != nil {
 		t.Fatalf("first Upload: %v", err)
@@ -1133,7 +1157,7 @@ func TestSubmissionOverlapsRecordingDirectVulkan(t *testing.T) {
 	if err := first.Download(firstBuffer, 0, firstOutput); err != nil {
 		t.Fatalf("first Download: %v", err)
 	}
-	firstSubmission, err := first.Submit()
+	firstSubmission, err := sealAndSubmit(first)
 	if err != nil {
 		t.Fatalf("first Submit: %v", err)
 	}
@@ -1143,7 +1167,7 @@ func TestSubmissionOverlapsRecordingDirectVulkan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new second recorder: %v", err)
 	}
-	t.Cleanup(func() { _ = second.Abort() })
+	t.Cleanup(func() { _ = second.Close() })
 	secondOutput := make([]byte, 512)
 	if err := second.Upload(secondBuffer, 0, secondInput); err != nil {
 		t.Fatalf("second Upload: %v", err)
@@ -1151,7 +1175,7 @@ func TestSubmissionOverlapsRecordingDirectVulkan(t *testing.T) {
 	if err := second.Download(secondBuffer, 0, secondOutput); err != nil {
 		t.Fatalf("second Download: %v", err)
 	}
-	secondSubmission, err := second.Submit()
+	secondSubmission, err := sealAndSubmit(second)
 	if err != nil {
 		t.Fatalf("second Submit: %v", err)
 	}
@@ -1223,7 +1247,7 @@ func runCompatibleRecorderSubmissions(
 	first := &Recorder{device: device, state: recorderRecording, resources: firstResources}
 	second := &Recorder{device: device, state: recorderRecording, resources: secondResources}
 	results := make(chan error, 2)
-	go func() { results <- first.SubmitAndWait() }()
+	go func() { results <- submitAndWait(first) }()
 	if fence := receiveFence(t, created, "first fence creation"); fence != 1 {
 		t.Fatalf("first created fence = %d, want 1", fence)
 	}
@@ -1231,7 +1255,7 @@ func runCompatibleRecorderSubmissions(
 		t.Fatalf("first submitted fence = %d, want 1", fence)
 	}
 
-	go func() { results <- second.SubmitAndWait() }()
+	go func() { results <- submitAndWait(second) }()
 	if fence := receiveFence(t, created, "second fence creation"); fence != 2 {
 		t.Fatalf("second created fence = %d, want 2", fence)
 	}
@@ -1254,7 +1278,7 @@ func runCompatibleRecorderSubmissions(
 	releaseSecondWait()
 	for index := 0; index < 2; index++ {
 		if err := receiveError(t, results, "compatible recorder result"); err != nil {
-			t.Fatalf("SubmitAndWait: %v", err)
+			t.Fatalf("submit and wait: %v", err)
 		}
 	}
 }

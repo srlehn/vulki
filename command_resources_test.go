@@ -95,8 +95,8 @@ func TestRepeatedRecorderSubmissionsReuseCommandResources(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRecorder: %v", err)
 		}
-		if err := recorder.SubmitAndWait(); err != nil {
-			t.Fatalf("SubmitAndWait: %v", err)
+		if err := submitAndWait(recorder); err != nil {
+			t.Fatalf("submit and wait: %v", err)
 		}
 	}
 
@@ -137,7 +137,7 @@ func TestFusedSubmissionRecyclesEveryCommandResource(t *testing.T) {
 		if err != nil {
 			t.Fatalf("second NewRecorder: %v", err)
 		}
-		submission, err := device.Submit(first, second)
+		submission, err := device.Submit(sealForTest(t, first), sealForTest(t, second))
 		if err != nil {
 			t.Fatalf("Submit: %v", err)
 		}
@@ -178,7 +178,7 @@ func TestSubmissionPollRecyclesCommandResources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)
 	}
-	submission, err := recorder.Submit()
+	submission, err := sealAndSubmit(recorder)
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
@@ -253,8 +253,8 @@ func TestRecorderAndTransferShareCommandResourcePool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit and wait: %v", err)
 	}
 	buffer, err := device.NewBuffer(16)
 	if err != nil {
@@ -367,7 +367,7 @@ func TestRecorderAbortRecyclesCommandResource(t *testing.T) {
 		t.Fatalf("NewRecorder: %v", err)
 	}
 	firstCommand := recorder.command
-	if err := recorder.Abort(); err != nil {
+	if err := recorder.Close(); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
 	second, err := device.NewRecorder()
@@ -377,7 +377,7 @@ func TestRecorderAbortRecyclesCommandResource(t *testing.T) {
 	if second.command != firstCommand {
 		t.Fatalf("second command = %d, want recycled %d", second.command, firstCommand)
 	}
-	if err := second.Abort(); err != nil {
+	if err := second.Close(); err != nil {
 		t.Fatalf("second Abort: %v", err)
 	}
 	if counts.poolCreates != 1 || counts.commandResets != 2 {
@@ -398,7 +398,7 @@ func TestRecorderAbortResetFailureDiscardsCommandResource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)
 	}
-	if err := recorder.Abort(); !errors.Is(err, resetErr) {
+	if err := recorder.Close(); !errors.Is(err, resetErr) {
 		t.Fatalf("Abort error = %v, want reset failure", err)
 	}
 	if commands, _ := idleCommandResourceCounts(device); commands != 0 {
@@ -428,8 +428,8 @@ func TestCommandResourceFailuresNeverRecyclePoisonedBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRecorder: %v", err)
 		}
-		if err := recorder.SubmitAndWait(); !errors.Is(err, endErr) || !errors.Is(err, resetErr) {
-			t.Fatalf("SubmitAndWait error = %v, want both end and cleanup reset failures", err)
+		if err := submitAndWait(recorder); !errors.Is(err, endErr) || !errors.Is(err, resetErr) {
+			t.Fatalf("submit and wait error = %v, want both end and cleanup reset failures", err)
 		}
 		if commands, fences := idleCommandResourceCounts(device); commands != 0 || fences != 0 {
 			t.Fatalf("idle resources after combined failure: commands=%d fences=%d", commands, fences)
@@ -451,8 +451,8 @@ func TestCommandResourceFailuresNeverRecyclePoisonedBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRecorder: %v", err)
 		}
-		if err := recorder.SubmitAndWait(); !errors.Is(err, submitErr) {
-			t.Fatalf("SubmitAndWait error = %v, want submit failure", err)
+		if err := submitAndWait(recorder); !errors.Is(err, submitErr) {
+			t.Fatalf("submit and wait error = %v, want submit failure", err)
 		}
 		if commands, fences := idleCommandResourceCounts(device); commands != 0 || fences != 0 {
 			t.Fatalf("idle resources after submit failure: commands=%d fences=%d", commands, fences)
@@ -475,7 +475,7 @@ func TestCommandResourceFailuresNeverRecyclePoisonedBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRecorder: %v", err)
 		}
-		submission, err := recorder.Submit()
+		submission, err := sealAndSubmit(recorder)
 		if err != nil {
 			t.Fatalf("Submit: %v", err)
 		}
@@ -509,8 +509,8 @@ func TestCommandResourceFailuresNeverRecyclePoisonedBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRecorder: %v", err)
 		}
-		if err := recorder.SubmitAndWait(); !errors.Is(err, resetErr) {
-			t.Fatalf("SubmitAndWait error = %v, want command reset failure", err)
+		if err := submitAndWait(recorder); !errors.Is(err, resetErr) {
+			t.Fatalf("submit and wait error = %v, want command reset failure", err)
 		}
 		if commands, fences := idleCommandResourceCounts(device); commands != 0 || fences != 1 {
 			t.Fatalf("idle resources: commands=%d fences=%d, want 0 and 1", commands, fences)
@@ -532,8 +532,8 @@ func TestCommandResourceFailuresNeverRecyclePoisonedBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRecorder: %v", err)
 		}
-		if err := recorder.SubmitAndWait(); !errors.Is(err, resetErr) {
-			t.Fatalf("SubmitAndWait error = %v, want fence reset failure", err)
+		if err := submitAndWait(recorder); !errors.Is(err, resetErr) {
+			t.Fatalf("submit and wait error = %v, want fence reset failure", err)
 		}
 		if commands, fences := idleCommandResourceCounts(device); commands != 1 || fences != 0 {
 			t.Fatalf("idle resources: commands=%d fences=%d, want 1 and 0", commands, fences)
@@ -617,8 +617,8 @@ func TestCommandResourcePartialCreationFailureCleansUp(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRecorder: %v", err)
 		}
-		if err := recorder.SubmitAndWait(); !errors.Is(err, fenceErr) {
-			t.Fatalf("SubmitAndWait error = %v, want fence failure", err)
+		if err := submitAndWait(recorder); !errors.Is(err, fenceErr) {
+			t.Fatalf("submit and wait error = %v, want fence failure", err)
 		}
 		if commands, fences := idleCommandResourceCounts(device); commands != 1 || fences != 0 {
 			t.Fatalf("idle resources: commands=%d fences=%d, want 1 and 0", commands, fences)
@@ -688,8 +688,8 @@ func TestDeviceCloseDestroysIdleCommandResourcesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
-		t.Fatalf("SubmitAndWait: %v", err)
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit and wait: %v", err)
 	}
 	if err := device.Close(); err != nil {
 		t.Fatalf("Device.Close: %v", err)

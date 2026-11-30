@@ -1,0 +1,301 @@
+package vulki
+
+import (
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/srlehn/vulki/vk"
+)
+
+// Recording is a sealed command recording ready for submission. Recorder.Seal
+// creates it and it takes over everything the recorder retained: the command
+// buffer, buffers, binding sets, upload and download staging, and timestamp
+// queries.
+//
+// A Recording from a one-shot recorder (Device.NewRecorder) is submitted once
+// and releases its resources when completion of that submission is observed.
+// A Recording from a reusable recorder (Device.NewReusableRecorder) can be
+// submitted again after each observed completion; every submission replays
+// every recorded command, upload slots carry new host data into it, and every
+// completed submission refills the recorded download destinations.
+//
+// A Recording allows one submission in flight. While it is alive, the buffers
+// and binding sets it references refuse Close. Close behaves the same for
+// both kinds, so a deferred Close is always correct. Its methods are safe for
+// concurrent use.
+type Recording struct {
+	recorder *Recorder
+}
+
+// UploadSlot is a host upload recorded into a reusable recording whose staging
+// the caller rewrites before each submission. Recorder.UploadSlot creates it,
+// and it lives as long as the recording.
+type UploadSlot struct {
+	recorder *Recorder
+	transfer *transferResource
+	size     uint64
+	written  bool
+}
+
+// recordingSpans holds the timestamp spans one recording measured in one
+// completed submission.
+type recordingSpans struct {
+	recorder *Recorder
+	spans    []TimestampSpan
+	err      error
+}
+
+// Seal ends the recording and returns it as a Recording for submission. Every
+// timestamp span must be ended. After Seal the Recorder accepts no further
+// commands and its Close does nothing; close the Recording instead. If ending
+// the command buffer fails, the recording is discarded and its resources are
+// released.
+func (r *Recorder) Seal() (*Recording, error) {
+	if r == nil {
+		return nil, fmt.Errorf("vulki: recorder is closed")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.requireRecording(); err != nil {
+		return nil, err
+	}
+	if r.tsOpen {
+		return nil, fmt.Errorf("vulki: timestamp span %q is not ended", r.tsLabels[len(r.tsLabels)-1])
+	}
+	state, err := r.device.beginOperation()
+	if err != nil {
+		return nil, err
+	}
+	defer r.device.endOperation()
+	if err := state.ops.endCommandBuffer(state.deviceFns, r.command); err != nil {
+		releaseErr := r.finish(state, recorderClosed, recorderRecycleCommands, recorderRecycleTransfers)
+		return nil, errors.Join(fmt.Errorf("vulki: end recorder command buffer: %w", err), releaseErr)
+	}
+	r.state = recorderSealed
+	return &Recording{recorder: r}, nil
+}
+
+// UploadSlot records an upload of size bytes to buffer at byte offset whose
+// data UploadSlot.Write supplies before each submission of the Recording. It
+// requires a reusable recorder. The staging contents are unspecified until the
+// first Write, so a Recording refuses to submit while any of its slots has
+// never been written.
+func (r *Recorder) UploadSlot(buffer *Buffer, offset, size uint64) (*UploadSlot, error) {
+	if r == nil {
+		return nil, fmt.Errorf("vulki: recorder is closed")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.requireRecording(); err != nil {
+		return nil, err
+	}
+	if !r.reusable {
+		return nil, fmt.Errorf("vulki: upload slots require a recorder from NewReusableRecorder")
+	}
+	if buffer == nil || buffer.device != r.device {
+		return nil, fmt.Errorf("vulki: upload slot buffer belongs to another device")
+	}
+	if size == 0 {
+		return nil, fmt.Errorf("vulki: upload slot size must be greater than zero")
+	}
+	if size > math.MaxInt {
+		return nil, fmt.Errorf("vulki: upload slot size %d exceeds the platform range limit", size)
+	}
+	handle, err := checkBufferRange(buffer, offset, size)
+	if err != nil {
+		return nil, err
+	}
+	groups := []uploadGroup{{
+		buffer:  buffer,
+		handle:  handle,
+		regions: []vk.BufferCopy{{DstOffset: offset, Size: size}},
+	}}
+	transfer, err := r.recordUpload(groups, size, nil)
+	if err != nil {
+		return nil, err
+	}
+	slot := &UploadSlot{recorder: r, transfer: transfer, size: size}
+	r.slots = append(r.slots, slot)
+	return slot, nil
+}
+
+// Size returns the byte length that every Write must supply.
+func (s *UploadSlot) Size() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.size
+}
+
+// Write copies data into the slot's staging, where the next submission of the
+// recording reads it. Data must be exactly Size bytes and may be reused as
+// soon as Write returns. Write is refused while a submission of the recording
+// has not had its completion observed, because the device may still be
+// reading the staging. Writing before Seal is allowed.
+func (s *UploadSlot) Write(data []byte) error {
+	if s == nil || s.recorder == nil {
+		return fmt.Errorf("vulki: upload slot is closed")
+	}
+	r := s.recorder
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch r.state {
+	case recorderRecording, recorderSealed:
+	case recorderPending:
+		return errRecordingPending()
+	case recorderUnknown:
+		return errRecordingUnknown()
+	default:
+		return fmt.Errorf("vulki: upload slot is closed")
+	}
+	if uint64(len(data)) != s.size {
+		return fmt.Errorf("vulki: upload slot write of %d bytes, want exactly %d", len(data), s.size)
+	}
+	state, err := r.device.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer r.device.endOperation()
+	if err := writeUploadStaging(state, s.transfer, []UploadRegion{{Data: data}}, s.size); err != nil {
+		return err
+	}
+	s.written = true
+	return nil
+}
+
+// Submit submits the recording once without waiting and hands completion
+// tracking to the returned Submission; it is Device.Submit with one
+// recording. It returns an error for a one-shot recording that was already
+// submitted, while an earlier submission of a reusable recording has not had
+// its completion observed, and while an upload slot has never been written. A
+// failed Submit leaves the recording sealed and submittable.
+func (rec *Recording) Submit() (*Submission, error) {
+	if rec == nil || rec.recorder == nil {
+		return nil, fmt.Errorf("vulki: recording is closed")
+	}
+	return rec.recorder.device.Submit(rec)
+}
+
+// Close releases the recording and everything it retained, returning its
+// command buffer and staging to the device pools. While a submission is in
+// flight, Close waits for it to complete, does not fill the recording's
+// download destinations, and then releases. A one-shot recording whose
+// submission completed has already released itself, so Close returns nil.
+//
+// When completion cannot be established, Close returns an error matching
+// ErrDeviceUnavailable and the resources stay retained until the Device is
+// closed. Repeated calls return nil.
+func (rec *Recording) Close() error {
+	if rec == nil || rec.recorder == nil {
+		return nil
+	}
+	r := rec.recorder
+	r.mu.Lock()
+	switch r.state {
+	case recorderSealed:
+		defer r.mu.Unlock()
+		state, err := r.device.beginOperation()
+		if err != nil {
+			return err
+		}
+		defer r.device.endOperation()
+		return r.finish(state, recorderClosed, recorderRecycleCommands, recorderRecycleTransfers)
+	case recorderPending:
+		// Completion runs through the submission, which locks the submission
+		// before this recorder, so the recorder mutex is released before
+		// waiting. With closing set, completion releases instead of filling
+		// downloads, whoever observes it first.
+		r.closing = true
+		submission := r.inflight
+		r.mu.Unlock()
+		if submission != nil {
+			_ = submission.Wait()
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.state == recorderUnknown {
+			return errRecordingUnknown()
+		}
+		return r.releaseErr
+	case recorderUnknown:
+		r.mu.Unlock()
+		return errRecordingUnknown()
+	default:
+		r.mu.Unlock()
+		return nil
+	}
+}
+
+// requireSubmittable checks a recording before submission. The caller holds
+// r.mu.
+func (r *Recorder) requireSubmittable() error {
+	if !r.reusable && r.submitted {
+		return fmt.Errorf("vulki: a one-shot recording can be submitted only once")
+	}
+	switch r.state {
+	case recorderSealed:
+	case recorderRecording:
+		return fmt.Errorf("vulki: recorder must be sealed before submission")
+	case recorderPending:
+		return errRecordingPending()
+	case recorderUnknown:
+		return errRecordingUnknown()
+	default:
+		return fmt.Errorf("vulki: recording is closed")
+	}
+	for _, slot := range r.slots {
+		if !slot.written {
+			return fmt.Errorf("vulki: recording has an upload slot that was never written")
+		}
+	}
+	return nil
+}
+
+// completeReplay reads the timestamps and downloads of one completed
+// submission. A reusable recording returns to the sealed state so it can be
+// submitted again; a one-shot recording, or one closed while in flight,
+// releases its resources. A recording closed while in flight leaves its
+// download destinations untouched.
+func (r *Recorder) completeReplay(state *deviceState) (recordingSpans, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	result := recordingSpans{recorder: r}
+	if r.state != recorderPending {
+		return result, nil
+	}
+	r.inflight = nil
+	result.spans, result.err = r.readTimestampSpans(state)
+	var readErr error
+	if !r.closing {
+		readErr = r.readDownloads(state)
+	}
+	if r.reusable && !r.closing {
+		r.state = recorderSealed
+		return result, readErr
+	}
+	r.releaseErr = r.finish(state, recorderClosed, recorderRecycleCommands, recorderRecycleTransfers)
+	return result, errors.Join(readErr, r.releaseErr)
+}
+
+// markReplayUnknown records that completion of the in-flight submission could
+// not be established, so the recording keeps its resources until device close.
+func (r *Recorder) markReplayUnknown() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state == recorderPending {
+		r.state = recorderUnknown
+		r.inflight = nil
+	}
+}
+
+func errRecordingPending() error {
+	return fmt.Errorf("vulki: recording has a submission whose completion is not observed")
+}
+
+func errRecordingUnknown() error {
+	return fmt.Errorf(
+		"vulki: recording completion is unknown and its resources stay retained until the device closes: %w",
+		ErrDeviceUnavailable,
+	)
+}

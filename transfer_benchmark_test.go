@@ -135,10 +135,10 @@ func runBenchmarkRecorderUpload(b *testing.B, device *Device, buffer *Buffer, so
 		b.Fatalf("create upload recorder: %v", err)
 	}
 	if err := recorder.Upload(buffer, 0, source); err != nil {
-		_ = recorder.Abort()
+		_ = recorder.Close()
 		b.Fatalf("record upload: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
+	if err := submitAndWait(recorder); err != nil {
 		b.Fatalf("submit upload: %v", err)
 	}
 }
@@ -150,10 +150,10 @@ func runBenchmarkRecorderDownload(b *testing.B, device *Device, buffer *Buffer, 
 		b.Fatalf("create download recorder: %v", err)
 	}
 	if err := recorder.Download(buffer, 0, destination); err != nil {
-		_ = recorder.Abort()
+		_ = recorder.Close()
 		b.Fatalf("record download: %v", err)
 	}
-	if err := recorder.SubmitAndWait(); err != nil {
+	if err := submitAndWait(recorder); err != nil {
 		b.Fatalf("submit download: %v", err)
 	}
 }

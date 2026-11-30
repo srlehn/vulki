@@ -27,7 +27,7 @@ func BenchmarkSubmissionModes(b *testing.B) {
 		defer buffer.Close()
 		buffers[index] = buffer
 	}
-	record := func(b *testing.B, buffer *Buffer) *Recorder {
+	record := func(b *testing.B, buffer *Buffer) *Recording {
 		b.Helper()
 		recorder, err := device.NewRecorder()
 		if err != nil {
@@ -42,14 +42,22 @@ func BenchmarkSubmissionModes(b *testing.B) {
 		if err := recorder.TimestampEnd("upload"); err != nil {
 			b.Fatalf("TimestampEnd: %v", err)
 		}
-		return recorder
+		recording, err := recorder.Seal()
+		if err != nil {
+			b.Fatalf("Seal: %v", err)
+		}
+		return recording
 	}
 
 	b.Run("BlockingPerBatch", func(b *testing.B) {
 		for range b.N {
 			for _, buffer := range buffers {
-				if err := record(b, buffer).SubmitAndWait(); err != nil {
-					b.Fatalf("SubmitAndWait: %v", err)
+				submission, err := record(b, buffer).Submit()
+				if err != nil {
+					b.Fatalf("Submit: %v", err)
+				}
+				if err := submission.Wait(); err != nil {
+					b.Fatalf("Wait: %v", err)
 				}
 			}
 		}
@@ -73,21 +81,21 @@ func BenchmarkSubmissionModes(b *testing.B) {
 		}
 	})
 	b.Run("FusedSingleSubmit", func(b *testing.B) {
-		recorders := make([]*Recorder, batchCount)
+		recordings := make([]*Recording, batchCount)
 		var gpuNanos float64
 		for range b.N {
 			for index, buffer := range buffers {
-				recorders[index] = record(b, buffer)
+				recordings[index] = record(b, buffer)
 			}
-			submission, err := device.Submit(recorders...)
+			submission, err := device.Submit(recordings...)
 			if err != nil {
 				b.Fatalf("Submit: %v", err)
 			}
 			if err := submission.Wait(); err != nil {
 				b.Fatalf("Wait: %v", err)
 			}
-			for _, recorder := range recorders {
-				spans, err := recorder.Timestamps()
+			for _, recording := range recordings {
+				spans, err := submission.Timestamps(recording)
 				if err != nil {
 					continue
 				}

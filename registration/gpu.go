@@ -142,15 +142,26 @@ func (r *gpuRecorder) SubmitAndWait() error {
 		return fmt.Errorf("registration: GPU recorder is closed")
 	}
 	if r.err != nil {
-		_ = r.recorder.Abort()
+		_ = r.recorder.Close()
 		return r.err
 	}
-	return r.recorder.SubmitAndWait()
+	recording, err := r.recorder.Seal()
+	if err != nil {
+		return err
+	}
+	// The one-shot recording releases itself on completion; Close covers the
+	// paths where submission fails.
+	defer func() { _ = recording.Close() }()
+	submission, err := recording.Submit()
+	if err != nil {
+		return err
+	}
+	return submission.Wait()
 }
 
 func (r *gpuRecorder) Abort() {
 	if r != nil && r.recorder != nil {
-		_ = r.recorder.Abort()
+		_ = r.recorder.Close()
 	}
 }
 

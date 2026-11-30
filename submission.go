@@ -1,9 +1,11 @@
 package vulki
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/srlehn/vulki/vk"
@@ -181,98 +183,88 @@ const (
 	submissionDone
 )
 
-// Submission tracks one in-flight queue submission created by Recorder.Submit
-// or Device.Submit. Completion must be observed through Wait or Poll before
+// Submission tracks one in-flight queue submission created by Device.Submit or
+// Recording.Submit. Completion must be observed through Wait or Poll before
 // recorded download destinations are valid. Wait and Poll are safe for
 // concurrent use; once completion is observed the result is final and repeated
 // calls return it unchanged. A Submission that is never observed keeps its
-// resources retained until the Device is closed.
+// resources retained until the Device is closed, unless Recording.Close waits
+// for it.
 type Submission struct {
 	mu          sync.Mutex
 	device      *Device
 	childID     uint64
 	fence       *fenceResource
 	reservation *submissionReservation
-	recorders   []*Recorder
+	recordings  []*Recorder
+	spans       []recordingSpans
+	observed    bool
 	state       submissionState
 	result      error
 }
 
-// Submit ends recording on every recorder and submits all recorded batches in
-// argument order as one queue submission, without waiting for completion.
-// Batches execute in submission order on the shared queue, observing the
-// barriers they recorded. On success the recorders accept no further commands
-// and the returned Submission owns completion tracking. On error every
-// recorder is aborted and its resources are released.
+// Submit submits recordings in argument order as one queue submission,
+// without waiting for completion. One-shot and reusable recordings may be
+// mixed, so a one-shot recording can prepare data that a later reusable
+// recording in the same call consumes. Recordings execute in submission order
+// on the shared queue, observing the barriers they recorded.
 //
-// Each recorder must belong to this device, appear only once, and not be used
-// concurrently by another goroutine, as documented on Recorder.
-func (d *Device) Submit(recorders ...*Recorder) (*Submission, error) {
-	if len(recorders) == 0 {
-		return nil, fmt.Errorf("vulki: submit requires at least one recorder")
+// Each recording must belong to this device, appear only once, and be
+// submittable: a one-shot recording not yet submitted, or a reusable recording
+// whose previous submission has had its completion observed, with every
+// upload slot written. On success every recording has this submission in
+// flight and the returned Submission owns completion tracking. On error every
+// recording stays sealed and can be submitted again or closed; a recording
+// whose queue submission failed discards its command buffer on release
+// instead of returning it to the device pool.
+func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
+	if len(recordings) == 0 {
+		return nil, fmt.Errorf("vulki: submit requires at least one recording")
 	}
-	for index, recorder := range recorders {
+	recorders := make([]*Recorder, len(recordings))
+	for index, recording := range recordings {
+		var recorder *Recorder
+		if recording != nil {
+			recorder = recording.recorder
+		}
 		if recorder == nil || recorder.device != d {
-			return nil, fmt.Errorf("vulki: submit recorder %d does not belong to this device", index)
+			return nil, fmt.Errorf("vulki: submit recording %d does not belong to this device", index)
 		}
-		for _, earlier := range recorders[:index] {
-			if earlier == recorder {
-				return nil, fmt.Errorf("vulki: submit recorder %d is duplicated", index)
-			}
+		if slices.Contains(recorders[:index], recorder) {
+			return nil, fmt.Errorf("vulki: submit recording %d is duplicated", index)
 		}
+		recorders[index] = recorder
 	}
 	state, err := d.beginOperation()
 	if err != nil {
 		return nil, err
 	}
 	defer d.endOperation()
-	for _, recorder := range recorders {
+	// Lock in device-child order rather than argument order, so concurrent
+	// submissions of the same recordings in different orders cannot deadlock.
+	locked := slices.Clone(recorders)
+	slices.SortStableFunc(locked, func(first, second *Recorder) int {
+		return cmp.Compare(first.childID, second.childID)
+	})
+	for _, recorder := range locked {
 		recorder.mu.Lock()
 	}
 	defer func() {
-		for _, recorder := range recorders {
+		for _, recorder := range locked {
 			recorder.mu.Unlock()
 		}
 	}()
+	// A recording with a submission in flight is refused here, before the
+	// hazard reservation, so a submit blocked on a conflict never holds the
+	// mutex of a recording that the conflicting submission must complete.
 	for _, recorder := range recorders {
-		if err := recorder.requireRecording(); err != nil {
+		if err := recorder.requireSubmittable(); err != nil {
 			return nil, err
-		}
-		if recorder.tsOpen {
-			return nil, fmt.Errorf("vulki: timestamp span %q is not ended",
-				recorder.tsLabels[len(recorder.tsLabels)-1])
-		}
-	}
-	abortAll := func(commandDisposition recorderCommandDisposition) error {
-		var abortErrors []error
-		for _, recorder := range recorders {
-			if err := recorder.finish(
-				state,
-				recorderAborted,
-				commandDisposition,
-				recorderRecycleTransfers,
-			); err != nil {
-				abortErrors = append(abortErrors, err)
-			}
-		}
-		return errors.Join(abortErrors...)
-	}
-	for _, recorder := range recorders {
-		if err := state.ops.endCommandBuffer(state.deviceFns, recorder.command); err != nil {
-			abortErr := abortAll(recorderRecycleCommands)
-			return nil, errors.Join(
-				fmt.Errorf("vulki: end recorder command buffer: %w", err),
-				abortErr,
-			)
 		}
 	}
 	fence, err := d.acquireFenceResource(state)
 	if err != nil {
-		abortErr := abortAll(recorderRecycleCommands)
-		return nil, errors.Join(
-			fmt.Errorf("vulki: acquire submission fence: %w", err),
-			abortErr,
-		)
+		return nil, fmt.Errorf("vulki: acquire submission fence: %w", err)
 	}
 	var merged submissionResources
 	for _, recorder := range recorders {
@@ -281,11 +273,7 @@ func (d *Device) Submit(recorders ...*Recorder) (*Submission, error) {
 	reservation, err := d.acquireSubmission(merged)
 	if err != nil {
 		d.releaseUnusedFenceResource(state, fence)
-		abortErr := abortAll(recorderRecycleCommands)
-		return nil, errors.Join(
-			fmt.Errorf("vulki: reserve submission resources: %w", err),
-			abortErr,
-		)
+		return nil, fmt.Errorf("vulki: reserve submission resources: %w", err)
 	}
 	commands := make([]vk.CommandBuffer, len(recorders))
 	for index, recorder := range recorders {
@@ -296,24 +284,28 @@ func (d *Device) Submit(recorders ...*Recorder) (*Submission, error) {
 		CommandBufferCount: uint32(len(commands)),
 		PCommandBuffers:    &commands[0],
 	}
+	// A failed vkQueueSubmit leaves the submitted command buffers in their
+	// prior state, so the recordings stay sealed and submittable. Their
+	// command buffers are still never returned to the idle pool.
 	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, fence.fence); err != nil {
 		d.releaseSubmission(reservation)
 		d.discardFenceResource(state, fence)
-		abortErr := abortAll(recorderDiscardCommands)
-		return nil, errors.Join(
-			fmt.Errorf("vulki: submit recorders: %w", err),
-			abortErr,
-		)
-	}
-	for _, recorder := range recorders {
-		recorder.state = recorderCompletionUnknown
+		for _, recorder := range recorders {
+			recorder.submitFailed = true
+		}
+		return nil, fmt.Errorf("vulki: submit recordings: %w", err)
 	}
 	submission := &Submission{
 		device:      d,
 		fence:       fence,
 		reservation: reservation,
-		recorders:   append([]*Recorder(nil), recorders...),
+		recordings:  recorders,
 		state:       submissionPending,
+	}
+	for _, recorder := range recorders {
+		recorder.state = recorderPending
+		recorder.submitted = true
+		recorder.inflight = submission
 	}
 	submission.childID, err = d.addChild(submission)
 	if err != nil {
@@ -324,15 +316,20 @@ func (d *Device) Submit(recorders ...*Recorder) (*Submission, error) {
 			fence:       fence,
 			reservation: reservation,
 		}, err)
+		for _, recorder := range recorders {
+			recorder.state = recorderUnknown
+			recorder.inflight = nil
+		}
 		return nil, err
 	}
 	return submission, nil
 }
 
 // Wait blocks until the submission completes, fills recorded download
-// destinations, releases the submitted recorders, and returns the submission
-// result. If completion cannot be established, the affected resources remain
-// retained until the Device is closed and later submissions are refused.
+// destinations, releases one-shot recordings, returns reusable recordings to
+// the submittable state, and returns the submission result. If completion
+// cannot be established, the affected resources remain retained until the
+// Device is closed and later submissions are refused.
 func (s *Submission) Wait() error {
 	_, err := s.observe(true)
 	return err
@@ -378,6 +375,10 @@ func (s *Submission) observe(block bool) (bool, error) {
 		}
 		err = classifyDeviceError(err)
 		s.device.markSubmissionUnknown(s.reservation, err)
+		for _, recorder := range s.recordings {
+			recorder.markReplayUnknown()
+		}
+		s.recordings = nil
 		s.state = submissionUnknown
 		s.result = fmt.Errorf("vulki: wait for submission completion: %w", err)
 		return true, s.result
@@ -385,20 +386,55 @@ func (s *Submission) observe(block bool) (bool, error) {
 	s.device.releaseSubmission(s.reservation)
 	s.reservation = nil
 	var completionErrors []error
-	for _, recorder := range s.recorders {
-		if err := recorder.completeSubmitted(state); err != nil {
+	for _, recorder := range s.recordings {
+		spans, err := recorder.completeReplay(state)
+		s.spans = append(s.spans, spans)
+		if err != nil {
 			completionErrors = append(completionErrors, err)
 		}
 	}
-	s.recorders = nil
+	s.recordings = nil
 	if err := s.device.recycleFenceResource(state, s.fence); err != nil {
 		completionErrors = append(completionErrors, err)
 	}
 	s.fence = nil
+	s.observed = true
 	s.state = submissionDone
 	s.result = errors.Join(completionErrors...)
 	s.device.removeChild(s.childID)
 	return true, s.result
+}
+
+// Timestamps returns the labeled GPU timing spans that recording measured in
+// this submission, in recording order. It is valid once completion has been
+// observed through Wait or Poll, and recording must be part of this
+// submission. On a device without usable compute timestamps it returns an
+// error matching ErrTimestampsUnsupported when spans were recorded. The spans
+// stay readable after a one-shot recording has released itself.
+func (s *Submission) Timestamps(recording *Recording) ([]TimestampSpan, error) {
+	if s == nil {
+		return nil, fmt.Errorf("vulki: submission is not tracked")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == submissionPending {
+		return nil, fmt.Errorf("vulki: timestamps require observed submission completion")
+	}
+	if recording != nil {
+		for _, result := range s.spans {
+			if result.recorder != recording.recorder {
+				continue
+			}
+			if result.err != nil {
+				return nil, result.err
+			}
+			return slices.Clone(result.spans), nil
+		}
+	}
+	if !s.observed && s.result != nil {
+		return nil, s.result
+	}
+	return nil, fmt.Errorf("vulki: recording is not part of this submission")
 }
 
 func (s *Submission) closeFromDevice() error {
@@ -426,7 +462,9 @@ func (s *Submission) closeFromDevice() error {
 		s.result = fmt.Errorf("vulki: device closed before submission completion was observed")
 	}
 	s.state = submissionDone
-	s.recorders = nil
+	// Recordings are device children of their own and are released by device
+	// close in whatever state they are in.
+	s.recordings = nil
 	return nil
 }
 

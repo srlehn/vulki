@@ -114,16 +114,20 @@ buffer, and call `Device.DispatchAndWait`. `cmd/demo` is the complete checked
 example of that blocking upload, dispatch, and download flow. Use a `Recorder`
 to batch arbitrary recorded uploads and downloads, aligned inline updates,
 explicit compute barriers, and multiple dispatches into one queue submission.
-`Recorder.SubmitAndWait` blocks until completion. `Recorder.Submit` instead
-returns a `Submission` handle with non-blocking `Poll` and blocking `Wait`, so
-the next batch can be recorded and submitted while an earlier one executes,
-and `Device.Submit` carries several recorded batches in one fused queue
-submission in argument order. Recorded download destinations become valid only
-once completion is observed. `Recorder.TimestampBegin` and
-`Recorder.TimestampEnd` record up to `MaxTimestampSpans` flat labeled GPU
-timing spans per submission, and `Recorder.Timestamps` reports nanoseconds per
-label once completion is observed; devices without usable compute-queue
-timestamps record nothing and report `ErrTimestampsUnsupported`.
+`Recorder.Seal` ends the recording and returns a `Recording`.
+`Recording.Submit` returns a `Submission` handle with non-blocking `Poll` and
+blocking `Wait`, so the next batch can be recorded and submitted while an
+earlier one executes, and `Device.Submit` carries several recordings in one
+fused queue submission in argument order. Recorded download destinations
+become valid only once completion is observed. `Recording.Close` behaves the
+same for every recording: it releases an unsubmitted one, waits for a
+submission in flight without filling its downloads, and returns nil once a
+one-shot recording has released itself, so a deferred `Close` is always
+correct. `Recorder.TimestampBegin` and `Recorder.TimestampEnd` record up to
+`MaxTimestampSpans` flat labeled GPU timing spans per recording, and
+`Submission.Timestamps` reports nanoseconds per label once completion is
+observed; devices without usable compute-queue timestamps record nothing and
+report `ErrTimestampsUnsupported`.
 `Recorder.DispatchIndirect` takes its
 workgroup counts from a device buffer instead of the host, so a producing
 kernel in the same submission can size the next stage without a readback; the
@@ -136,10 +140,34 @@ mapping, packed tightly in argument order, so a caller with scattered payloads
 neither builds a carrier slice nor holds one staging resource per range;
 regions naming the same buffer are recorded as a single copy command. The
 recorder features are exercised end to end by the direct-device tests in
-`recorder_test.go`.
+`recorder_test.go` and `recording_test.go`.
 Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
 overlapping write remains ordered.
+
+Recordings come in two kinds, chosen when recording begins.
+`Device.NewRecorder` records a one-shot command buffer with the one-time-submit
+usage; its recording is submitted once and releases itself on completion.
+`Device.NewReusableRecorder` records a command buffer that is submitted again
+and again without recording it again, one submission in flight at a time. The
+choice matters for speed both ways. On an NVIDIA GeForce RTX 3060, 300 small
+dispatches with barriers executed in about 450 µs of GPU time as a one-shot
+buffer and about 1150 µs as a reusable one, while replay saved about 1.7 ms of
+host recording per submission; llvmpipe showed no GPU difference. Every
+submission of a reusable recording replays every recorded command.
+`Recorder.UploadSlot` records an upload whose staging `UploadSlot.Write`
+rewrites before each submission at exactly the recorded length, and recorded
+downloads refill their fixed destinations on every completed submission. A
+reusable recorder refuses `Upload` and `UploadRegions`, because a fixed upload
+would be copied from host memory again on every submission: upload fixed data
+once with a one-shot recording and `Copy` it inside the reusable one, use
+`Update` for small constants, and use `Fill` or `Copy` for resets.
+`Device.Submit` accepts both kinds together, so one-time setup can run ahead
+of a reusable recording in its first submission only. While a recording
+lives, the buffers and binding sets it references refuse `Close`, and its
+staging stays leased to it until it is released. Two recordings that write a
+shared buffer serialize like any other conflicting submissions, so
+double-buffered frames overlap only with disjoint working buffers.
 
 Command pools, command buffers, and submission fences are leased exclusively
 from bounded device-owned idle pools. Recorders, blocking dispatches, uploads,
