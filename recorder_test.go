@@ -2278,3 +2278,62 @@ func TestRecorderFillRegionsDirectVulkan(t *testing.T) {
 		}
 	}
 }
+
+func TestRecorderUpdateOrdersAfterOverlappingTransferWrite(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	var order []string
+	var calls []barrierCall
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer,
+		source, destination vk.PipelineStageFlags, barriers []vk.BufferMemoryBarrier,
+	) {
+		order = append(order, "barrier")
+		calls = append(calls, barrierCall{source, destination, slices.Clone(barriers)})
+	}
+	device.state.ops.fillBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, uint64, uint32) error {
+		order = append(order, "fill")
+		return nil
+	}
+	device.state.ops.updateBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, []byte) error {
+		order = append(order, "update")
+		return nil
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+	if err := recorder.Fill(buffer, 0, 16, 7); err != nil {
+		t.Fatalf("Fill: %v", err)
+	}
+	if err := recorder.Update(buffer, 8, make([]byte, 16)); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if want := []string{"barrier", "fill", "barrier", "update"}; !reflect.DeepEqual(order, want) {
+		t.Fatalf("recorded order = %v, want %v", order, want)
+	}
+	// The merged barrier between the two writes must order the fill's transfer
+	// write before the update's transfer write on the overlapping bytes [8, 16)
+	// through one buffer barrier, not through a chain of two.
+	merged := calls[1]
+	if merged.source&vk.PipelineStageTransferBit == 0 || merged.destination&vk.PipelineStageTransferBit == 0 {
+		t.Fatalf("merged stages = %#x -> %#x, want transfer on both sides", merged.source, merged.destination)
+	}
+	covered := false
+	for _, barrier := range merged.barriers {
+		overlaps := barrier.Buffer == buffer.buffer && barrier.Offset < 16 && barrier.Offset+barrier.Size > 8
+		if overlaps && barrier.SrcAccessMask&vk.AccessTransferWriteBit != 0 &&
+			barrier.DstAccessMask&vk.AccessTransferWriteBit != 0 {
+			covered = true
+		}
+	}
+	if !covered {
+		t.Fatalf("merged barriers %+v order no transfer write before the overlapping transfer write", merged.barriers)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("Recorder.Close: %v", err)
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("buffer Close: %v", err)
+	}
+}

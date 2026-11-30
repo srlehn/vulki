@@ -205,13 +205,21 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 		return err
 	}
 	defer r.device.endOperation()
-	r.queueBarrier(vk.PipelineStageComputeShaderBit, vk.PipelineStageTransferBit, vk.BufferMemoryBarrier{
-		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-		DstAccessMask:       vk.AccessTransferWriteBit,
-		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-		Buffer: handle, Offset: offset, Size: uint64(len(data)),
-	})
+	// The source scope names transfer writes as well as shader accesses, so an
+	// earlier fill, copy, upload, or update of the same bytes is ordered before
+	// this write directly, whether or not its own barrier ends up merged with
+	// this one or was recorded in an earlier command buffer.
+	r.queueBarrier(
+		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
+		vk.PipelineStageTransferBit,
+		vk.BufferMemoryBarrier{
+			SType:               vk.StructureTypeBufferMemoryBarrier,
+			SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+			DstAccessMask:       vk.AccessTransferWriteBit,
+			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
+			Buffer: handle, Offset: offset, Size: uint64(len(data)),
+		},
+	)
 	r.flushBarriers(state)
 	if err := state.ops.updateBuffer(state.deviceFns, r.command, handle, offset, aligned); err != nil {
 		return fmt.Errorf("vulki: record buffer update: %w", err)
@@ -229,9 +237,12 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 // queueBarrier adds a buffer barrier to the pending run instead of recording
 // it. A run of barriers with no command between them records as one
 // vkCmdPipelineBarrier whose stage masks are the union of the run's masks and
-// which carries every buffer barrier of the run. That barrier is a superset of
-// the separate ones: every dependency they express, chained ones included,
-// still holds, so coalescing never synchronizes less.
+// which carries every buffer barrier of the run. The merged stage masks keep
+// every execution dependency of the run, but each buffer barrier keeps its own
+// access masks, so a memory dependency that only arose by chaining two
+// separate barriers is not carried over. Every barrier the recorder queues in
+// front of a write therefore names in its own source scope each earlier write
+// it must order, instead of relying on a chain.
 func (r *Recorder) queueBarrier(source, destination vk.PipelineStageFlags, barrier vk.BufferMemoryBarrier) {
 	r.pendingBarriers = append(r.pendingBarriers, barrier)
 	r.pendingSource |= source
