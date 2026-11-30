@@ -84,6 +84,10 @@ type Recorder struct {
 	// region of a command to the driver without a per-call allocation.
 	setScratch  [1]vk.DescriptorSet
 	copyScratch [1]vk.BufferCopy
+	// fillOne, fillPlans, and fillOrdered are reused by every fill call.
+	fillOne     [1]FillRegion
+	fillPlans   []fillPlan
+	fillOrdered []fillPlan
 	// The compute pipeline and descriptor set last bound in this command
 	// buffer. Bind state persists across every later command in it.
 	pipelineBound bool
@@ -555,66 +559,150 @@ func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) e
 
 // Fill records a device-side fill of size bytes at byte offset with a repeated
 // 32-bit value, which clears a counter or a region without a host upload.
-// Offset and size must be divisible by four. A zero size records nothing.
+// Offset and size must be divisible by four. A zero size records nothing. It
+// is the single-region case of FillRegions.
 func (r *Recorder) Fill(buffer *Buffer, offset, size uint64, value uint32) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.fillOne[0] = FillRegion{Buffer: buffer, Offset: offset, Size: size, Value: value}
+	return r.fillRegions(r.fillOne[:])
+}
+
+// FillRegion is one range of a batched device-side fill recorded by
+// Recorder.FillRegions.
+type FillRegion struct {
+	// Buffer receives the fill and must belong to the recording device.
+	Buffer *Buffer
+	// Offset is the byte offset of the range and must be divisible by four.
+	Offset uint64
+	// Size is the byte length of the range and must be divisible by four. An
+	// empty region records nothing.
+	Size uint64
+	// Value is the 32-bit pattern repeated across the range.
+	Value uint32
+}
+
+// fillPlan is one validated, non-empty region of a fill batch.
+type fillPlan struct {
+	buffer *Buffer
+	handle vk.Buffer
+	offset uint64
+	size   uint64
+	value  uint32
+}
+
+// FillRegions records device-side fills of several ranges, each with its own
+// repeated 32-bit value, as one batch: one barrier before all fills and one
+// after them, instead of a pair around every fill. Vulkan has no multi-range
+// fill, so each non-empty region is still one fill command. Ranges within one
+// buffer must not overlap, because the fills of a batch are not ordered
+// against each other. The whole batch is validated before anything is
+// recorded or retained; empty regions are checked for their buffer and then
+// ignored, and a batch with no non-empty region records nothing.
+func (r *Recorder) FillRegions(regions ...FillRegion) error {
+	if r == nil {
+		return fmt.Errorf("vulki: recorder is closed")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fillRegions(regions)
+}
+
+func (r *Recorder) fillRegions(regions []FillRegion) error {
 	if err := r.requireRecording(); err != nil {
 		return err
 	}
-	if buffer == nil || buffer.device != r.device {
-		return fmt.Errorf("vulki: fill buffer belongs to another device")
-	}
-	if size == 0 {
-		return nil
-	}
-	if offset%4 != 0 || size%4 != 0 {
-		return fmt.Errorf("vulki: fill offset and size must be divisible by four")
-	}
-	if size > math.MaxInt {
-		return fmt.Errorf("vulki: fill size %d exceeds the platform range limit", size)
-	}
-	buffer.mu.Lock()
-	if err := buffer.validateRange(offset, int(size)); err != nil {
-		buffer.mu.Unlock()
+	plans, err := r.planFillRegions(regions)
+	if err != nil || len(plans) == 0 {
 		return err
 	}
-	handle := buffer.buffer
-	r.retainBufferLocked(buffer)
-	r.addResource(buffer, submissionWrite)
-	buffer.mu.Unlock()
-
 	state, err := r.device.beginOperation()
 	if err != nil {
 		return err
 	}
 	defer r.device.endOperation()
-	r.queueBarrier(
-		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
-		vk.PipelineStageTransferBit,
-		vk.BufferMemoryBarrier{
-			SType:               vk.StructureTypeBufferMemoryBarrier,
-			SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
-			DstAccessMask:       vk.AccessTransferWriteBit,
-			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-			Buffer: handle, Offset: offset, Size: size,
-		},
-	)
-	r.flushBarriers(state)
-	if err := state.ops.fillBuffer(state.deviceFns, r.command, handle, offset, size, value); err != nil {
-		return fmt.Errorf("vulki: record buffer fill: %w", err)
+	for _, plan := range plans {
+		r.retainForAccess(plan.buffer, submissionWrite)
+		r.queueBarrier(
+			vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
+			vk.PipelineStageTransferBit,
+			vk.BufferMemoryBarrier{
+				SType:               vk.StructureTypeBufferMemoryBarrier,
+				SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+				DstAccessMask:       vk.AccessTransferWriteBit,
+				SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
+				Buffer: plan.handle, Offset: plan.offset, Size: plan.size,
+			},
+		)
 	}
-	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
-		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessTransferWriteBit,
-		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-		Buffer: handle, Offset: offset, Size: size,
-	})
+	r.flushBarriers(state)
+	for _, plan := range plans {
+		if err := state.ops.fillBuffer(state.deviceFns, r.command, plan.handle, plan.offset, plan.size, plan.value); err != nil {
+			return fmt.Errorf("vulki: record buffer fill: %w", err)
+		}
+	}
+	for _, plan := range plans {
+		r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
+			SType:               vk.StructureTypeBufferMemoryBarrier,
+			SrcAccessMask:       vk.AccessTransferWriteBit,
+			DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
+			Buffer: plan.handle, Offset: plan.offset, Size: plan.size,
+		})
+	}
 	return nil
+}
+
+// planFillRegions validates every region and returns the non-empty ones in
+// argument order, without retaining anything. The returned slice is recorder
+// scratch storage, valid until the next fill call.
+func (r *Recorder) planFillRegions(regions []FillRegion) ([]fillPlan, error) {
+	plans := r.fillPlans[:0]
+	for index, region := range regions {
+		if region.Buffer == nil || region.Buffer.device != r.device {
+			return nil, fmt.Errorf("vulki: fill region %d buffer belongs to another device", index)
+		}
+		if region.Size == 0 {
+			continue
+		}
+		if region.Offset%4 != 0 || region.Size%4 != 0 {
+			return nil, fmt.Errorf("vulki: fill region %d offset and size must be divisible by four", index)
+		}
+		if region.Size > math.MaxInt {
+			return nil, fmt.Errorf("vulki: fill region %d size %d exceeds the platform range limit", index, region.Size)
+		}
+		handle, err := checkBufferRange(region.Buffer, region.Offset, region.Size)
+		if err != nil {
+			return nil, err
+		}
+		plans = append(plans, fillPlan{
+			buffer: region.Buffer, handle: handle,
+			offset: region.Offset, size: region.Size, value: region.Value,
+		})
+	}
+	r.fillPlans = plans
+	if len(plans) < 2 {
+		return plans, nil
+	}
+	ordered := append(r.fillOrdered[:0], plans...)
+	r.fillOrdered = ordered
+	slices.SortFunc(ordered, func(first, second fillPlan) int {
+		if order := cmp.Compare(first.handle, second.handle); order != 0 {
+			return order
+		}
+		return cmp.Compare(first.offset, second.offset)
+	})
+	for index := 1; index < len(ordered); index++ {
+		previous, current := ordered[index-1], ordered[index]
+		if current.handle == previous.handle && current.offset < previous.offset+previous.size {
+			return nil, fmt.Errorf("vulki: fill regions overlap in one buffer at offsets %d and %d",
+				previous.offset, current.offset)
+		}
+	}
+	return plans, nil
 }
 
 // Copy records a device-side copy of size bytes between two buffers owned by

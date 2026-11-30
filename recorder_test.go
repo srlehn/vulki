@@ -2051,3 +2051,230 @@ func TestRecorderSkipsRedundantBinds(t *testing.T) {
 		}
 	}
 }
+
+// fillRecording captures the barrier and fill commands of a recorder.
+type fillRecording struct {
+	order    []string
+	barriers [][]vk.BufferMemoryBarrier
+	fills    []FillRegion
+}
+
+func captureFills(device *Device) *fillRecording {
+	recording := &fillRecording{}
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, _, _ vk.PipelineStageFlags, barriers []vk.BufferMemoryBarrier,
+	) {
+		recording.order = append(recording.order, "barrier")
+		recording.barriers = append(recording.barriers, slices.Clone(barriers))
+	}
+	device.state.ops.fillBuffer = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, handle vk.Buffer, offset, size uint64, value uint32,
+	) error {
+		recording.order = append(recording.order, "fill")
+		recording.fills = append(recording.fills, FillRegion{Buffer: &Buffer{buffer: handle}, Offset: offset, Size: size, Value: value})
+		return nil
+	}
+	return recording
+}
+
+func TestRecorderFillRegionsBatchesBarriers(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	first, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("first NewBuffer: %v", err)
+	}
+	second, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("second NewBuffer: %v", err)
+	}
+	recording := captureFills(device)
+	recorder := &Recorder{device: device, state: recorderRecording}
+
+	if err := recorder.FillRegions(); err != nil {
+		t.Fatalf("empty batch: %v", err)
+	}
+	if err := recorder.FillRegions(FillRegion{Buffer: first, Offset: 8}); err != nil {
+		t.Fatalf("all-empty batch: %v", err)
+	}
+	if len(recording.order) != 0 || len(recorder.buffers) != 0 {
+		t.Fatalf("empty batches recorded %v and retained %d buffers", recording.order, len(recorder.buffers))
+	}
+	// Equal offsets in different buffers do not overlap.
+	if err := recorder.FillRegions(
+		FillRegion{Buffer: first, Offset: 16, Size: 8, Value: 1},
+		FillRegion{Buffer: second, Offset: 16, Size: 16, Value: 2},
+		FillRegion{Buffer: first, Offset: 40},
+		FillRegion{Buffer: first, Offset: 0, Size: 16, Value: 3},
+	); err != nil {
+		t.Fatalf("FillRegions: %v", err)
+	}
+	flushRecordedBarriers(recorder)
+	if want := []string{"barrier", "fill", "fill", "fill", "barrier"}; !reflect.DeepEqual(recording.order, want) {
+		t.Fatalf("recorded order = %v, want %v", recording.order, want)
+	}
+	wantFills := [][4]uint64{
+		{uint64(first.buffer), 16, 8, 1},
+		{uint64(second.buffer), 16, 16, 2},
+		{uint64(first.buffer), 0, 16, 3},
+	}
+	for index, fill := range recording.fills {
+		got := [4]uint64{uint64(fill.Buffer.buffer), fill.Offset, fill.Size, uint64(fill.Value)}
+		if got != wantFills[index] {
+			t.Fatalf("fill %d = %v, want %v in argument order", index, got, wantFills[index])
+		}
+	}
+	ranges := [][3]uint64{
+		{uint64(first.buffer), 16, 8},
+		{uint64(second.buffer), 16, 16},
+		{uint64(first.buffer), 0, 16},
+	}
+	if !coversRanges(recording.barriers[0], ranges) || !coversRanges(recording.barriers[1], ranges) {
+		t.Fatalf("barriers = %v, want every region before and after the fills", recording.barriers)
+	}
+	if recording.barriers[0][0].DstAccessMask&vk.AccessTransferWriteBit == 0 ||
+		recording.barriers[1][0].SrcAccessMask&vk.AccessTransferWriteBit == 0 {
+		t.Fatal("batched fill barriers do not order the transfer write")
+	}
+	if len(recorder.resources) != 2 {
+		t.Fatalf("submission resources = %v, want both buffers", recorder.resources)
+	}
+	for _, resource := range recorder.resources {
+		if resource.access != submissionWrite {
+			t.Fatalf("buffer access = %d, want a write", resource.access)
+		}
+	}
+
+	// Back-to-back single fills pay one barrier between them that the batch
+	// does not.
+	recording.order = nil
+	if err := recorder.Fill(first, 0, 16, 4); err != nil {
+		t.Fatalf("first Fill: %v", err)
+	}
+	if err := recorder.Fill(second, 0, 16, 5); err != nil {
+		t.Fatalf("second Fill: %v", err)
+	}
+	flushRecordedBarriers(recorder)
+	if want := []string{"barrier", "fill", "barrier", "fill", "barrier"}; !reflect.DeepEqual(recording.order, want) {
+		t.Fatalf("single fills recorded %v, want %v", recording.order, want)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("Recorder.Close: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestRecorderFillRegionsRejectsInvalidBatches(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	other, _, _ := fakeBufferDevice("")
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	foreign, err := other.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("foreign NewBuffer: %v", err)
+	}
+	defer foreign.Close()
+	recording := captureFills(device)
+	recorder := &Recorder{device: device, state: recorderRecording}
+	tests := []struct {
+		name    string
+		regions []FillRegion
+	}{
+		{name: "nil buffer", regions: []FillRegion{{Buffer: buffer, Size: 4}, {Size: 4}}},
+		{name: "empty region with nil buffer", regions: []FillRegion{{Buffer: buffer, Size: 4}, {}}},
+		{name: "foreign buffer", regions: []FillRegion{{Buffer: foreign, Size: 4}}},
+		{name: "misaligned offset", regions: []FillRegion{{Buffer: buffer, Offset: 2, Size: 4}}},
+		{name: "misaligned size", regions: []FillRegion{{Buffer: buffer, Size: 6}}},
+		{name: "past the end", regions: []FillRegion{{Buffer: buffer, Offset: 60, Size: 8}}},
+		{name: "identical ranges", regions: []FillRegion{
+			{Buffer: buffer, Offset: 8, Size: 8}, {Buffer: buffer, Offset: 8, Size: 8},
+		}},
+		{name: "partial overlap", regions: []FillRegion{
+			{Buffer: buffer, Offset: 0, Size: 12}, {Buffer: buffer, Offset: 8, Size: 8},
+		}},
+		{name: "partial overlap in reverse order", regions: []FillRegion{
+			{Buffer: buffer, Offset: 8, Size: 8}, {Buffer: buffer, Offset: 0, Size: 12},
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := recorder.FillRegions(test.regions...); err == nil {
+				t.Fatal("invalid batch succeeded")
+			}
+		})
+	}
+	flushRecordedBarriers(recorder)
+	if len(recording.order) != 0 || len(recorder.buffers) != 0 || len(recorder.resources) != 0 {
+		t.Fatalf("rejected batches recorded %v and retained %d buffers", recording.order, len(recorder.buffers))
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("Close after rejected batches: %v", err)
+	}
+}
+
+func TestRecorderFillRegionsDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+	first, err := device.NewBuffer(256)
+	if err != nil {
+		t.Fatalf("first NewBuffer: %v", err)
+	}
+	defer first.Close()
+	second, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("second NewBuffer: %v", err)
+	}
+	defer second.Close()
+	recorder, err := device.NewRecorder()
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	defer recorder.Close()
+	if err := recorder.Fill(first, 0, 256, 0x11111111); err != nil {
+		t.Fatalf("Fill: %v", err)
+	}
+	if err := recorder.FillRegions(
+		FillRegion{Buffer: first, Offset: 192, Size: 64, Value: 0xcafef00d},
+		FillRegion{Buffer: second, Offset: 0, Size: 64, Value: 0x01020304},
+		FillRegion{Buffer: first, Offset: 16, Size: 32, Value: 0xdeadbeef},
+	); err != nil {
+		t.Fatalf("FillRegions: %v", err)
+	}
+	firstOutput := make([]byte, 256)
+	secondOutput := make([]byte, 64)
+	if err := recorder.Download(first, 0, firstOutput); err != nil {
+		t.Fatalf("first Download: %v", err)
+	}
+	if err := recorder.Download(second, 0, secondOutput); err != nil {
+		t.Fatalf("second Download: %v", err)
+	}
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit and wait: %v", err)
+	}
+	for offset := 0; offset < 256; offset += 4 {
+		want := uint32(0x11111111)
+		switch {
+		case offset >= 16 && offset < 48:
+			want = 0xdeadbeef
+		case offset >= 192:
+			want = 0xcafef00d
+		}
+		if got := binary.LittleEndian.Uint32(firstOutput[offset:]); got != want {
+			t.Fatalf("first buffer word at %d = %#x, want %#x", offset, got, want)
+		}
+	}
+	for offset := 0; offset < 64; offset += 4 {
+		if got := binary.LittleEndian.Uint32(secondOutput[offset:]); got != 0x01020304 {
+			t.Fatalf("second buffer word at %d = %#x, want 0x01020304", offset, got)
+		}
+	}
+}

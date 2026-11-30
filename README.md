@@ -138,7 +138,12 @@ buffers, both without a host round trip. `Recorder.UploadRegions` writes
 several disjoint destination ranges from one staging resource and one host
 mapping, packed tightly in argument order, so a caller with scattered payloads
 neither builds a carrier slice nor holds one staging resource per range;
-regions naming the same buffer are recorded as a single copy command. The
+regions naming the same buffer are recorded as a single copy command.
+`Recorder.FillRegions` fills several disjoint ranges, each with its own value,
+behind one barrier before and one after instead of a pair around every fill.
+Consecutive barriers, explicit or implied by a command, are recorded as one
+pipeline barrier, and a dispatch that reuses the previous kernel or binding
+set skips the redundant bind. The
 recorder features are exercised end to end by the direct-device tests in
 `recorder_test.go` and `recording_test.go`.
 Compatible submissions from separate goroutines may remain in flight together:
