@@ -553,13 +553,20 @@ func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) e
 	r.flushBarriers(state)
 	r.copyScratch[0] = vk.BufferCopy{SrcOffset: offset, Size: uint64(len(destination))}
 	state.ops.copyBuffer(state.deviceFns, r.command, buffer.buffer, transfer.buffer, r.copyScratch[:])
-	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageHostBit, vk.BufferMemoryBarrier{
-		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessTransferWriteBit,
-		DstAccessMask:       vk.AccessHostReadBit,
-		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-		Buffer: transfer.buffer, Size: uint64(len(destination)),
-	})
+	// The compute destination stage orders the copy's read of buffer before a
+	// later dispatch that writes it; a write after a read needs only that
+	// execution dependency.
+	r.queueBarrier(
+		vk.PipelineStageTransferBit,
+		vk.PipelineStageHostBit|vk.PipelineStageComputeShaderBit,
+		vk.BufferMemoryBarrier{
+			SType:               vk.StructureTypeBufferMemoryBarrier,
+			SrcAccessMask:       vk.AccessTransferWriteBit,
+			DstAccessMask:       vk.AccessHostReadBit,
+			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
+			Buffer: transfer.buffer, Size: uint64(len(destination)),
+		},
+	)
 	r.retainBufferLocked(buffer)
 	r.addResource(buffer, submissionRead)
 	r.transfers = append(r.transfers, recorderTransfer{

@@ -2337,3 +2337,67 @@ func TestRecorderUpdateOrdersAfterOverlappingTransferWrite(t *testing.T) {
 		t.Fatalf("buffer Close: %v", err)
 	}
 }
+
+func TestRecorderDispatchAfterDownloadWaitsForTheCopy(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	var order []string
+	var calls []barrierCall
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer,
+		source, destination vk.PipelineStageFlags, barriers []vk.BufferMemoryBarrier,
+	) {
+		order = append(order, "barrier")
+		calls = append(calls, barrierCall{source, destination, slices.Clone(barriers)})
+	}
+	device.state.ops.copyBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, vk.Buffer, []vk.BufferCopy) {
+		order = append(order, "copy")
+	}
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	operations.bindPipeline = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {}
+	operations.bindDescriptorSets = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet,
+	) {
+	}
+	operations.dispatch = func(*vk.DeviceFuncs, vk.CommandBuffer, uint32, uint32, uint32) {
+		order = append(order, "dispatch")
+	}
+	device.state.kernelOps = operations
+	kernel := &Kernel{device: device, descriptorLayout: 2, layouts: map[uint32]BufferAccess{0: BufferReadWrite}}
+	bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+	// No explicit Barrier in between: an explicit barrier would contribute the
+	// compute stage through coalescing and hide a missing dependency.
+	if err := recorder.Download(buffer, 0, make([]byte, 64)); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if err := recorder.Dispatch(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if want := []string{"barrier", "copy", "barrier", "dispatch"}; !reflect.DeepEqual(order, want) {
+		t.Fatalf("recorded order = %v, want %v", order, want)
+	}
+	trailing := calls[1]
+	if trailing.source&vk.PipelineStageTransferBit == 0 || trailing.destination&vk.PipelineStageComputeShaderBit == 0 {
+		t.Fatalf("barrier between the copy and the dispatch = %#x -> %#x, want transfer -> compute",
+			trailing.source, trailing.destination)
+	}
+	if trailing.destination&vk.PipelineStageHostBit == 0 || trailing.barriers[0].DstAccessMask != vk.AccessHostReadBit {
+		t.Fatalf("staging readback barrier lost its host read: stages %#x, barriers %+v",
+			trailing.destination, trailing.barriers)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("Recorder.Close: %v", err)
+	}
+	if err := bindings.Close(); err != nil {
+		t.Fatalf("bindings Close: %v", err)
+	}
+	device.drainTransferPool(device.state)
+}
