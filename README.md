@@ -216,9 +216,9 @@ baked into separate WGSL sources.
 Kernels that use subgroup builtins or operations must start with the
 `enable subgroups;` directive, which Naga 0.22 enforces as WGSL requires.
 `shader.Compile` keeps its earlier code generation policy across the Naga
-update: no inserted bounds checks or loop counters, and validation that
-rejects 64-bit floats and integers and 16-bit floats in buffers while
-admitting subgroup operations.
+update: no inserted bounds checks or loop counters. Validation admits subgroup
+operations and rejects every other optional WGSL feature, such as 16- and
+64-bit scalar types, because vulki enables no Vulkan device feature for them.
 
 Use `BufferUniform` for a fixed-size `var<uniform>` parameter block. Uniform
 bindings are read-only, and the bound buffer must not exceed

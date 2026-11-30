@@ -51,14 +51,22 @@ func TestCompileBooleanOptions(t *testing.T) {
 	}
 }
 
+// subgroupWGSL uses the subgroup features consumer kernels rely on: the size
+// and invocation builtins, a ballot, an arithmetic reduction, and a barrier.
 const subgroupWGSL = `
 enable subgroups;
 
 @group(0) @binding(0) var<storage, read_write> values: array<u32>;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    values[id.x] = subgroupAdd(values[id.x]);
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(subgroup_size) size: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+) {
+    let ballot = subgroupBallot(values[id.x] != 0u);
+    subgroupBarrier();
+    values[id.x] = subgroupAdd(values[id.x]) + ballot.x + size + lane;
 }
 `
 
@@ -71,18 +79,32 @@ fn main() {
 }
 `
 
-// The compiler's own defaults reject every optional feature; Compile keeps
-// admitting subgroup operations and keeps rejecting the extended scalar types.
+const int16WGSL = `
+enable wgpu_int16;
+
+@group(0) @binding(0) var<storage, read_write> values: array<i16>;
+
+@compute @workgroup_size(1)
+fn main() {
+    values[0] = values[0] + i16(1);
+}
+`
+
+// Compile admits subgroup operations and rejects every optional feature that
+// needs a Vulkan device feature vulki does not enable, such as 64-bit floats
+// or 16-bit storage, instead of producing a module no pipeline can use.
 func TestCompileKeepsItsValidationPolicy(t *testing.T) {
 	t.Cleanup(resetModuleCache)
 	resetModuleCache()
 	if _, err := Compile(subgroupWGSL); err != nil {
-		t.Fatalf("Compile of a subgroup operation: %v", err)
+		t.Fatalf("Compile of subgroup operations: %v", err)
 	}
-	_, err := Compile(float64WGSL)
-	var compileErr *CompileError
-	if !errors.As(err, &compileErr) || compileErr.Stage != CompileStageCompiler {
-		t.Fatalf("Compile of an f64 shader error = %v, want a compiler rejection", err)
+	for name, source := range map[string]string{"f64 storage": float64WGSL, "i16 storage": int16WGSL} {
+		_, err := Compile(source)
+		var compileErr *CompileError
+		if !errors.As(err, &compileErr) || compileErr.Stage != CompileStageCompiler {
+			t.Fatalf("Compile of %s error = %v, want a compiler rejection", name, err)
+		}
 	}
 }
 

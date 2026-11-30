@@ -96,16 +96,20 @@ func defaultCompileConfig() compileConfig {
 	return compileConfig{version: SPIRV1_3}
 }
 
-// extendedScalarCapabilities are the validator capabilities that the default
-// configuration leaves out: 64-bit floats, 64-bit integers, and 16-bit floats.
-const extendedScalarCapabilities = valid.CapFloat64 | valid.CapShaderInt64 | valid.CapShaderFloat16
+// allowedCapabilities are the optional WGSL features the validator admits:
+// subgroup operations and subgroup barriers, whose device support callers
+// check through Limits.SubgroupOperations. Every other optional feature, 16-
+// and 64-bit scalar types included, needs a Vulkan device feature that vulki
+// does not enable, so a shader using one is rejected at compile time instead
+// of producing an invalid pipeline. Naming the features rather than excluding
+// some keeps a later compiler release from admitting new ones unnoticed.
+const allowedCapabilities = valid.CapSubgroup | valid.CapSubgroupBarrier
 
 // nagaOptions maps config onto the compiler options. Beyond the version and
 // debug choices it fixes the code generation policy Compile has always used:
 // no inserted index or buffer bounds checks and no inserted loop counters, so
-// kernels keep the instructions their source spells out; the validator
-// rejects the extended scalar types and admits every other optional feature,
-// subgroup operations included. Integer division helpers and workgroup memory
+// kernels keep the instructions their source spells out; the validator admits
+// only allowedCapabilities. Integer division helpers and workgroup memory
 // zeroing keep the compiler defaults, which match the earlier output.
 func (config compileConfig) nagaOptions() naga.CompileOptions {
 	options := naga.DefaultOptions()
@@ -124,7 +128,7 @@ func (config compileConfig) nagaOptions() naga.CompileOptions {
 		ImageLoad:    backend.BoundsCheckUnchecked,
 		BindingArray: backend.BoundsCheckUnchecked,
 	}
-	options.Capabilities = valid.CapAll &^ extendedScalarCapabilities
+	options.Capabilities = allowedCapabilities
 	options.SkipValidation = config.skipValidation
 	return options
 }
