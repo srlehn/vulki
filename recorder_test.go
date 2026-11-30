@@ -622,6 +622,14 @@ func captureUploadRegions(device *Device, stagingSize int) *uploadRegionRecordin
 	return recording
 }
 
+// flushRecordedBarriers records the recorder's pending barrier run, as its
+// next command or Seal would, so a test can inspect the trailing barriers.
+func flushRecordedBarriers(recorder *Recorder) {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	recorder.flushBarriers(recorder.device.state)
+}
+
 // coversRanges reports whether barriers name exactly the given buffer ranges.
 func coversRanges(barriers []vk.BufferMemoryBarrier, want [][3]uint64) bool {
 	if len(barriers) != len(want) {
@@ -654,6 +662,10 @@ func TestRecorderUploadRegionsRecordsOneCopyPerDestination(t *testing.T) {
 	); err != nil {
 		t.Fatalf("UploadRegions: %v", err)
 	}
+	if !reflect.DeepEqual(recording.order, []string{"barrier", "copy"}) {
+		t.Fatalf("order before the next command = %v, want the post-barrier still pending", recording.order)
+	}
+	flushRecordedBarriers(recorder)
 
 	if !reflect.DeepEqual(recording.order, []string{"barrier", "copy", "barrier"}) {
 		t.Fatalf("recorded order = %v", recording.order)
@@ -729,6 +741,7 @@ func TestRecorderUploadRegionsGroupsCopiesByDestination(t *testing.T) {
 	); err != nil {
 		t.Fatalf("UploadRegions: %v", err)
 	}
+	flushRecordedBarriers(recorder)
 
 	if !reflect.DeepEqual(recording.order, []string{"barrier", "copy", "copy", "barrier"}) {
 		t.Fatalf("recorded order = %v, want one copy per destination between barriers", recording.order)
@@ -904,6 +917,7 @@ func TestRecorderUploadRegionsIgnoresEmptyRegions(t *testing.T) {
 	); err != nil {
 		t.Fatalf("mixed batch: %v", err)
 	}
+	flushRecordedBarriers(recorder)
 	want := []vk.BufferCopy{{SrcOffset: 0, DstOffset: 4, Size: 2}}
 	if len(recording.copies) != 1 || !reflect.DeepEqual(recording.copies[0].regions, want) {
 		t.Fatalf("copy regions = %v, want only the non-empty region", recording.copies)
@@ -1337,6 +1351,7 @@ func TestRecorderFillRecordsValueBetweenBarriers(t *testing.T) {
 	if err := recorder.Fill(buffer, 8, 16, 0xabcd1234); err != nil {
 		t.Fatalf("Fill: %v", err)
 	}
+	flushRecordedBarriers(recorder)
 	if !reflect.DeepEqual(order, []string{"barrier", "fill", "barrier"}) {
 		t.Fatalf("recorded order = %v", order)
 	}
@@ -1387,7 +1402,8 @@ func TestRecorderCopyRecordsRegionBetweenBarriers(t *testing.T) {
 		_, _ vk.PipelineStageFlags, recorded []vk.BufferMemoryBarrier,
 	) {
 		order = append(order, "barrier")
-		barriers = append(barriers, recorded)
+		// The recorder reuses its pending barrier storage after each flush.
+		barriers = append(barriers, slices.Clone(recorded))
 	}
 	var regions []vk.BufferCopy
 	var copySource, copyDestination vk.Buffer
@@ -1409,6 +1425,7 @@ func TestRecorderCopyRecordsRegionBetweenBarriers(t *testing.T) {
 	if err := recorder.Copy(destination, 16, source, 4, 32); err != nil {
 		t.Fatalf("Copy: %v", err)
 	}
+	flushRecordedBarriers(recorder)
 	if !reflect.DeepEqual(order, []string{"barrier", "copy", "barrier"}) {
 		t.Fatalf("recorded order = %v", order)
 	}
@@ -1694,5 +1711,160 @@ func TestRecorderAbortStateIsIdempotent(t *testing.T) {
 	device.drainCommandResources(device.state)
 	if destroyed != 1 {
 		t.Fatalf("command pool destructions after drain = %d, want 1", destroyed)
+	}
+}
+
+// barrierCall is one recorded vkCmdPipelineBarrier.
+type barrierCall struct {
+	source, destination vk.PipelineStageFlags
+	barriers            []vk.BufferMemoryBarrier
+}
+
+func TestRecorderCoalescesConsecutiveBarriers(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	other, _, _ := fakeBufferDevice("")
+	foreign, err := other.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("foreign NewBuffer: %v", err)
+	}
+	first, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("first NewBuffer: %v", err)
+	}
+	second, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("second NewBuffer: %v", err)
+	}
+	var order []string
+	var calls []barrierCall
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer,
+		source, destination vk.PipelineStageFlags, barriers []vk.BufferMemoryBarrier,
+	) {
+		order = append(order, "barrier")
+		calls = append(calls, barrierCall{source, destination, slices.Clone(barriers)})
+	}
+	device.state.ops.fillBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, uint64, uint32) error {
+		order = append(order, "fill")
+		return nil
+	}
+	device.state.ops.endCommandBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer) error {
+		order = append(order, "end")
+		return nil
+	}
+	configureTimestampFakes(device, 64, 1, &timestampFakes{})
+	device.state.ops.writeTimestamp = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineStageFlags, vk.QueryPool, uint32) {
+		order = append(order, "timestamp")
+	}
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	operations.bindPipeline = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {
+		order = append(order, "bind-pipeline")
+	}
+	operations.bindDescriptorSets = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet,
+	) {
+		order = append(order, "bind-set")
+	}
+	operations.dispatchIndirect = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64) error {
+		order = append(order, "dispatch-indirect")
+		return nil
+	}
+	device.state.kernelOps = operations
+	kernel := &Kernel{device: device, descriptorLayout: 2, layouts: map[uint32]BufferAccess{0: BufferReadWrite}}
+	bindings, err := kernel.NewBindings(BindBuffer(0, second))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+
+	if err := recorder.Barrier(first); err != nil {
+		t.Fatalf("first Barrier: %v", err)
+	}
+	if err := recorder.Barrier(second); err != nil {
+		t.Fatalf("second Barrier: %v", err)
+	}
+	// A rejected call queues nothing, not even its valid leading buffer.
+	if err := recorder.Barrier(first, foreign); err == nil {
+		t.Fatal("Barrier with a foreign buffer succeeded")
+	}
+	if len(order) != 0 {
+		t.Fatalf("barriers recorded before the next command: %v", order)
+	}
+	if err := recorder.Fill(first, 0, 16, 7); err != nil {
+		t.Fatalf("first Fill: %v", err)
+	}
+	if err := recorder.Fill(second, 0, 16, 9); err != nil {
+		t.Fatalf("second Fill: %v", err)
+	}
+	if err := recorder.DispatchIndirect(kernel, bindings, first, 0); err != nil {
+		t.Fatalf("DispatchIndirect: %v", err)
+	}
+	if err := recorder.Barrier(second); err != nil {
+		t.Fatalf("third Barrier: %v", err)
+	}
+	if err := recorder.TimestampBegin("span"); err != nil {
+		t.Fatalf("TimestampBegin: %v", err)
+	}
+	if err := recorder.TimestampEnd("span"); err != nil {
+		t.Fatalf("TimestampEnd: %v", err)
+	}
+	if err := recorder.Barrier(first); err != nil {
+		t.Fatalf("trailing Barrier: %v", err)
+	}
+	recording := sealForTest(t, recorder)
+
+	wantOrder := []string{
+		"barrier", "fill",
+		"barrier", "fill",
+		"barrier", "bind-pipeline", "bind-set", "dispatch-indirect",
+		"barrier", "timestamp", "timestamp",
+		"barrier", "end",
+	}
+	if !reflect.DeepEqual(order, wantOrder) {
+		t.Fatalf("recorded order = %v, want %v", order, wantOrder)
+	}
+	computeTransfer := vk.PipelineStageComputeShaderBit | vk.PipelineStageTransferBit
+	wantCalls := []struct {
+		source, destination vk.PipelineStageFlags
+		buffers             []vk.Buffer
+	}{
+		{computeTransfer, computeTransfer, []vk.Buffer{first.buffer, second.buffer, first.buffer}},
+		{computeTransfer, computeTransfer, []vk.Buffer{first.buffer, second.buffer}},
+		{computeTransfer, vk.PipelineStageComputeShaderBit | vk.PipelineStageDrawIndirectBit,
+			[]vk.Buffer{second.buffer, first.buffer}},
+		{vk.PipelineStageComputeShaderBit, vk.PipelineStageComputeShaderBit, []vk.Buffer{second.buffer}},
+		{vk.PipelineStageComputeShaderBit, vk.PipelineStageComputeShaderBit, []vk.Buffer{first.buffer}},
+	}
+	if len(calls) != len(wantCalls) {
+		t.Fatalf("barrier calls = %d, want %d", len(calls), len(wantCalls))
+	}
+	for index, want := range wantCalls {
+		call := calls[index]
+		buffers := make([]vk.Buffer, len(call.barriers))
+		for position, barrier := range call.barriers {
+			buffers[position] = barrier.Buffer
+		}
+		if call.source != want.source || call.destination != want.destination ||
+			!reflect.DeepEqual(buffers, want.buffers) {
+			t.Fatalf("barrier call %d = stages %#x -> %#x on %v, want %#x -> %#x on %v", index,
+				call.source, call.destination, buffers, want.source, want.destination, want.buffers)
+		}
+	}
+	// Each merged barrier keeps its own access masks: the fill post-barrier
+	// still releases the transfer write and the next pre-barrier acquires it.
+	if calls[1].barriers[0].SrcAccessMask&vk.AccessTransferWriteBit == 0 ||
+		calls[1].barriers[1].DstAccessMask&vk.AccessTransferWriteBit == 0 {
+		t.Fatalf("merged fill barriers lost their access masks: %+v", calls[1].barriers)
+	}
+	if calls[2].barriers[1].DstAccessMask != vk.AccessIndirectCommandReadBit {
+		t.Fatalf("indirect argument barrier access = %#x, want indirect command read",
+			calls[2].barriers[1].DstAccessMask)
+	}
+	if err := recording.Close(); err != nil {
+		t.Fatalf("Recording.Close: %v", err)
+	}
+	if err := bindings.Close(); err != nil {
+		t.Fatalf("bindings Close: %v", err)
 	}
 }

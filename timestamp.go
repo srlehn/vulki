@@ -51,6 +51,9 @@ func (r *Recorder) TimestampBegin(label string) error {
 	}
 	defer r.device.endOperation()
 	if state.timestampsSupported() {
+		// A timestamp is a command, so pending barriers keep their place
+		// before it.
+		r.flushBarriers(state)
 		if r.tsPool == 0 {
 			info := vk.QueryPoolCreateInfo{
 				SType:      vk.StructureTypeQueryPoolCreateInfo,
@@ -96,6 +99,7 @@ func (r *Recorder) TimestampEnd(label string) error {
 	}
 	defer r.device.endOperation()
 	if state.timestampsSupported() && r.tsPool != 0 {
+		r.flushBarriers(state)
 		query := uint32(2*(len(r.tsLabels)-1) + 1)
 		state.ops.writeTimestamp(state.deviceFns, r.command, vk.PipelineStageBottomOfPipeBit, r.tsPool, query)
 	}

@@ -69,6 +69,11 @@ type Recorder struct {
 	tsPool       vk.QueryPool
 	tsLabels     []string
 	tsOpen       bool
+	// pendingBarriers holds the current run of consecutive barriers, recorded
+	// as one vkCmdPipelineBarrier by flushBarriers.
+	pendingBarriers    []vk.BufferMemoryBarrier
+	pendingSource      vk.PipelineStageFlags
+	pendingDestination vk.PipelineStageFlags
 }
 
 type recorderTransfer struct {
@@ -179,34 +184,53 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 		return err
 	}
 	defer r.device.endOperation()
-	pre := vk.BufferMemoryBarrier{
+	r.queueBarrier(vk.PipelineStageComputeShaderBit, vk.PipelineStageTransferBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 		DstAccessMask:       vk.AccessTransferWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: handle, Offset: offset, Size: uint64(len(data)),
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageComputeShaderBit, vk.PipelineStageTransferBit,
-		[]vk.BufferMemoryBarrier{pre},
-	)
+	})
+	r.flushBarriers(state)
 	if err := state.ops.updateBuffer(state.deviceFns, r.command, handle, offset, aligned); err != nil {
 		return fmt.Errorf("vulki: record buffer update: %w", err)
 	}
-	post := vk.BufferMemoryBarrier{
+	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: handle, Offset: offset, Size: uint64(len(data)),
+	})
+	return nil
+}
+
+// queueBarrier adds a buffer barrier to the pending run instead of recording
+// it. A run of barriers with no command between them records as one
+// vkCmdPipelineBarrier whose stage masks are the union of the run's masks and
+// which carries every buffer barrier of the run. That barrier is a superset of
+// the separate ones: every dependency they express, chained ones included,
+// still holds, so coalescing never synchronizes less.
+func (r *Recorder) queueBarrier(source, destination vk.PipelineStageFlags, barrier vk.BufferMemoryBarrier) {
+	r.pendingBarriers = append(r.pendingBarriers, barrier)
+	r.pendingSource |= source
+	r.pendingDestination |= destination
+}
+
+// flushBarriers records the pending barrier run, if any. Every command other
+// than a barrier is recorded after a flush, and Seal flushes before ending the
+// command buffer, so barriers keep their position relative to commands.
+func (r *Recorder) flushBarriers(state *deviceState) {
+	if len(r.pendingBarriers) == 0 {
+		return
 	}
 	state.ops.bufferBarriers(
 		state.deviceFns, r.command,
-		vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit,
-		[]vk.BufferMemoryBarrier{post},
+		r.pendingSource, r.pendingDestination,
+		r.pendingBarriers,
 	)
-	return nil
+	r.pendingBarriers = r.pendingBarriers[:0]
+	r.pendingSource, r.pendingDestination = 0, 0
 }
 
 // Upload records an arbitrary-size host upload to buffer at byte offset. The
@@ -313,22 +337,30 @@ func (r *Recorder) recordUpload(
 		}
 	}
 
-	count := 0
-	for _, group := range groups {
-		count += len(group.regions)
-	}
-	pre := make([]vk.BufferMemoryBarrier, 0, count)
-	post := make([]vk.BufferMemoryBarrier, 0, count)
 	for _, group := range groups {
 		for _, region := range group.regions {
-			pre = append(pre, vk.BufferMemoryBarrier{
-				SType:               vk.StructureTypeBufferMemoryBarrier,
-				SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
-				DstAccessMask:       vk.AccessTransferWriteBit,
-				SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-				Buffer: group.handle, Offset: region.DstOffset, Size: region.Size,
-			})
-			post = append(post, vk.BufferMemoryBarrier{
+			r.queueBarrier(
+				vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
+				vk.PipelineStageTransferBit,
+				vk.BufferMemoryBarrier{
+					SType:               vk.StructureTypeBufferMemoryBarrier,
+					SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+					DstAccessMask:       vk.AccessTransferWriteBit,
+					SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
+					Buffer: group.handle, Offset: region.DstOffset, Size: region.Size,
+				},
+			)
+		}
+	}
+	r.flushBarriers(state)
+	// Every copy sits between the two barrier runs, so one barrier per side
+	// covers the whole batch however many destinations it names.
+	for _, group := range groups {
+		state.ops.copyBuffer(state.deviceFns, r.command, transfer.buffer, group.handle, group.regions)
+	}
+	for _, group := range groups {
+		for _, region := range group.regions {
+			r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
 				SType:               vk.StructureTypeBufferMemoryBarrier,
 				SrcAccessMask:       vk.AccessTransferWriteBit,
 				DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
@@ -337,22 +369,6 @@ func (r *Recorder) recordUpload(
 			})
 		}
 	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
-		vk.PipelineStageTransferBit,
-		pre,
-	)
-	// Every copy sits between the two barrier commands, so one barrier call per
-	// side covers the whole batch however many destinations it names.
-	for _, group := range groups {
-		state.ops.copyBuffer(state.deviceFns, r.command, transfer.buffer, group.handle, group.regions)
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit,
-		post,
-	)
 	for _, group := range groups {
 		r.retainForAccess(group.buffer, submissionWrite)
 	}
@@ -491,35 +507,29 @@ func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) e
 	if err != nil {
 		return fmt.Errorf("vulki: prepare recorded download: %w", err)
 	}
-	pre := vk.BufferMemoryBarrier{
-		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
-		DstAccessMask:       vk.AccessTransferReadBit,
-		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-		Buffer: buffer.buffer, Offset: offset, Size: uint64(len(destination)),
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
+	r.queueBarrier(
 		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
 		vk.PipelineStageTransferBit,
-		[]vk.BufferMemoryBarrier{pre},
+		vk.BufferMemoryBarrier{
+			SType:               vk.StructureTypeBufferMemoryBarrier,
+			SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+			DstAccessMask:       vk.AccessTransferReadBit,
+			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
+			Buffer: buffer.buffer, Offset: offset, Size: uint64(len(destination)),
+		},
 	)
+	r.flushBarriers(state)
 	state.ops.copyBuffer(state.deviceFns, r.command, buffer.buffer, transfer.buffer, []vk.BufferCopy{{
 		SrcOffset: offset,
 		Size:      uint64(len(destination)),
 	}})
-	host := vk.BufferMemoryBarrier{
+	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageHostBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessHostReadBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: transfer.buffer, Size: uint64(len(destination)),
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageTransferBit, vk.PipelineStageHostBit,
-		[]vk.BufferMemoryBarrier{host},
-	)
+	})
 	r.retainBufferLocked(buffer)
 	r.resources.add(buffer, submissionRead)
 	r.transfers = append(r.transfers, recorderTransfer{
@@ -567,34 +577,28 @@ func (r *Recorder) Fill(buffer *Buffer, offset, size uint64, value uint32) error
 		return err
 	}
 	defer r.device.endOperation()
-	pre := vk.BufferMemoryBarrier{
-		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
-		DstAccessMask:       vk.AccessTransferWriteBit,
-		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-		Buffer: handle, Offset: offset, Size: size,
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
+	r.queueBarrier(
 		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
 		vk.PipelineStageTransferBit,
-		[]vk.BufferMemoryBarrier{pre},
+		vk.BufferMemoryBarrier{
+			SType:               vk.StructureTypeBufferMemoryBarrier,
+			SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+			DstAccessMask:       vk.AccessTransferWriteBit,
+			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
+			Buffer: handle, Offset: offset, Size: size,
+		},
 	)
+	r.flushBarriers(state)
 	if err := state.ops.fillBuffer(state.deviceFns, r.command, handle, offset, size, value); err != nil {
 		return fmt.Errorf("vulki: record buffer fill: %w", err)
 	}
-	post := vk.BufferMemoryBarrier{
+	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: handle, Offset: offset, Size: size,
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit,
-		[]vk.BufferMemoryBarrier{post},
-	)
+	})
 	return nil
 }
 
@@ -650,42 +654,34 @@ func (r *Recorder) Copy(
 		return err
 	}
 	defer r.device.endOperation()
-	pre := []vk.BufferMemoryBarrier{{
+	preSource := vk.PipelineStageComputeShaderBit | vk.PipelineStageTransferBit
+	r.queueBarrier(preSource, vk.PipelineStageTransferBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferReadBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: sourceHandle, Offset: sourceOffset, Size: size,
-	}, {
+	})
+	r.queueBarrier(preSource, vk.PipelineStageTransferBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: destinationHandle, Offset: destinationOffset, Size: size,
-	}}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
-		vk.PipelineStageTransferBit,
-		pre,
-	)
+	})
+	r.flushBarriers(state)
 	state.ops.copyBuffer(state.deviceFns, r.command, sourceHandle, destinationHandle, []vk.BufferCopy{{
 		SrcOffset: sourceOffset,
 		DstOffset: destinationOffset,
 		Size:      size,
 	}})
-	post := vk.BufferMemoryBarrier{
+	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: destinationHandle, Offset: destinationOffset, Size: size,
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit,
-		[]vk.BufferMemoryBarrier{post},
-	)
+	})
 	return nil
 }
 
@@ -723,14 +719,18 @@ func (r *Recorder) Barrier(buffers ...*Buffer) error {
 	if len(buffers) == 0 {
 		return nil
 	}
-	barriers := make([]vk.BufferMemoryBarrier, len(buffers))
+	// The barriers join the pending run, which a rejected buffer rolls back so
+	// that nothing of a failed call is recorded.
+	start := len(r.pendingBarriers)
 	for index, buffer := range buffers {
 		if buffer == nil || buffer.device != r.device {
+			r.pendingBarriers = r.pendingBarriers[:start]
 			return fmt.Errorf("vulki: barrier buffer %d belongs to another device", index)
 		}
 		buffer.mu.Lock()
 		if buffer.closed || buffer.buffer == 0 {
 			buffer.mu.Unlock()
+			r.pendingBarriers = r.pendingBarriers[:start]
 			return fmt.Errorf("vulki: barrier buffer %d is closed", index)
 		}
 		handle := buffer.buffer
@@ -738,24 +738,16 @@ func (r *Recorder) Barrier(buffers ...*Buffer) error {
 		buffer.mu.Unlock()
 		// The barrier orders accesses recorded elsewhere but does not itself
 		// read or write the buffer, so it does not change hazard classification.
-		barriers[index] = vk.BufferMemoryBarrier{
+		r.pendingBarriers = append(r.pendingBarriers, vk.BufferMemoryBarrier{
 			SType:               vk.StructureTypeBufferMemoryBarrier,
 			SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 			DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 			Buffer: handle, Size: vk.WholeSize,
-		}
+		})
 	}
-	state, err := r.device.beginOperation()
-	if err != nil {
-		return err
-	}
-	defer r.device.endOperation()
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
-		vk.PipelineStageComputeShaderBit, vk.PipelineStageComputeShaderBit,
-		barriers,
-	)
+	r.pendingSource |= vk.PipelineStageComputeShaderBit
+	r.pendingDestination |= vk.PipelineStageComputeShaderBit
 	return nil
 }
 
@@ -788,6 +780,7 @@ func (r *Recorder) Dispatch(kernel *Kernel, bindings *BindingSet, groups Workgro
 	defer r.device.endOperation()
 	r.retainBindingSet(bindings)
 	r.resources.merge(bindings.resources)
+	r.flushBarriers(state)
 	state.kernelOps.bindPipeline(state.deviceFns, r.command, vk.PipelineBindPointCompute, kernel.pipeline)
 	state.kernelOps.bindDescriptorSets(
 		state.deviceFns, r.command, vk.PipelineBindPointCompute,
@@ -854,19 +847,18 @@ func (r *Recorder) DispatchIndirect(kernel *Kernel, bindings *BindingSet, argume
 
 	r.retainBindingSet(bindings)
 	r.resources.merge(bindings.resources)
-	barrier := vk.BufferMemoryBarrier{
-		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
-		DstAccessMask:       vk.AccessIndirectCommandReadBit,
-		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-		Buffer: handle, Offset: offset, Size: DispatchIndirectCommandSize,
-	}
-	state.ops.bufferBarriers(
-		state.deviceFns, r.command,
+	r.queueBarrier(
 		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
 		vk.PipelineStageDrawIndirectBit,
-		[]vk.BufferMemoryBarrier{barrier},
+		vk.BufferMemoryBarrier{
+			SType:               vk.StructureTypeBufferMemoryBarrier,
+			SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+			DstAccessMask:       vk.AccessIndirectCommandReadBit,
+			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
+			Buffer: handle, Offset: offset, Size: DispatchIndirectCommandSize,
+		},
 	)
+	r.flushBarriers(state)
 	state.kernelOps.bindPipeline(state.deviceFns, r.command, vk.PipelineBindPointCompute, kernel.pipeline)
 	state.kernelOps.bindDescriptorSets(
 		state.deviceFns, r.command, vk.PipelineBindPointCompute,

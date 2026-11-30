@@ -68,6 +68,7 @@ func (r *Recorder) Seal() (*Recording, error) {
 		return nil, err
 	}
 	defer r.device.endOperation()
+	r.flushBarriers(state)
 	if err := state.ops.endCommandBuffer(state.deviceFns, r.command); err != nil {
 		releaseErr := r.finish(state, recorderClosed, recorderRecycleCommands, recorderRecycleTransfers)
 		return nil, errors.Join(fmt.Errorf("vulki: end recorder command buffer: %w", err), releaseErr)
