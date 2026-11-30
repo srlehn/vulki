@@ -290,3 +290,55 @@ func spirvVersionWord(t *testing.T, module []byte) uint32 {
 	}
 	return binary.LittleEndian.Uint32(module[4:8])
 }
+
+const overrideWorkgroupWGSL = `
+override S: u32 = 8u;
+
+@group(0) @binding(0) var<storage, read_write> values: array<u32>;
+
+@compute @workgroup_size(S)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    values[id.x] = S;
+}
+`
+
+// An override compiles with its declared default, here as the workgroup size,
+// because vulki supplies no pipeline value for it.
+func TestCompileAppliesOverrideDefaults(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	module, err := Compile(overrideWorkgroupWGSL)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	size, ok := spirvLocalSize(t, module)
+	if !ok {
+		t.Fatal("module declares no LocalSize execution mode")
+	}
+	if size != [3]uint32{8, 1, 1} {
+		t.Fatalf("LocalSize = %v, want the override default [8 1 1]", size)
+	}
+}
+
+// spirvLocalSize returns the operands of the module's LocalSize execution
+// mode, walking the instruction stream after the five-word header.
+func spirvLocalSize(t *testing.T, module []byte) ([3]uint32, bool) {
+	t.Helper()
+	const (
+		opExecutionMode = 16
+		localSizeMode   = 17
+	)
+	word := func(index int) uint32 { return binary.LittleEndian.Uint32(module[4*index:]) }
+	for index := 5; 4*index+4 <= len(module); {
+		instruction := word(index)
+		count, opcode := int(instruction>>16), instruction&0xffff
+		if count == 0 || 4*(index+count) > len(module) {
+			t.Fatalf("malformed SPIR-V instruction at word %d", index)
+		}
+		if opcode == opExecutionMode && count >= 6 && word(index+2) == localSizeMode {
+			return [3]uint32{word(index + 3), word(index + 4), word(index + 5)}, true
+		}
+		index += count
+	}
+	return [3]uint32{}, false
+}

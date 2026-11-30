@@ -205,20 +205,20 @@ its workgroup into a known number of subgroups. It takes a power of two within
 `ErrRequiredSubgroupSizeUnsupported` on a device that cannot pin one, which
 `Limits.RequiredSubgroupSizeSupported` predicts.
 
-Pipeline-overridable WGSL constants are not currently supported, and vulki
-has no API to supply override values. Naga 0.18 accepted `override`
-declarations and resolved their values in its intermediate representation,
-but its SPIR-V backend did not preserve those resolved constants or an
-overridden workgroup size; this has not been re-evaluated against the vendored
-Naga 0.22.7. Constants that must vary between kernels therefore need to be
-baked into separate WGSL sources.
+WGSL `override` declarations compile with their declared default values,
+including an override that sets the workgroup size. vulki has no API to supply
+a different value when a kernel is created, so constants that must vary
+between kernels still need separate WGSL sources.
 
 Kernels that use subgroup builtins or operations must start with the
 `enable subgroups;` directive, which Naga 0.22 enforces as WGSL requires.
 `shader.Compile` keeps its earlier code generation policy across the Naga
-update: no inserted bounds checks or loop counters. Validation admits subgroup
-operations and rejects every other optional WGSL feature, such as 16- and
-64-bit scalar types, because vulki enables no Vulkan device feature for them.
+update: no inserted bounds checks or loop counters. Kernels must therefore
+keep every array and buffer access in bounds themselves; vulki does not enable
+Vulkan's robust buffer access, so an out-of-bounds access is undefined
+behavior. Validation admits subgroup operations and rejects every other
+optional WGSL feature, such as 16- and 64-bit scalar types, because vulki
+enables no Vulkan device feature for them.
 
 Use `BufferUniform` for a fixed-size `var<uniform>` parameter block. Uniform
 bindings are read-only, and the bound buffer must not exceed
