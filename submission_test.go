@@ -2079,3 +2079,83 @@ func TestConcurrentBlockingUploadsKeepTheStagingOfTheFirst(t *testing.T) {
 	}
 	fixture.requireNoNativeLeaks(t)
 }
+
+func TestSubmitRejectsWithoutWaitingForALaterRecordingLock(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	buffer, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	inflight, _, _ := newSlotRecording(t, device, buffer)
+	later, laterRecorder, _ := newSlotRecording(t, device, buffer)
+	submission, err := inflight.Submit()
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	// The in-flight recording is first in device-child order. Its rejection
+	// must not wait for the later recording's mutex, which the test holds.
+	laterRecorder.mu.Lock()
+	_, fusedErr := submitAsync(device, inflight, later)
+	err = receiveError(t, fusedErr, "the rejected fused submit")
+	laterRecorder.mu.Unlock()
+	if err == nil {
+		t.Fatal("fused submit of an in-flight recording succeeded")
+	}
+	if err := submission.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
+
+func TestCloseCompletesAgainstAWaitingUploadAndAClaimedSubmit(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	buffer, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	first, _, _ := newSlotRecording(t, device, buffer)
+	second, _, _ := newSlotRecording(t, device, buffer)
+	if _, err := first.Submit(); err != nil {
+		t.Fatalf("first Submit: %v", err)
+	}
+	// An upload and a submit of the second recording both wait for the first,
+	// which nobody observes except the Close of the first below.
+	uploaded := make(chan error, 1)
+	go func() { uploaded <- buffer.UploadAt(0, make([]byte, 8)) }()
+	waitForPendingSubmissions(t, device, 1)
+	_, secondErr := submitAsync(device, second)
+	waitForPendingSubmissions(t, device, 2)
+	secondClosed := make(chan error, 1)
+	go func() { secondClosed <- second.Close() }()
+	_, fusedErr := submitAsync(device, first, second)
+	firstClosed := make(chan error, 1)
+	go func() { firstClosed <- first.Close() }()
+
+	if err := receiveError(t, firstClosed, "Close of the in-flight recording"); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := receiveError(t, secondClosed, "Close of the claimed recording"); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if err := receiveError(t, secondErr, "the cancelled submit"); !errors.Is(err, errSubmissionCanceled) {
+		t.Fatalf("cancelled submit error = %v, want the cancellation", err)
+	}
+	if err := receiveError(t, fusedErr, "the fused submit"); err == nil {
+		t.Fatal("fused submit of closing recordings succeeded")
+	}
+	if err := receiveError(t, uploaded, "the waiting upload"); err != nil {
+		t.Fatalf("UploadAt: %v", err)
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("Buffer.Close: %v", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}

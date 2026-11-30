@@ -445,22 +445,25 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 	return submission, nil
 }
 
-// claimRecordings validates every recording under its mutex, taking locked in
-// device-child order, and marks the whole batch as claimed by the returned
-// reservation, which holds a snapshot of the batch's buffer accesses. All the
-// mutexes are released again before it returns. A recording that is not
-// submittable, including one claimed by a concurrent submit, rejects the whole
-// batch without claiming any of it.
+// claimRecordings takes the mutexes of locked in device-child order and
+// validates each recording as soon as its mutex is held, so a rejected batch
+// never waits for a later recording's mutex while holding an earlier one,
+// such as that of a recording whose completion someone must still observe.
+// Only once every recording is valid is the whole batch marked as claimed by
+// the returned reservation, which holds a snapshot of the batch's buffer
+// accesses. All the mutexes are released again before it returns. A
+// recording that is not submittable, including one claimed by a concurrent
+// submit, rejects the whole batch without claiming any of it.
 func claimRecordings(recorders, locked []*Recorder) (*submissionReservation, error) {
-	for _, recorder := range locked {
-		recorder.mu.Lock()
-	}
+	held := 0
 	defer func() {
-		for _, recorder := range locked {
+		for _, recorder := range locked[:held] {
 			recorder.mu.Unlock()
 		}
 	}()
-	for _, recorder := range recorders {
+	for _, recorder := range locked {
+		recorder.mu.Lock()
+		held++
 		if err := recorder.requireSubmittable(); err != nil {
 			return nil, err
 		}
