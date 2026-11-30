@@ -172,7 +172,9 @@ func (s *UploadSlot) Write(data []byte) error {
 // recording. It returns an error for a one-shot recording that was already
 // submitted, while an earlier submission of a reusable recording has not had
 // its completion observed, and while an upload slot has never been written. A
-// failed Submit leaves the recording sealed and submittable.
+// Submit that fails before the queue accepts the batch leaves the recording
+// sealed and submittable; after device loss the recording instead counts as
+// submitted with unknown completion, as described on Device.Submit.
 func (rec *Recording) Submit() (*Submission, error) {
 	if rec == nil || rec.recorder == nil {
 		return nil, fmt.Errorf("vulki: recording is closed")
@@ -244,6 +246,12 @@ func (rec *Recording) Close() error {
 // requireSubmittable checks a recording before submission. The caller holds
 // r.mu.
 func (r *Recorder) requireSubmittable() error {
+	// Unknown completion is reported first: after device loss a one-shot
+	// recording also counts as submitted, and the caller needs to learn that
+	// the device is unavailable rather than that the recording was used.
+	if r.state == recorderUnknown {
+		return errRecordingUnknown()
+	}
 	if !r.reusable && r.submitted {
 		return fmt.Errorf("vulki: a one-shot recording can be submitted only once")
 	}

@@ -300,10 +300,14 @@ type Submission struct {
 // submittable: a one-shot recording not yet submitted, or a reusable recording
 // whose previous submission has had its completion observed, with every
 // upload slot written. On success every recording has this submission in
-// flight and the returned Submission owns completion tracking. On error every
-// recording stays sealed and can be submitted again or closed; a recording
-// whose queue submission failed discards its command buffer on release
-// instead of returning it to the device pool.
+// flight and the returned Submission owns completion tracking. On an error
+// before the queue accepts the batch, every recording stays sealed and can be
+// submitted again or closed; a recording whose queue submission failed
+// discards its command buffer on release instead of returning it to the
+// device pool. If the queue reports device loss, the error matches
+// ErrDeviceLost and the batch counts as submitted with unknown completion:
+// its recordings refuse further submits with an error matching
+// ErrDeviceUnavailable and keep their resources until the Device is closed.
 //
 // Submit claims its recordings before it waits for a conflicting submission
 // to complete, and it holds no recording lock while it waits. A concurrent

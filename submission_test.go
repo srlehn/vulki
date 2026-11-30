@@ -1937,3 +1937,25 @@ func TestCloseReleasesGrantedReservationOfAClaimedSubmit(t *testing.T) {
 	}
 	fixture.requireNoNativeLeaks(t)
 }
+
+func TestOneShotRetryAfterDeviceLossReportsTheDevice(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	recorder, err := device.NewRecorder()
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	recording := sealForTest(t, recorder)
+	fixture.submitErr = &vk.Error{Op: "vkQueueSubmit", Result: vk.ErrorDeviceLost}
+	if _, err := recording.Submit(); !errors.Is(err, ErrDeviceLost) {
+		t.Fatalf("Submit error = %v, want ErrDeviceLost", err)
+	}
+	fixture.submitErr = nil
+	if _, err := recording.Submit(); !errors.Is(err, ErrDeviceUnavailable) {
+		t.Fatalf("retry error = %v, want ErrDeviceUnavailable rather than a one-shot refusal", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
