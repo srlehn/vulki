@@ -3,6 +3,7 @@ package registration
 import (
 	"testing"
 
+	"github.com/srlehn/vulki/registration/internal/shaders"
 	"github.com/srlehn/vulki/vk"
 )
 
@@ -41,7 +42,7 @@ func TestFftshift(t *testing.T) {
 	}
 	defer paramsBuf.Close()
 
-	pipe := compilePipeline(t, ctx, fftshiftWGSL, []testBufferBinding{
+	pipe := compilePipeline(t, ctx, shaders.FFTShift, []testBufferBinding{
 		bb(0, buf.Buf),
 		bb(1, paramsBuf),
 	})

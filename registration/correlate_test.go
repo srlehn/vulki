@@ -13,6 +13,7 @@ import (
 
 	"github.com/srlehn/vulki"
 	"github.com/srlehn/vulki/internal/testutils"
+	"github.com/srlehn/vulki/registration/internal/shaders"
 	"github.com/srlehn/vulki/vk"
 )
 
@@ -83,10 +84,10 @@ func TestFFT_RoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bitrevPipe := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{
+	bitrevPipe := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{
 		bb(0, dataBuf.Buf), bb(1, paramsBuf),
 	})
-	butterflyPipe := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{
+	butterflyPipe := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{
 		bb(0, dataBuf.Buf), bb(1, paramsBuf),
 	})
 
@@ -160,10 +161,10 @@ func TestFFT_KnownSpectrum(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bitrevPipe := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{
+	bitrevPipe := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{
 		bb(0, dataBuf.Buf), bb(1, paramsBuf),
 	})
-	butterflyPipe := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{
+	butterflyPipe := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{
 		bb(0, dataBuf.Buf), bb(1, paramsBuf),
 	})
 
@@ -230,7 +231,7 @@ func TestMagnitude(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pipe := compilePipeline(t, ctx, magnitudeWGSL, []testBufferBinding{
+	pipe := compilePipeline(t, ctx, shaders.Magnitude, []testBufferBinding{
 		bb(0, complexBuf.Buf), bb(1, magBuf.Buf), bb(2, paramsBuf),
 	})
 
@@ -299,7 +300,7 @@ func TestHighpass(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pipe := compilePipeline(t, ctx, highpassWGSL, []testBufferBinding{
+	pipe := compilePipeline(t, ctx, shaders.Highpass, []testBufferBinding{
 		bb(0, dataBuf.Buf), bb(1, paramsBuf),
 	})
 
@@ -385,7 +386,7 @@ func TestCrosspower_IdenticalSignals(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pipe := compilePipeline(t, ctx, crosspowerWGSL, []testBufferBinding{
+	pipe := compilePipeline(t, ctx, shaders.CrossPower, []testBufferBinding{
 		bb(0, aBuf.Buf), bb(1, bBuf.Buf), bb(2, outBuf.Buf), bb(3, paramsBuf),
 	})
 
@@ -449,13 +450,13 @@ func TestPeakFind_KnownLocation(t *testing.T) {
 	if err := params.Upload(encodePeakFindParams(w, h, 1, 0, 0)); err != nil {
 		t.Fatal(err)
 	}
-	pipe := compilePipeline(t, ctx, peakFindWGSL, []testBufferBinding{
+	pipe := compilePipeline(t, ctx, shaders.PeakFind, []testBufferBinding{
 		bb(0, input.Buf), bb(1, scratch.Buf), bb(2, params),
 	})
-	reducePipe := compilePipeline(t, ctx, peakReduceWGSL, []testBufferBinding{
+	reducePipe := compilePipeline(t, ctx, shaders.PeakReduce, []testBufferBinding{
 		bb(0, scratch.Buf), bb(1, result.Buf),
 	})
-	finalizePipe := compilePipeline(t, ctx, peakFinalizeWGSL, []testBufferBinding{
+	finalizePipe := compilePipeline(t, ctx, shaders.PeakFinalize, []testBufferBinding{
 		bb(0, input.Buf), bb(1, result.Buf), bb(2, params),
 	})
 
@@ -534,13 +535,13 @@ func TestCrosspower_IFFT_PeaksAtOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bitrevA := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{bb(0, aBuf.Buf), bb(1, paramsBuf)})
-	butterflyA := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{bb(0, aBuf.Buf), bb(1, paramsBuf)})
-	bitrevB := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{bb(0, bBuf.Buf), bb(1, paramsBuf)})
-	butterflyB := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{bb(0, bBuf.Buf), bb(1, paramsBuf)})
-	bitrevOut := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{bb(0, outBuf.Buf), bb(1, paramsBuf)})
-	butterflyOut := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{bb(0, outBuf.Buf), bb(1, paramsBuf)})
-	cpPipe := compilePipeline(t, ctx, crosspowerWGSL, []testBufferBinding{
+	bitrevA := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{bb(0, aBuf.Buf), bb(1, paramsBuf)})
+	butterflyA := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{bb(0, aBuf.Buf), bb(1, paramsBuf)})
+	bitrevB := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{bb(0, bBuf.Buf), bb(1, paramsBuf)})
+	butterflyB := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{bb(0, bBuf.Buf), bb(1, paramsBuf)})
+	bitrevOut := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{bb(0, outBuf.Buf), bb(1, paramsBuf)})
+	butterflyOut := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{bb(0, outBuf.Buf), bb(1, paramsBuf)})
+	cpPipe := compilePipeline(t, ctx, shaders.CrossPower, []testBufferBinding{
 		bb(0, aBuf.Buf), bb(1, bBuf.Buf), bb(2, outBuf.Buf), bb(3, paramsBuf),
 	})
 
@@ -643,14 +644,14 @@ func TestPhaseCorrelation_KnownTranslation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bitrevA := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{bb(0, aBuf.Buf), bb(1, paramsBuf)})
-	butterflyA := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{bb(0, aBuf.Buf), bb(1, paramsBuf)})
-	bitrevB := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{bb(0, bBuf.Buf), bb(1, paramsBuf)})
-	butterflyB := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{bb(0, bBuf.Buf), bb(1, paramsBuf)})
-	bitrevOut := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{bb(0, outBuf.Buf), bb(1, paramsBuf)})
-	butterflyOut := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{bb(0, outBuf.Buf), bb(1, paramsBuf)})
+	bitrevA := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{bb(0, aBuf.Buf), bb(1, paramsBuf)})
+	butterflyA := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{bb(0, aBuf.Buf), bb(1, paramsBuf)})
+	bitrevB := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{bb(0, bBuf.Buf), bb(1, paramsBuf)})
+	butterflyB := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{bb(0, bBuf.Buf), bb(1, paramsBuf)})
+	bitrevOut := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{bb(0, outBuf.Buf), bb(1, paramsBuf)})
+	butterflyOut := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{bb(0, outBuf.Buf), bb(1, paramsBuf)})
 	// B*conj(A) so IFFT peaks at +shift.
-	cpPipe := compilePipeline(t, ctx, crosspowerWGSL, []testBufferBinding{
+	cpPipe := compilePipeline(t, ctx, shaders.CrossPower, []testBufferBinding{
 		bb(0, bBuf.Buf), bb(1, aBuf.Buf), bb(2, outBuf.Buf), bb(3, paramsBuf),
 	})
 
@@ -724,7 +725,7 @@ func TestLogPolar_SamplesFromDC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pipe := compilePipeline(t, ctx, logpolarWGSL, []testBufferBinding{
+	pipe := compilePipeline(t, ctx, shaders.LogPolar, []testBufferBinding{
 		bb(0, srcBuf.Buf), bb(1, dstBuf.Buf), bb(2, paramsBuf),
 	})
 
@@ -1010,8 +1011,8 @@ func TestFFT_MatchesCPUReference(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bitrev := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{bb(0, dataBuf.Buf), bb(1, paramsBuf)})
-	butterfly := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{bb(0, dataBuf.Buf), bb(1, paramsBuf)})
+	bitrev := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{bb(0, dataBuf.Buf), bb(1, paramsBuf)})
+	butterfly := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{bb(0, dataBuf.Buf), bb(1, paramsBuf)})
 
 	rec, err := ctx.NewCommandRecorder()
 	if err != nil {
@@ -1084,12 +1085,12 @@ func TestPipeline_DumpIntermediates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bitrev := compilePipeline(t, ctx, fftBitrevWGSL, []testBufferBinding{bb(0, complexBuf.Buf), bb(1, paramsBuf)})
-	butterfly := compilePipeline(t, ctx, fftButterflyWGSL, []testBufferBinding{bb(0, complexBuf.Buf), bb(1, paramsBuf)})
-	magPipe := compilePipeline(t, ctx, magnitudeWGSL, []testBufferBinding{
+	bitrev := compilePipeline(t, ctx, shaders.FFTBitrev, []testBufferBinding{bb(0, complexBuf.Buf), bb(1, paramsBuf)})
+	butterfly := compilePipeline(t, ctx, shaders.FFTButterfly, []testBufferBinding{bb(0, complexBuf.Buf), bb(1, paramsBuf)})
+	magPipe := compilePipeline(t, ctx, shaders.Magnitude, []testBufferBinding{
 		bb(0, complexBuf.Buf), bb(1, magBuf.Buf), bb(2, paramsBuf),
 	})
-	logPolPipe := compilePipeline(t, ctx, logpolarWGSL, []testBufferBinding{
+	logPolPipe := compilePipeline(t, ctx, shaders.LogPolar, []testBufferBinding{
 		bb(0, magBuf.Buf), bb(1, logPolBuf.Buf), bb(2, paramsBuf),
 	})
 

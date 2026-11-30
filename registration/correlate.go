@@ -1,7 +1,6 @@
 package registration
 
 import (
-	_ "embed"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,43 +10,8 @@ import (
 	"reflect"
 
 	"github.com/srlehn/vulki"
+	"github.com/srlehn/vulki/registration/internal/shaders"
 )
-
-//go:embed shaders/grayscale_pad.wgsl
-var grayscalePadWGSL string
-
-//go:embed shaders/bilinear_warp_gray.wgsl
-var bilinearWarpGrayWGSL string
-
-//go:embed shaders/peak_find.wgsl
-var peakFindWGSL string
-
-//go:embed shaders/peak_reduce.wgsl
-var peakReduceWGSL string
-
-//go:embed shaders/peak_finalize.wgsl
-var peakFinalizeWGSL string
-
-//go:embed shaders/fft_bitrev.wgsl
-var fftBitrevWGSL string
-
-//go:embed shaders/fft_butterfly.wgsl
-var fftButterflyWGSL string
-
-//go:embed shaders/magnitude.wgsl
-var magnitudeWGSL string
-
-//go:embed shaders/highpass.wgsl
-var highpassWGSL string
-
-//go:embed shaders/logpolar.wgsl
-var logpolarWGSL string
-
-//go:embed shaders/fftshift.wgsl
-var fftshiftWGSL string
-
-//go:embed shaders/crosspower.wgsl
-var crosspowerWGSL string
 
 // Result describes the transform that maps image A to image B. Apply Scale and
 // the counterclockwise Angle around the image center, then apply Tx and Ty.
@@ -262,19 +226,19 @@ func (c *Correlator) createPipelines() error {
 	paramBuf := c.params
 
 	// GrayscalePad: binding 0=rgba, 1=complex, 2=params
-	c.pipeGrayPadA, err = mk("grayscale_pad", grayscalePadWGSL,
+	c.pipeGrayPadA, err = mk("grayscale_pad", shaders.GrayscalePad,
 		readBinding(0, c.rgbaA), readWriteBinding(1, c.complexA), readBinding(2, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeGrayPadB, err = mk("grayscale_pad", grayscalePadWGSL,
+	c.pipeGrayPadB, err = mk("grayscale_pad", shaders.GrayscalePad,
 		readBinding(0, c.rgbaB), readWriteBinding(1, c.complexB), readBinding(2, paramBuf))
 	if err != nil {
 		return err
 	}
 
 	// BilinearWarpGray: binding 0=rgba, 1=complex, 2=params, 3=result
-	c.pipeWarpA, err = mk("bilinear_warp_gray", bilinearWarpGrayWGSL,
+	c.pipeWarpA, err = mk("bilinear_warp_gray", shaders.BilinearWarpGray,
 		readBinding(0, c.rgbaA), readWriteBinding(1, c.complexA),
 		readBinding(2, paramBuf), readBinding(3, c.result))
 	if err != nil {
@@ -282,102 +246,102 @@ func (c *Correlator) createPipelines() error {
 	}
 
 	// FFT bitrev + butterfly for complexA, complexB.
-	c.pipeBitrevA, err = mk("fft_bitrev", fftBitrevWGSL,
+	c.pipeBitrevA, err = mk("fft_bitrev", shaders.FFTBitrev,
 		readWriteBinding(0, c.complexA), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeButterflyA, err = mk("fft_butterfly", fftButterflyWGSL,
+	c.pipeButterflyA, err = mk("fft_butterfly", shaders.FFTButterfly,
 		readWriteBinding(0, c.complexA), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeBitrevB, err = mk("fft_bitrev", fftBitrevWGSL,
+	c.pipeBitrevB, err = mk("fft_bitrev", shaders.FFTBitrev,
 		readWriteBinding(0, c.complexB), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeButterflyB, err = mk("fft_butterfly", fftButterflyWGSL,
+	c.pipeButterflyB, err = mk("fft_butterfly", shaders.FFTButterfly,
 		readWriteBinding(0, c.complexB), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
 
 	// Magnitude: binding 0=complex(read), 1=mag(write), 2=params
-	c.pipeMagA, err = mk("magnitude", magnitudeWGSL,
+	c.pipeMagA, err = mk("magnitude", shaders.Magnitude,
 		readBinding(0, c.complexA), readWriteBinding(1, c.magA), readBinding(2, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeMagB, err = mk("magnitude", magnitudeWGSL,
+	c.pipeMagB, err = mk("magnitude", shaders.Magnitude,
 		readBinding(0, c.complexB), readWriteBinding(1, c.magB), readBinding(2, paramBuf))
 	if err != nil {
 		return err
 	}
 
 	// Fftshift: binding 0=mag(rw), 1=params
-	c.pipeFftshiftA, err = mk("fftshift", fftshiftWGSL,
+	c.pipeFftshiftA, err = mk("fftshift", shaders.FFTShift,
 		readWriteBinding(0, c.magA), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeFftshiftB, err = mk("fftshift", fftshiftWGSL,
+	c.pipeFftshiftB, err = mk("fftshift", shaders.FFTShift,
 		readWriteBinding(0, c.magB), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
 
 	// Highpass: binding 0=mag(rw), 1=params
-	c.pipeHighpassA, err = mk("highpass", highpassWGSL,
+	c.pipeHighpassA, err = mk("highpass", shaders.Highpass,
 		readWriteBinding(0, c.magA), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeHighpassB, err = mk("highpass", highpassWGSL,
+	c.pipeHighpassB, err = mk("highpass", shaders.Highpass,
 		readWriteBinding(0, c.magB), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
 
 	// Logpolar: binding 0=mag(read), 1=logpol(write), 2=params
-	c.pipeLogPolA, err = mk("logpolar", logpolarWGSL,
+	c.pipeLogPolA, err = mk("logpolar", shaders.LogPolar,
 		readBinding(0, c.magA), readWriteBinding(1, c.logPolA), readBinding(2, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeLogPolB, err = mk("logpolar", logpolarWGSL,
+	c.pipeLogPolB, err = mk("logpolar", shaders.LogPolar,
 		readBinding(0, c.magB), readWriteBinding(1, c.logPolB), readBinding(2, paramBuf))
 	if err != nil {
 		return err
 	}
 
 	// FFT bitrev + butterfly for logPolA, logPolB, crossPow.
-	c.pipeBitrevLPA, err = mk("fft_bitrev", fftBitrevWGSL,
+	c.pipeBitrevLPA, err = mk("fft_bitrev", shaders.FFTBitrev,
 		readWriteBinding(0, c.logPolA), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeButterflyLPA, err = mk("fft_butterfly", fftButterflyWGSL,
+	c.pipeButterflyLPA, err = mk("fft_butterfly", shaders.FFTButterfly,
 		readWriteBinding(0, c.logPolA), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeBitrevLPB, err = mk("fft_bitrev", fftBitrevWGSL,
+	c.pipeBitrevLPB, err = mk("fft_bitrev", shaders.FFTBitrev,
 		readWriteBinding(0, c.logPolB), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeButterflyLPB, err = mk("fft_butterfly", fftButterflyWGSL,
+	c.pipeButterflyLPB, err = mk("fft_butterfly", shaders.FFTButterfly,
 		readWriteBinding(0, c.logPolB), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeBitrevCP, err = mk("fft_bitrev", fftBitrevWGSL,
+	c.pipeBitrevCP, err = mk("fft_bitrev", shaders.FFTBitrev,
 		readWriteBinding(0, c.crossPow), readBinding(1, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeButterflyCP, err = mk("fft_butterfly", fftButterflyWGSL,
+	c.pipeButterflyCP, err = mk("fft_butterfly", shaders.FFTButterfly,
 		readWriteBinding(0, c.crossPow), readBinding(1, paramBuf))
 	if err != nil {
 		return err
@@ -385,13 +349,13 @@ func (c *Correlator) createPipelines() error {
 
 	// Crosspower: binding 0=a(read), 1=b(read), 2=out(write), 3=params.
 	// We compute A*conj(B) following scikit-image convention.
-	c.pipeCrosspowerLP, err = mk("crosspower", crosspowerWGSL,
+	c.pipeCrosspowerLP, err = mk("crosspower", shaders.CrossPower,
 		readBinding(0, c.logPolA), readBinding(1, c.logPolB),
 		readWriteBinding(2, c.crossPow), readBinding(3, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipeCrosspowerTrans, err = mk("crosspower", crosspowerWGSL,
+	c.pipeCrosspowerTrans, err = mk("crosspower", shaders.CrossPower,
 		readBinding(0, c.complexA), readBinding(1, c.complexB),
 		readWriteBinding(2, c.crossPow), readBinding(3, paramBuf))
 	if err != nil {
@@ -399,17 +363,17 @@ func (c *Correlator) createPipelines() error {
 	}
 
 	// Peak scan: binding 0=input(complex), 1=per-workgroup scratch, 2=params.
-	c.pipePeakFind, err = mk("peak_find", peakFindWGSL,
+	c.pipePeakFind, err = mk("peak_find", shaders.PeakFind,
 		readBinding(0, c.crossPow), readWriteBinding(1, c.peakScratch), readBinding(2, paramBuf))
 	if err != nil {
 		return err
 	}
-	c.pipePeakReduce, err = mk("peak_reduce", peakReduceWGSL,
+	c.pipePeakReduce, err = mk("peak_reduce", shaders.PeakReduce,
 		readBinding(0, c.peakScratch), readWriteBinding(1, c.result))
 	if err != nil {
 		return err
 	}
-	c.pipePeakFinal, err = mk("peak_finalize", peakFinalizeWGSL,
+	c.pipePeakFinal, err = mk("peak_finalize", shaders.PeakFinalize,
 		readBinding(0, c.crossPow), readWriteBinding(1, c.result), readBinding(2, paramBuf))
 	if err != nil {
 		return err
