@@ -2132,6 +2132,10 @@ func TestCloseCompletesAgainstAWaitingUploadAndAClaimedSubmit(t *testing.T) {
 	waitForPendingSubmissions(t, device, 2)
 	secondClosed := make(chan error, 1)
 	go func() { secondClosed <- second.Close() }()
+	// The second submit can only be cancelled while the first is unobserved,
+	// so wait for the cancellation to take it off the waiting list before
+	// anything can observe the first; only the upload is left waiting.
+	waitForPendingSubmissions(t, device, 1)
 	_, fusedErr := submitAsync(device, first, second)
 	firstClosed := make(chan error, 1)
 	go func() { firstClosed <- first.Close() }()
