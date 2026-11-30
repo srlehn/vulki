@@ -84,6 +84,13 @@ type Recorder struct {
 	// region of a command to the driver without a per-call allocation.
 	setScratch  [1]vk.DescriptorSet
 	copyScratch [1]vk.BufferCopy
+	// The compute pipeline and descriptor set last bound in this command
+	// buffer. Bind state persists across every later command in it.
+	pipelineBound bool
+	boundPipeline vk.Pipeline
+	setBound      bool
+	boundLayout   vk.PipelineLayout
+	boundSet      vk.DescriptorSet
 }
 
 type recorderTransfer struct {
@@ -792,14 +799,24 @@ func (r *Recorder) Dispatch(kernel *Kernel, bindings *BindingSet, groups Workgro
 }
 
 // bindDispatch binds the kernel pipeline and binding set for the next
-// dispatch. The caller holds bindings.mu and has flushed pending barriers.
+// dispatch, skipping either bind when it is already current in this command
+// buffer. Barriers and transfer commands leave compute bind state alone. Each
+// kernel owns its pipeline layout, so the set is rebound whenever the layout
+// changes and never relied on across layouts. The caller holds bindings.mu and
+// has flushed pending barriers.
 func (r *Recorder) bindDispatch(state *deviceState, kernel *Kernel, bindings *BindingSet) {
-	state.kernelOps.bindPipeline(state.deviceFns, r.command, vk.PipelineBindPointCompute, kernel.pipeline)
-	r.setScratch[0] = bindings.set
-	state.kernelOps.bindDescriptorSets(
-		state.deviceFns, r.command, vk.PipelineBindPointCompute,
-		kernel.pipelineLayout, 0, r.setScratch[:],
-	)
+	if !r.pipelineBound || r.boundPipeline != kernel.pipeline {
+		state.kernelOps.bindPipeline(state.deviceFns, r.command, vk.PipelineBindPointCompute, kernel.pipeline)
+		r.pipelineBound, r.boundPipeline = true, kernel.pipeline
+	}
+	if !r.setBound || r.boundLayout != kernel.pipelineLayout || r.boundSet != bindings.set {
+		r.setScratch[0] = bindings.set
+		state.kernelOps.bindDescriptorSets(
+			state.deviceFns, r.command, vk.PipelineBindPointCompute,
+			kernel.pipelineLayout, 0, r.setScratch[:],
+		)
+		r.setBound, r.boundLayout, r.boundSet = true, kernel.pipelineLayout, bindings.set
+	}
 }
 
 // DispatchIndirectCommandSize is the byte size of the dispatch arguments read

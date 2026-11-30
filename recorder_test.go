@@ -1952,3 +1952,102 @@ func TestRecorderCoalescesConsecutiveBarriers(t *testing.T) {
 		t.Fatalf("bindings Close: %v", err)
 	}
 }
+
+func TestRecorderSkipsRedundantBinds(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	configureFakeTransferOps(device, make([]byte, 64))
+	device.state.ops.fillBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, uint64, uint32) error {
+		return nil
+	}
+	var pipelines []vk.Pipeline
+	type setBind struct {
+		layout vk.PipelineLayout
+		set    vk.DescriptorSet
+	}
+	var sets []setBind
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	nextSet := vk.DescriptorSet(60)
+	operations.allocateDescriptorSets = func(*vk.DeviceFuncs, vk.Device, *vk.DescriptorSetAllocateInfo) ([]vk.DescriptorSet, error) {
+		nextSet++
+		return []vk.DescriptorSet{nextSet}, nil
+	}
+	operations.bindPipeline = func(_ *vk.DeviceFuncs, _ vk.CommandBuffer, _ vk.PipelineBindPoint, pipeline vk.Pipeline) {
+		pipelines = append(pipelines, pipeline)
+	}
+	operations.bindDescriptorSets = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, _ vk.PipelineBindPoint, layout vk.PipelineLayout, _ uint32,
+		bound []vk.DescriptorSet,
+	) {
+		sets = append(sets, setBind{layout: layout, set: bound[0]})
+	}
+	operations.dispatch = func(*vk.DeviceFuncs, vk.CommandBuffer, uint32, uint32, uint32) {}
+	operations.dispatchIndirect = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64) error { return nil }
+	device.state.kernelOps = operations
+	buffer, err := device.NewBuffer(64)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	layouts := map[uint32]BufferAccess{0: BufferReadWrite}
+	first := &Kernel{device: device, descriptorLayout: 2, layouts: layouts, pipeline: 11, pipelineLayout: 21}
+	second := &Kernel{device: device, descriptorLayout: 2, layouts: layouts, pipeline: 12, pipelineLayout: 22}
+	newBindings := func(kernel *Kernel) *BindingSet {
+		bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+		if err != nil {
+			t.Fatalf("NewBindings: %v", err)
+		}
+		return bindings
+	}
+	firstA, firstB, secondA := newBindings(first), newBindings(first), newBindings(second)
+	recorder := &Recorder{device: device, state: recorderRecording}
+	groups := Workgroups{X: 1, Y: 1, Z: 1}
+
+	steps := []func() error{
+		func() error { return recorder.Dispatch(first, firstA, groups) },
+		func() error { return recorder.Dispatch(first, firstA, groups) },
+		// Transfers and barriers between dispatches leave the binds current.
+		func() error { return recorder.Fill(buffer, 0, 16, 0) },
+		func() error { return recorder.Barrier(buffer) },
+		func() error { return recorder.Dispatch(first, firstA, groups) },
+		func() error { return recorder.Dispatch(first, firstB, groups) },
+		func() error { return recorder.DispatchIndirect(first, firstB, buffer, 0) },
+		func() error { return recorder.Dispatch(second, secondA, groups) },
+		func() error { return recorder.Dispatch(first, firstA, groups) },
+	}
+	for index, step := range steps {
+		if err := step(); err != nil {
+			t.Fatalf("step %d: %v", index, err)
+		}
+	}
+	if want := []vk.Pipeline{11, 12, 11}; !reflect.DeepEqual(pipelines, want) {
+		t.Fatalf("pipeline binds = %v, want %v", pipelines, want)
+	}
+	wantSets := []setBind{
+		{layout: 21, set: firstA.set},
+		{layout: 21, set: firstB.set},
+		{layout: 22, set: secondA.set},
+		{layout: 21, set: firstA.set},
+	}
+	if !reflect.DeepEqual(sets, wantSets) {
+		t.Fatalf("descriptor set binds = %v, want %v", sets, wantSets)
+	}
+
+	// A new command buffer starts without bind state.
+	other := &Recorder{device: device, state: recorderRecording}
+	if err := other.Dispatch(first, firstA, groups); err != nil {
+		t.Fatalf("Dispatch in another recorder: %v", err)
+	}
+	if len(pipelines) != 4 || len(sets) != 5 {
+		t.Fatalf("binds in a fresh recorder: pipelines=%d sets=%d, want 4 and 5", len(pipelines), len(sets))
+	}
+	for _, recorder := range []*Recorder{recorder, other} {
+		if err := recorder.Close(); err != nil {
+			t.Fatalf("Recorder.Close: %v", err)
+		}
+	}
+	for _, bindings := range []*BindingSet{firstA, firstB, secondA} {
+		if err := bindings.Close(); err != nil {
+			t.Fatalf("bindings Close: %v", err)
+		}
+	}
+}
