@@ -16,9 +16,10 @@ import (
 // valid for the call, and runtime.KeepAlive pins the referenced memory until
 // the driver returns.
 
-// Each closure passes 64-bit handles and VkDeviceSize values as uintptr, which
-// needs a 64-bit platform; purego supports only those.
-var _ [unsafe.Sizeof(uintptr(0)) - 8]struct{}
+// The closures pass 64-bit handles and VkDeviceSize values as uintptr, which is
+// exact only on 64-bit targets. Open refuses every other target before any
+// device function is loaded, so the package still builds there and callers can
+// select a fallback at run time.
 
 func bindCmdBindPipeline(addr uintptr) func(CommandBuffer, PipelineBindPoint, Pipeline) {
 	return func(cb CommandBuffer, bindPoint PipelineBindPoint, pipeline Pipeline) {
