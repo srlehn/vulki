@@ -10,60 +10,9 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/srlehn/vulki/internal/testshaders"
 	"github.com/srlehn/vulki/vk"
 )
-
-const inPlaceDoubleWGSL = `
-struct Values {
-    data: array<f32, 64>,
-}
-
-@group(0) @binding(0) var<storage, read_write> values: Values;
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < 64u {
-        values.data[id.x] = values.data[id.x] * 2.0;
-    }
-}
-`
-
-const indirectArgumentsWGSL = `
-struct Control {
-    data: array<u32, 4>,
-}
-
-struct DispatchArguments {
-    x: u32,
-    y: u32,
-    z: u32,
-}
-
-@group(0) @binding(0) var<storage, read> control: Control;
-@group(0) @binding(1) var<storage, read_write> arguments: DispatchArguments;
-
-@compute @workgroup_size(1)
-fn main() {
-    arguments.x = (control.data[0] + 63u) / 64u;
-    arguments.y = 1u;
-    arguments.z = 1u;
-}
-`
-
-const indirectDoubleWGSL = `
-struct Values {
-    data: array<f32, 128>,
-}
-
-@group(0) @binding(0) var<storage, read_write> values: Values;
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < 128u {
-        values.data[id.x] = values.data[id.x] * 2.0;
-    }
-}
-`
 
 func TestRecorderBatchesUpdateAndDispatchesDirectVulkan(t *testing.T) {
 	device, err := Open()
@@ -77,7 +26,7 @@ func TestRecorderBatchesUpdateAndDispatchesDirectVulkan(t *testing.T) {
 	}
 	defer buffer.Close()
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL:     inPlaceDoubleWGSL,
+		WGSL:     testshaders.InPlaceDouble,
 		Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
 	})
 	if err != nil {
@@ -191,7 +140,7 @@ func TestRecorderUploadRegionsFeedDispatchDirectVulkan(t *testing.T) {
 	}
 	defer buffer.Close()
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL:     inPlaceDoubleWGSL,
+		WGSL:     testshaders.InPlaceDouble,
 		Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
 	})
 	if err != nil {
@@ -330,7 +279,7 @@ func TestRecorderDispatchIndirectDirectVulkan(t *testing.T) {
 	defer values.Close()
 
 	writer, err := device.NewKernel(KernelOptions{
-		WGSL: indirectArgumentsWGSL,
+		WGSL: testshaders.IndirectArguments,
 		Bindings: []BindingLayout{
 			{Binding: 0, Access: BufferReadOnly},
 			{Binding: 1, Access: BufferReadWrite},
@@ -341,7 +290,7 @@ func TestRecorderDispatchIndirectDirectVulkan(t *testing.T) {
 	}
 	defer writer.Close()
 	consumer, err := device.NewKernel(KernelOptions{
-		WGSL:     indirectDoubleWGSL,
+		WGSL:     testshaders.IndirectDouble,
 		Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
 	})
 	if err != nil {

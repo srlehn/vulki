@@ -8,15 +8,12 @@ import (
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/srlehn/vulki/internal/testshaders"
 )
 
-const testWGSL = `
-@compute @workgroup_size(1)
-fn main() {}
-`
-
 func TestCompileDefaultsToSPIRV13(t *testing.T) {
-	module, err := Compile(testWGSL)
+	module, err := Compile(testshaders.EmptyCompute)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
@@ -26,7 +23,7 @@ func TestCompileDefaultsToSPIRV13(t *testing.T) {
 }
 
 func TestCompileOptions(t *testing.T) {
-	module, err := Compile(testWGSL, WithSPIRVVersion(SPIRV1_0), WithDebugInfo)
+	module, err := Compile(testshaders.EmptyCompute, WithSPIRVVersion(SPIRV1_0), WithDebugInfo)
 	if err != nil {
 		t.Fatalf("Compile with options: %v", err)
 	}
@@ -51,55 +48,16 @@ func TestCompileBooleanOptions(t *testing.T) {
 	}
 }
 
-// subgroupWGSL uses the subgroup features consumer kernels rely on: the size
-// and invocation builtins, a ballot, an arithmetic reduction, and a barrier.
-const subgroupWGSL = `
-enable subgroups;
-
-@group(0) @binding(0) var<storage, read_write> values: array<u32>;
-
-@compute @workgroup_size(64)
-fn main(
-    @builtin(global_invocation_id) id: vec3<u32>,
-    @builtin(subgroup_size) size: u32,
-    @builtin(subgroup_invocation_id) lane: u32,
-) {
-    let ballot = subgroupBallot(values[id.x] != 0u);
-    subgroupBarrier();
-    values[id.x] = subgroupAdd(values[id.x]) + ballot.x + size + lane;
-}
-`
-
-const float64WGSL = `
-@group(0) @binding(0) var<storage, read_write> values: array<f64>;
-
-@compute @workgroup_size(1)
-fn main() {
-    values[0] = values[0] * 2.0lf;
-}
-`
-
-const int16WGSL = `
-enable wgpu_int16;
-
-@group(0) @binding(0) var<storage, read_write> values: array<i16>;
-
-@compute @workgroup_size(1)
-fn main() {
-    values[0] = values[0] + i16(1);
-}
-`
-
 // Compile admits subgroup operations and rejects every optional feature that
 // needs a Vulkan device feature vulki does not enable, such as 64-bit floats
 // or 16-bit storage, instead of producing a module no pipeline can use.
 func TestCompileKeepsItsValidationPolicy(t *testing.T) {
 	t.Cleanup(resetModuleCache)
 	resetModuleCache()
-	if _, err := Compile(subgroupWGSL); err != nil {
+	if _, err := Compile(testshaders.SubgroupOperations); err != nil {
 		t.Fatalf("Compile of subgroup operations: %v", err)
 	}
-	for name, source := range map[string]string{"f64 storage": float64WGSL, "i16 storage": int16WGSL} {
+	for name, source := range map[string]string{"f64 storage": testshaders.Float64Storage, "i16 storage": testshaders.Int16Storage} {
 		_, err := Compile(source)
 		var compileErr *CompileError
 		if !errors.As(err, &compileErr) || compileErr.Stage != CompileStageCompiler {
@@ -109,7 +67,7 @@ func TestCompileKeepsItsValidationPolicy(t *testing.T) {
 }
 
 func TestCompileRejectsInvalidOption(t *testing.T) {
-	_, err := Compile(testWGSL, WithSPIRVVersion(SPIRVVersion(99)))
+	_, err := Compile(testshaders.EmptyCompute, WithSPIRVVersion(SPIRVVersion(99)))
 	var compileErr *CompileError
 	if !errors.As(err, &compileErr) {
 		t.Fatalf("Compile error = %v, want *CompileError", err)
@@ -120,7 +78,7 @@ func TestCompileRejectsInvalidOption(t *testing.T) {
 }
 
 func TestCompileRejectsNilOption(t *testing.T) {
-	_, err := Compile(testWGSL, nil)
+	_, err := Compile(testshaders.EmptyCompute, nil)
 	var compileErr *CompileError
 	if !errors.As(err, &compileErr) {
 		t.Fatalf("Compile error = %v, want *CompileError", err)
@@ -171,13 +129,13 @@ func TestCompileReturnsCachedModuleWithoutRecompiling(t *testing.T) {
 func TestCompileIsolatesCachedBytes(t *testing.T) {
 	t.Cleanup(resetModuleCache)
 	resetModuleCache()
-	first, err := Compile(testWGSL)
+	first, err := Compile(testshaders.EmptyCompute)
 	if err != nil {
 		t.Fatalf("first Compile: %v", err)
 	}
 	pristine := slices.Clone(first)
 	first[0]++
-	second, err := Compile(testWGSL)
+	second, err := Compile(testshaders.EmptyCompute)
 	if err != nil {
 		t.Fatalf("second Compile: %v", err)
 	}
@@ -189,11 +147,11 @@ func TestCompileIsolatesCachedBytes(t *testing.T) {
 func TestCompileCachesPerResolvedOptions(t *testing.T) {
 	t.Cleanup(resetModuleCache)
 	resetModuleCache()
-	defaultModule, err := Compile(testWGSL)
+	defaultModule, err := Compile(testshaders.EmptyCompute)
 	if err != nil {
 		t.Fatalf("Compile with defaults: %v", err)
 	}
-	oldModule, err := Compile(testWGSL, WithSPIRVVersion(SPIRV1_0))
+	oldModule, err := Compile(testshaders.EmptyCompute, WithSPIRVVersion(SPIRV1_0))
 	if err != nil {
 		t.Fatalf("Compile with SPIR-V 1.0: %v", err)
 	}
@@ -244,7 +202,7 @@ func TestModuleCacheStaysBounded(t *testing.T) {
 func TestCompileConcurrentSharedSource(t *testing.T) {
 	t.Cleanup(resetModuleCache)
 	resetModuleCache()
-	reference, err := Compile(testWGSL)
+	reference, err := Compile(testshaders.EmptyCompute)
 	if err != nil {
 		t.Fatalf("reference Compile: %v", err)
 	}
@@ -254,7 +212,7 @@ func TestCompileConcurrentSharedSource(t *testing.T) {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			module, err := Compile(testWGSL)
+			module, err := Compile(testshaders.EmptyCompute)
 			if err != nil {
 				failures <- err
 				return
@@ -291,23 +249,12 @@ func spirvVersionWord(t *testing.T, module []byte) uint32 {
 	return binary.LittleEndian.Uint32(module[4:8])
 }
 
-const overrideWorkgroupWGSL = `
-override S: u32 = 8u;
-
-@group(0) @binding(0) var<storage, read_write> values: array<u32>;
-
-@compute @workgroup_size(S)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    values[id.x] = S;
-}
-`
-
 // An override compiles with its declared default, here as the workgroup size,
 // because vulki supplies no pipeline value for it.
 func TestCompileAppliesOverrideDefaults(t *testing.T) {
 	t.Cleanup(resetModuleCache)
 	resetModuleCache()
-	module, err := Compile(overrideWorkgroupWGSL)
+	module, err := Compile(testshaders.OverrideWorkgroup)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}

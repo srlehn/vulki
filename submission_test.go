@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/srlehn/vulki/internal/testshaders"
 	"github.com/srlehn/vulki/vk"
 )
 
@@ -213,7 +214,7 @@ func TestRecorderConcurrentSharedReadDirectVulkan(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = secondOutput.Close() })
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL: doubleKernelWGSL,
+		WGSL: testshaders.DoubleKernel,
 		Bindings: []BindingLayout{
 			{Binding: 0, Access: BufferReadOnly},
 			{Binding: 1, Access: BufferReadWrite},

@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/srlehn/vulki/internal/testshaders"
 	"github.com/srlehn/vulki/vk"
 )
 
@@ -52,8 +53,8 @@ func BenchmarkRecorderCalls(b *testing.B) {
 		})
 		return kernel, bindings
 	}
-	direct, directBindings := newKernel(inPlaceDoubleWGSL, values)
-	indirect, indirectBindings := newKernel(indirectDoubleWGSL, indirectValues)
+	direct, directBindings := newKernel(testshaders.InPlaceDouble, values)
+	indirect, indirectBindings := newKernel(testshaders.IndirectDouble, indirectValues)
 
 	const rounds = 100
 	const callsPerRound = 7

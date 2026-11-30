@@ -1,0 +1,83 @@
+// Package testshaders holds the WGSL sources that vulki's tests and examples
+// compile, one file per shader, so editors can highlight and check them.
+package testshaders
+
+import _ "embed"
+
+// DoubleKernel writes binding 0 doubled into binding 1, both 64 f32 values,
+// in one workgroup of 64 invocations.
+//
+//go:embed double_kernel.wgsl
+var DoubleKernel string
+
+// DoubleU32 doubles the u32 at each global invocation of a runtime-sized
+// array at binding 0, one invocation per workgroup.
+//
+//go:embed double_u32.wgsl
+var DoubleU32 string
+
+// EmptyCompute is a compute entry point without bindings or statements.
+//
+//go:embed empty_compute.wgsl
+var EmptyCompute string
+
+// Float64Storage doubles an f64 in a storage buffer, which needs a device
+// feature vulki does not enable.
+//
+//go:embed float64_storage.wgsl
+var Float64Storage string
+
+// FullSubgroupLane stores subgroup index times 1000 plus lane for each of 64
+// local invocations at binding 0.
+//
+//go:embed full_subgroup_lane.wgsl
+var FullSubgroupLane string
+
+// InPlaceDouble doubles 64 f32 values at binding 0 in one workgroup of 64
+// invocations.
+//
+//go:embed in_place_double.wgsl
+var InPlaceDouble string
+
+// IndirectArguments writes dispatch arguments to binding 1 that cover the
+// element count in the first u32 of binding 0 with workgroups of 64.
+//
+//go:embed indirect_arguments.wgsl
+var IndirectArguments string
+
+// IndirectDouble doubles up to 128 f32 values at binding 0 with workgroups of
+// 64 invocations.
+//
+//go:embed indirect_double.wgsl
+var IndirectDouble string
+
+// Int16Storage increments an i16 in a storage buffer, which needs device
+// features vulki does not enable.
+//
+//go:embed int16_storage.wgsl
+var Int16Storage string
+
+// OverrideWorkgroup sizes its workgroup with an override whose default is 8
+// and stores that value at each global invocation of binding 0.
+//
+//go:embed override_workgroup.wgsl
+var OverrideWorkgroup string
+
+// SubgroupOperations uses the subgroup features consumer kernels rely on: the
+// size and invocation builtins, a ballot, an arithmetic reduction, and a
+// barrier.
+//
+//go:embed subgroup_operations.wgsl
+var SubgroupOperations string
+
+// SubgroupSizeReport stores the subgroup size for each of 64 local
+// invocations at binding 0.
+//
+//go:embed subgroup_size_report.wgsl
+var SubgroupSizeReport string
+
+// UniformParameter stores local index times factor plus bias from the
+// uniform block at binding 0 into four u32 values at binding 1.
+//
+//go:embed uniform_parameter.wgsl
+var UniformParameter string

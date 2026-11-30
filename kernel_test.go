@@ -9,44 +9,9 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/srlehn/vulki/internal/testshaders"
 	"github.com/srlehn/vulki/vk"
 )
-
-const doubleKernelWGSL = `
-struct Values {
-    data: array<f32, 64>,
-}
-
-@group(0) @binding(0) var<storage, read> input: Values;
-@group(0) @binding(1) var<storage, read_write> output: Values;
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < 64u {
-        output.data[id.x] = input.data[id.x] * 2.0;
-    }
-}
-`
-
-const uniformParameterWGSL = `
-struct Parameters {
-    factor: u32,
-    bias: u32,
-    padding: vec2<u32>,
-}
-
-struct Values {
-    data: array<u32, 4>,
-}
-
-@group(0) @binding(0) var<uniform> parameters: Parameters;
-@group(0) @binding(1) var<storage, read_write> values: Values;
-
-@compute @workgroup_size(4)
-fn main(@builtin(local_invocation_index) local: u32) {
-    values.data[local] = local * parameters.factor + parameters.bias;
-}
-`
 
 func TestKernelReusesTwoBindingSetsDirectVulkan(t *testing.T) {
 	device, err := Open()
@@ -56,7 +21,7 @@ func TestKernelReusesTwoBindingSetsDirectVulkan(t *testing.T) {
 	defer device.Close()
 
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL: doubleKernelWGSL,
+		WGSL: testshaders.DoubleKernel,
 		Bindings: []BindingLayout{
 			{Binding: 0, Access: BufferReadOnly},
 			{Binding: 1, Access: BufferReadWrite},
@@ -133,7 +98,7 @@ func TestKernelUniformBindingDirectVulkan(t *testing.T) {
 	defer device.Close()
 
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL: uniformParameterWGSL,
+		WGSL: testshaders.UniformParameter,
 		Bindings: []BindingLayout{
 			{Binding: 0, Access: BufferUniform},
 			{Binding: 1, Access: BufferReadWrite},
@@ -180,25 +145,6 @@ func TestKernelUniformBindingDirectVulkan(t *testing.T) {
 	}
 }
 
-const fullSubgroupLaneWGSL = `
-enable subgroups;
-
-struct Values {
-    data: array<u32, 64>,
-}
-
-@group(0) @binding(0) var<storage, read_write> values: Values;
-
-@compute @workgroup_size(64)
-fn main(
-    @builtin(local_invocation_index) local: u32,
-    @builtin(subgroup_size) size: u32,
-    @builtin(subgroup_invocation_id) lane: u32,
-) {
-    values.data[local] = (local / size) * 1000u + lane;
-}
-`
-
 func TestKernelFullSubgroupsDirectVulkan(t *testing.T) {
 	device, err := Open()
 	if err != nil {
@@ -213,7 +159,7 @@ func TestKernelFullSubgroupsDirectVulkan(t *testing.T) {
 			limits.SubgroupSize, invocations)
 	}
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL:                 fullSubgroupLaneWGSL,
+		WGSL:                 testshaders.FullSubgroupLane,
 		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
 		RequireFullSubgroups: true,
 	})
@@ -264,24 +210,6 @@ func TestKernelFullSubgroupsDirectVulkan(t *testing.T) {
 	}
 }
 
-const subgroupSizeReportWGSL = `
-enable subgroups;
-
-struct Values {
-    data: array<u32, 64>,
-}
-
-@group(0) @binding(0) var<storage, read_write> values: Values;
-
-@compute @workgroup_size(64)
-fn main(
-    @builtin(local_invocation_index) local: u32,
-    @builtin(subgroup_size) size: u32,
-) {
-    values.data[local] = size;
-}
-`
-
 func TestKernelRequiredSubgroupSizeDirectVulkan(t *testing.T) {
 	device, err := Open()
 	if err != nil {
@@ -298,7 +226,7 @@ func TestKernelRequiredSubgroupSizeDirectVulkan(t *testing.T) {
 		t.Skipf("subgroup size %d does not divide the %d-invocation workgroup", size, invocations)
 	}
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL:                 subgroupSizeReportWGSL,
+		WGSL:                 testshaders.SubgroupSizeReport,
 		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
 		RequiredSubgroupSize: size,
 	})
@@ -360,7 +288,7 @@ func TestNewKernelValidatesRequiredSubgroupSize(t *testing.T) {
 	device.info.Limits.MinSubgroupSize = 8
 	device.info.Limits.MaxSubgroupSize = 32
 	options := KernelOptions{
-		WGSL:                 doubleKernelWGSL,
+		WGSL:                 testshaders.DoubleKernel,
 		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadOnly}},
 		RequiredSubgroupSize: 16,
 	}
@@ -478,7 +406,7 @@ func TestNewKernelCleansPartialResources(t *testing.T) {
 			var cleanup []string
 			device.state.kernelOps = fakeKernelOperations(test.failure, &cleanup)
 			kernel, err := device.NewKernel(KernelOptions{
-				WGSL:     doubleKernelWGSL,
+				WGSL:     testshaders.DoubleKernel,
 				Bindings: []BindingLayout{{Binding: 0, Access: BufferReadOnly}},
 			})
 			if err == nil {
@@ -512,7 +440,7 @@ func TestNewKernelRequiresFullSubgroupSupport(t *testing.T) {
 	}
 	device.state.kernelOps = operations
 	options := KernelOptions{
-		WGSL:                 doubleKernelWGSL,
+		WGSL:                 testshaders.DoubleKernel,
 		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadOnly}},
 		RequireFullSubgroups: true,
 	}
@@ -663,7 +591,7 @@ func TestUniformBindingsUseUniformDescriptorsAndReadHazards(t *testing.T) {
 	device.state.kernelOps = operations
 
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL: uniformParameterWGSL,
+		WGSL: testshaders.UniformParameter,
 		Bindings: []BindingLayout{
 			{Binding: 0, Access: BufferUniform},
 			{Binding: 1, Access: BufferReadWrite},

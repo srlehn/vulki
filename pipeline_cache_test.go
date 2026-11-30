@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/srlehn/vulki/internal/testshaders"
 	"github.com/srlehn/vulki/vk"
 )
 
@@ -467,7 +468,7 @@ func TestNewKernelUsesPipelineCacheAndIgnoresPersistenceFailure(t *testing.T) {
 	}
 
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL:     doubleKernelWGSL,
+		WGSL:     testshaders.DoubleKernel,
 		Bindings: []BindingLayout{{Binding: 0, Access: BufferReadOnly}},
 	})
 	if err != nil {
@@ -537,7 +538,7 @@ func TestConcurrentNewKernelDoesNotSerializePipelineCreation(t *testing.T) {
 	for range 2 {
 		go func() {
 			kernel, err := device.NewKernel(KernelOptions{
-				WGSL:     doubleKernelWGSL,
+				WGSL:     testshaders.DoubleKernel,
 				Bindings: []BindingLayout{{Binding: 0, Access: BufferReadOnly}},
 			})
 			results <- struct {
@@ -587,7 +588,7 @@ func TestPipelineCachePersistsAndRecoversDirectVulkan(t *testing.T) {
 			t.Fatalf("loaded cache = %t, want %t", device.state.pipelineCache.hasLast, wantLoaded)
 		}
 		kernel, err := device.NewKernel(KernelOptions{
-			WGSL:     doubleKernelWGSL,
+			WGSL:     testshaders.DoubleKernel,
 			Bindings: []BindingLayout{{Binding: 0, Access: BufferReadOnly}},
 		})
 		if err != nil {

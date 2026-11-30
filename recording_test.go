@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/srlehn/vulki/internal/testshaders"
 	"github.com/srlehn/vulki/vk"
 )
 
@@ -1080,7 +1081,7 @@ func openRecordingTestDevice(t *testing.T) *Device {
 func newInPlaceDoubleKernel(t *testing.T, device *Device, buffer *Buffer) (*Kernel, *BindingSet) {
 	t.Helper()
 	kernel, err := device.NewKernel(KernelOptions{
-		WGSL:     inPlaceDoubleWGSL,
+		WGSL:     testshaders.InPlaceDouble,
 		Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
 	})
 	if err != nil {
@@ -1179,7 +1180,7 @@ func TestRecordingReplaysDeviceWrittenIndirectCountsDirectVulkan(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = values.Close() })
 	writer, err := device.NewKernel(KernelOptions{
-		WGSL: indirectArgumentsWGSL,
+		WGSL: testshaders.IndirectArguments,
 		Bindings: []BindingLayout{
 			{Binding: 0, Access: BufferReadOnly},
 			{Binding: 1, Access: BufferReadWrite},
@@ -1190,7 +1191,7 @@ func TestRecordingReplaysDeviceWrittenIndirectCountsDirectVulkan(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = writer.Close() })
 	consumer, err := device.NewKernel(KernelOptions{
-		WGSL:     indirectDoubleWGSL,
+		WGSL:     testshaders.IndirectDouble,
 		Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
 	})
 	if err != nil {

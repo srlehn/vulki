@@ -4,16 +4,8 @@ import (
 	"encoding/binary"
 
 	"github.com/srlehn/vulki"
+	"github.com/srlehn/vulki/internal/testshaders"
 )
-
-const doubleWGSL = `
-@group(0) @binding(0) var<storage, read_write> values: array<u32>;
-
-@compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    values[id.x] = values[id.x] * 2u;
-}
-`
 
 func ExampleDevice_DispatchAndWait() {
 	device, err := vulki.Open()
@@ -34,7 +26,7 @@ func ExampleDevice_DispatchAndWait() {
 	}
 
 	kernel, err := device.NewKernel(vulki.KernelOptions{
-		WGSL: doubleWGSL,
+		WGSL: testshaders.DoubleU32,
 		Bindings: []vulki.BindingLayout{
 			{Binding: 0, Access: vulki.BufferReadWrite},
 		},
@@ -64,7 +56,7 @@ func ExampleRecorder() {
 	}
 	defer buffer.Close()
 	kernel, err := device.NewKernel(vulki.KernelOptions{
-		WGSL: doubleWGSL,
+		WGSL: testshaders.DoubleU32,
 		Bindings: []vulki.BindingLayout{
 			{Binding: 0, Access: vulki.BufferReadWrite},
 		},

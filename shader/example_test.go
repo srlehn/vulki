@@ -3,21 +3,17 @@ package shader_test
 import (
 	"errors"
 
+	"github.com/srlehn/vulki/internal/testshaders"
 	"github.com/srlehn/vulki/shader"
 )
 
-const computeWGSL = `
-@compute @workgroup_size(1)
-fn main() {}
-`
-
 func ExampleCompile() {
-	_, _ = shader.Compile(computeWGSL)
+	_, _ = shader.Compile(testshaders.EmptyCompute)
 }
 
 func ExampleCompile_options() {
 	_, _ = shader.Compile(
-		computeWGSL,
+		testshaders.EmptyCompute,
 		shader.WithSPIRVVersion(shader.SPIRV1_0),
 		shader.WithDebugInfo,
 	)
