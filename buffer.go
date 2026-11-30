@@ -12,7 +12,12 @@ import (
 
 // Buffer is a fixed-size storage buffer owned by its creating Device.
 type Buffer struct {
-	mu              sync.Mutex
+	mu sync.Mutex
+	// transferMu serializes blocking transfers, which share the staging, for
+	// their whole duration. It is taken before mu and never by recordings or
+	// Close, so a transfer waiting for a conflicting submission holds no lock
+	// that another call needs.
+	transferMu      sync.Mutex
 	device          *Device
 	childID         uint64
 	size            uint64
@@ -232,38 +237,43 @@ func (b *Buffer) UploadAt(offset uint64, data []byte) error {
 	if b == nil {
 		return fmt.Errorf("vulki: buffer is closed")
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.validateRange(offset, len(data)); err != nil {
-		return err
-	}
+	// The transfer mutex serializes the blocking transfers of this buffer,
+	// which share its staging, for their whole duration. The buffer mutex is
+	// held only to validate and to take or drop the reference that keeps the
+	// buffer open, so recordings and Close never wait for this transfer's
+	// reservation or fence.
+	b.transferMu.Lock()
+	defer b.transferMu.Unlock()
 	if len(data) == 0 {
-		return nil
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.validateRange(offset, len(data))
 	}
-	state, err := b.device.beginOperation()
+	state, staging, handle, err := b.beginTransfer(offset, len(data), TransferUpload)
 	if err != nil {
 		return err
 	}
 	defer b.device.endOperation()
-	// A blocking upload whose completion could not be established leaves its
-	// submission, and so this buffer's staging, in use until device close, and
-	// it marks the device unavailable before returning. Check that before
-	// rewriting the staging rather than at the submit that would follow.
-	if err := b.device.Err(); err != nil {
-		return fmt.Errorf("vulki: upload buffer: %w", err)
+	retained, err := b.upload(state, staging, handle, offset, data)
+	if !retained {
+		b.releaseTransferReference()
 	}
-	staging, err := b.ensureStaging(state, TransferUpload)
-	if err != nil {
-		return err
-	}
+	return err
+}
 
+// upload writes data into the upload staging and copies it to the buffer.
+// It reports whether the buffer reference moved to a submission retained
+// until device cleanup.
+func (b *Buffer) upload(
+	state *deviceState, staging *transferResource, handle vk.Buffer, offset uint64, data []byte,
+) (bool, error) {
 	pointer, err := state.ops.mapMemory(state.deviceFns, state.device, staging.memory, 0, uint64(len(data)))
 	if err != nil {
-		return fmt.Errorf("vulki: map upload staging memory: %w", err)
+		return false, fmt.Errorf("vulki: map upload staging memory: %w", err)
 	}
 	if pointer == nil {
 		state.ops.unmapMemory(state.deviceFns, state.device, staging.memory)
-		return fmt.Errorf("vulki: map upload staging memory returned a nil pointer")
+		return false, fmt.Errorf("vulki: map upload staging memory returned a nil pointer")
 	}
 	copy(unsafe.Slice((*byte)(pointer), len(data)), data)
 	state.ops.unmapMemory(state.deviceFns, state.device, staging.memory)
@@ -273,26 +283,70 @@ func (b *Buffer) UploadAt(offset uint64, data []byte) error {
 		DstAccessMask:       vk.AccessTransferWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored,
 		DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-		Buffer:              b.buffer,
+		Buffer:              handle,
 		Offset:              offset,
 		Size:                uint64(len(data)),
 	}
-	if err := b.device.copyBufferAndWait(
+	retained, err := b.device.copyBufferAndWait(
 		state,
 		b,
 		submissionWrite,
 		staging.buffer,
-		b.buffer,
+		handle,
 		0,
 		offset,
 		uint64(len(data)),
 		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
 		vk.PipelineStageTransferBit,
 		barrier,
-	); err != nil {
-		return fmt.Errorf("vulki: upload buffer: %w", err)
+	)
+	if err != nil {
+		return retained, fmt.Errorf("vulki: upload buffer: %w", err)
 	}
-	return nil
+	return false, nil
+}
+
+// beginTransfer validates a blocking transfer range under the buffer mutex,
+// starts a device operation, leases the staging for direction, and takes the
+// buffer reference that keeps the buffer open until the transfer ends. The
+// caller holds b.transferMu and, on success, must end the device operation and
+// either release the reference or hand it to a retained submission.
+func (b *Buffer) beginTransfer(
+	offset uint64, length int, direction TransferDirection,
+) (*deviceState, *transferResource, vk.Buffer, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.validateRange(offset, length); err != nil {
+		return nil, nil, 0, err
+	}
+	// A blocking transfer whose completion could not be established keeps its
+	// submission, and so this buffer's staging, in use until device close, and
+	// marks the device unavailable before releasing the transfer mutex. The
+	// caller holds that mutex, so this check sees it before the staging is
+	// touched again.
+	if err := b.device.Err(); err != nil {
+		return nil, nil, 0, fmt.Errorf("vulki: %s buffer: %w", direction, err)
+	}
+	state, err := b.device.beginOperation()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	staging, err := b.ensureStaging(state, direction)
+	if err != nil {
+		b.device.endOperation()
+		return nil, nil, 0, err
+	}
+	b.references++
+	return state, staging, b.buffer, nil
+}
+
+// releaseTransferReference drops the reference beginTransfer took.
+func (b *Buffer) releaseTransferReference() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.references > 0 {
+		b.references--
+	}
 }
 
 // Download copies bytes from the beginning of the buffer into destination and
@@ -307,38 +361,36 @@ func (b *Buffer) DownloadAt(offset uint64, destination []byte) error {
 	if b == nil {
 		return fmt.Errorf("vulki: buffer is closed")
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.validateRange(offset, len(destination)); err != nil {
-		return err
-	}
+	// As for UploadAt, the transfer mutex covers the whole transfer and the
+	// buffer mutex only its validation and reference. Both the reference and
+	// the device operation stay alive through the host readback.
+	b.transferMu.Lock()
+	defer b.transferMu.Unlock()
 	if len(destination) == 0 {
-		return nil
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.validateRange(offset, len(destination))
 	}
-	state, err := b.device.beginOperation()
+	state, staging, handle, err := b.beginTransfer(offset, len(destination), TransferDownload)
 	if err != nil {
 		return err
 	}
 	defer b.device.endOperation()
-	staging, err := b.ensureStaging(state, TransferDownload)
-	if err != nil {
-		return err
-	}
 	barrier := vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferReadBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored,
 		DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-		Buffer:              b.buffer,
+		Buffer:              handle,
 		Offset:              offset,
 		Size:                uint64(len(destination)),
 	}
-	if err := b.device.copyBufferAndWait(
+	retained, err := b.device.copyBufferAndWait(
 		state,
 		b,
 		submissionRead,
-		b.buffer,
+		handle,
 		staging.buffer,
 		offset,
 		0,
@@ -346,11 +398,16 @@ func (b *Buffer) DownloadAt(offset uint64, destination []byte) error {
 		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
 		vk.PipelineStageTransferBit,
 		barrier,
-	); err != nil {
+	)
+	if err != nil {
+		if !retained {
+			b.releaseTransferReference()
+		}
 		return fmt.Errorf("vulki: download buffer: %w", err)
 	}
-
-	if err := readTransferMemory(state, staging, 0, destination); err != nil {
+	err = readTransferMemory(state, staging, 0, destination)
+	b.releaseTransferReference()
+	if err != nil {
 		return fmt.Errorf("vulki: read download staging memory: %w", err)
 	}
 	return nil
@@ -472,6 +529,13 @@ func (b *Buffer) closeNative(state *deviceState) {
 	}
 }
 
+// copyBufferAndWait records, submits, and waits for one copy that a blocking
+// transfer of trackedBuffer needs. The caller holds trackedBuffer.transferMu,
+// not trackedBuffer.mu, and has taken one reference on trackedBuffer. When
+// completion cannot be established, after device loss at submission or a
+// failed fence wait, that reference moves to the submission retained until
+// device cleanup and copyBufferAndWait reports true. On every other path the
+// caller still owns the reference and must release it.
 func (d *Device) copyBufferAndWait(
 	state *deviceState,
 	trackedBuffer *Buffer,
@@ -480,10 +544,10 @@ func (d *Device) copyBufferAndWait(
 	sourceOffset, destinationOffset, size uint64,
 	sourceStage, destinationStage vk.PipelineStageFlags,
 	barrier vk.BufferMemoryBarrier,
-) error {
+) (bool, error) {
 	commands, err := d.acquireCommandResource(state)
 	if err != nil {
-		return fmt.Errorf("acquire transfer command resources: %w", err)
+		return false, fmt.Errorf("acquire transfer command resources: %w", err)
 	}
 	command := commands.command
 	begin := vk.CommandBufferBeginInfo{
@@ -492,7 +556,7 @@ func (d *Device) copyBufferAndWait(
 	}
 	if err := state.ops.beginCommandBuffer(state.deviceFns, command, &begin); err != nil {
 		d.discardCommandResource(state, commands)
-		return fmt.Errorf("begin transfer command buffer: %w", err)
+		return false, fmt.Errorf("begin transfer command buffer: %w", err)
 	}
 	state.ops.bufferBarriers(
 		state.deviceFns,
@@ -508,13 +572,13 @@ func (d *Device) copyBufferAndWait(
 	}})
 	if err := state.ops.endCommandBuffer(state.deviceFns, command); err != nil {
 		resetErr := d.recycleCommandResource(state, commands)
-		return errors.Join(err, resetErr)
+		return false, errors.Join(err, resetErr)
 	}
 
 	fence, err := d.acquireFenceResource(state)
 	if err != nil {
 		resetErr := d.recycleCommandResource(state, commands)
-		return errors.Join(err, resetErr)
+		return false, errors.Join(err, resetErr)
 	}
 	submit := vk.SubmitInfo{
 		SType:              vk.StructureTypeSubmitInfo,
@@ -523,25 +587,23 @@ func (d *Device) copyBufferAndWait(
 	}
 
 	submission := &transientSubmission{device: d, commands: commands, fence: fence}
-	submission.retainBufferLocked(trackedBuffer)
 	resources := submissionResources{{buffer: trackedBuffer, access: access}}
 	submission.reservation, err = d.acquireSubmission(resources)
 	if err != nil {
-		submission.releaseBufferLocked(trackedBuffer)
 		d.releaseUnusedFenceResource(state, submission.fence)
 		submission.fence = nil
 		resetErr := d.recycleCommandResource(state, submission.commands)
 		submission.commands = nil
-		return errors.Join(err, resetErr)
+		return false, errors.Join(err, resetErr)
 	}
 	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, submission.fence.fence); err != nil {
 		if errors.Is(err, ErrDeviceLost) {
+			submission.buffer = trackedBuffer
 			d.retainUnknownTransientSubmission(submission, err)
-			return err
+			return true, err
 		}
-		submission.releaseBufferLocked(trackedBuffer)
 		submission.cleanup(state)
-		return err
+		return false, err
 	}
 	if err := state.ops.waitForFences(
 		state.deviceFns,
@@ -551,17 +613,17 @@ func (d *Device) copyBufferAndWait(
 		math.MaxUint64,
 	); err != nil {
 		err = classifyDeviceError(err)
+		submission.buffer = trackedBuffer
 		d.retainUnknownTransientSubmission(submission, err)
-		return err
+		return true, err
 	}
-	submission.releaseBufferLocked(trackedBuffer)
 	d.releaseSubmission(submission.reservation)
 	submission.reservation = nil
 	commandErr := d.recycleCommandResource(state, submission.commands)
 	submission.commands = nil
 	fenceErr := d.recycleFenceResource(state, submission.fence)
 	submission.fence = nil
-	return errors.Join(commandErr, fenceErr)
+	return false, errors.Join(commandErr, fenceErr)
 }
 
 func findMemoryType(properties vk.PhysicalDeviceMemoryProperties, typeBits uint32, required vk.MemoryPropertyFlags) (uint32, error) {

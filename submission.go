@@ -129,10 +129,9 @@ func (d *Device) waitForSubmission(reservation *submissionReservation) error {
 // holding back the submissions behind it. Recording.Close calls it while
 // holding the mutex of a claimed recording, and a claimed batch reaches the
 // queue only after confirming its claim under that mutex, so releasing a
-// granted reservation never uncovers a queued submission. It must happen
-// before Close releases buffer references: a blocking transfer may hold such
-// a buffer's mutex while it waits behind this very reservation. The submitter
-// later finds its claim gone, and its own release is then a no-op.
+// granted reservation never uncovers a queued submission, and submissions and
+// transfers waiting behind it proceed at once. The submitter later finds its
+// claim gone, and its own release is then a no-op.
 func (d *Device) cancelSubmission(reservation *submissionReservation) {
 	if d == nil || reservation == nil {
 		return
@@ -645,21 +644,6 @@ type transientSubmission struct {
 	reservation *submissionReservation
 	buffer      *Buffer
 	bindings    *BindingSet
-}
-
-func (submission *transientSubmission) retainBufferLocked(buffer *Buffer) {
-	buffer.references++
-	submission.buffer = buffer
-}
-
-func (submission *transientSubmission) releaseBufferLocked(buffer *Buffer) {
-	if submission.buffer != buffer {
-		return
-	}
-	if buffer.references > 0 {
-		buffer.references--
-	}
-	submission.buffer = nil
 }
 
 func (submission *transientSubmission) retainBindingsLocked(bindings *BindingSet) {

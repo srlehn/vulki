@@ -1,6 +1,7 @@
 package vulki
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"runtime"
@@ -1953,6 +1954,125 @@ func TestOneShotRetryAfterDeviceLossReportsTheDevice(t *testing.T) {
 	fixture.submitErr = nil
 	if _, err := recording.Submit(); !errors.Is(err, ErrDeviceUnavailable) {
 		t.Fatalf("retry error = %v, want ErrDeviceUnavailable rather than a one-shot refusal", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
+
+func TestBlockingUploadWaitsWithoutHoldingTheBufferMutex(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	device.state.ops.fillBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, uint64, uint32) error {
+		return nil
+	}
+	buffer, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	blocker, _, _ := newSlotRecording(t, device, buffer)
+	blocked, err := blocker.Submit()
+	if err != nil {
+		t.Fatalf("blocker Submit: %v", err)
+	}
+	uploaded := make(chan error, 1)
+	go func() { uploaded <- buffer.UploadAt(0, []byte{1, 2, 3, 4, 5, 6, 7, 8}) }()
+	waitForPendingSubmissions(t, device, 1)
+
+	// Recording a command on the buffer and closing it both take the buffer
+	// mutex, which the waiting upload must not hold.
+	recorder, err := device.NewRecorder()
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	filled := make(chan error, 1)
+	go func() { filled <- recorder.Fill(buffer, 0, 8, 1) }()
+	if err := receiveError(t, filled, "Fill while an upload waits"); err != nil {
+		t.Fatalf("Fill: %v", err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- buffer.Close() }()
+	if err := receiveError(t, closed, "Buffer.Close while an upload waits"); err == nil {
+		t.Fatal("buffer closed while a waiting upload references it")
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("Recorder.Close: %v", err)
+	}
+	if err := blocked.Wait(); err != nil {
+		t.Fatalf("blocker Wait: %v", err)
+	}
+	if err := receiveError(t, uploaded, "the upload"); err != nil {
+		t.Fatalf("UploadAt: %v", err)
+	}
+	if err := blocker.Close(); err != nil {
+		t.Fatalf("blocker Close: %v", err)
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("Buffer.Close after the upload: %v", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
+
+func TestConcurrentBlockingUploadsKeepTheStagingOfTheFirst(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	var maps atomic.Int32
+	mapMemory := device.state.ops.mapMemory
+	device.state.ops.mapMemory = func(
+		functions *vk.DeviceFuncs, handle vk.Device, memory vk.DeviceMemory, offset, size uint64,
+	) (unsafe.Pointer, error) {
+		maps.Add(1)
+		return mapMemory(functions, handle, memory, offset, size)
+	}
+	var waits atomic.Int32
+	firstWaiting := make(chan struct{})
+	release := make(chan struct{})
+	device.state.ops.waitForFences = func(*vk.DeviceFuncs, vk.Device, []vk.Fence, bool, uint64) error {
+		if waits.Add(1) == 1 {
+			close(firstWaiting)
+			<-release
+		}
+		return nil
+	}
+	buffer, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	first := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	second := []byte{9, 10, 11, 12, 13, 14, 15, 16}
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- buffer.UploadAt(0, first) }()
+	<-firstWaiting
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- buffer.UploadAt(0, second) }()
+	// While the first copy's fence is outstanding, the second upload must not
+	// map or rewrite the shared staging.
+	time.Sleep(50 * time.Millisecond)
+	if got := maps.Load(); got != 1 {
+		close(release)
+		t.Fatalf("staging mapped %d times while the first fence is outstanding, want 1", got)
+	}
+	if !bytes.Equal(fixture.mapped, first) {
+		close(release)
+		t.Fatalf("staging = %v while the first fence is outstanding, want %v", fixture.mapped, first)
+	}
+	close(release)
+	if err := receiveError(t, firstDone, "the first upload"); err != nil {
+		t.Fatalf("first UploadAt: %v", err)
+	}
+	if err := receiveError(t, secondDone, "the second upload"); err != nil {
+		t.Fatalf("second UploadAt: %v", err)
+	}
+	if !bytes.Equal(fixture.mapped, second) || maps.Load() != 2 {
+		t.Fatalf("staging after both uploads = %v after %d mappings, want %v after 2",
+			fixture.mapped, maps.Load(), second)
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("Buffer.Close: %v", err)
 	}
 	if err := device.Close(); err != nil {
 		t.Fatalf("Device.Close: %v", err)
