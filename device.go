@@ -28,6 +28,7 @@ type Device struct {
 	activeSubmissions           []*submissionReservation
 	unknownTransientSubmissions []*transientSubmission
 	submissionErr               error
+	submissionClosing           bool
 	idleTransfers               [transferDirectionCount][]*transferResource
 	idleCommandResources        []*commandResource
 	idleFenceResources          []*fenceResource
@@ -521,6 +522,7 @@ func (d *Device) Close() error {
 		return err
 	}
 	d.closing = true
+	d.rejectSubmissionWaiters()
 	for d.active > 0 {
 		d.cond.Wait()
 	}

@@ -71,16 +71,14 @@ func (d *Device) acquireSubmission(resources submissionResources) (*submissionRe
 	if d.submissionCond == nil {
 		d.submissionCond = sync.NewCond(&d.submissionMu)
 	}
-	if d.submissionErr != nil {
-		err := d.submissionUnavailableErrorLocked()
+	if err := d.submissionRefusalLocked(); err != nil {
 		d.submissionMu.Unlock()
 		return nil, err
 	}
 	d.pendingSubmissions = append(d.pendingSubmissions, reservation)
 	for {
-		if d.submissionErr != nil {
+		if err := d.submissionRefusalLocked(); err != nil {
 			d.pendingSubmissions = removeSubmissionReservation(d.pendingSubmissions, reservation)
-			err := d.submissionUnavailableErrorLocked()
 			d.submissionCond.Broadcast()
 			d.submissionMu.Unlock()
 			return nil, err
@@ -94,6 +92,32 @@ func (d *Device) acquireSubmission(resources submissionResources) (*submissionRe
 		}
 		d.submissionCond.Wait()
 	}
+}
+
+// submissionRefusalLocked reports why a new or waiting reservation must not be
+// granted: an earlier completion is unknown, or the device is closing.
+func (d *Device) submissionRefusalLocked() error {
+	if d.submissionErr != nil {
+		return d.submissionUnavailableErrorLocked()
+	}
+	if d.submissionClosing {
+		return fmt.Errorf("vulki: device is closed")
+	}
+	return nil
+}
+
+// rejectSubmissionWaiters makes every new and waiting reservation fail. A
+// submit waiting for a conflicting reservation holds an active operation,
+// and once the device is closing no Wait or Poll can release the conflict, so
+// Device.Close wakes and refuses those submits before it waits for active
+// operations to finish.
+func (d *Device) rejectSubmissionWaiters() {
+	d.submissionMu.Lock()
+	d.submissionClosing = true
+	if d.submissionCond != nil {
+		d.submissionCond.Broadcast()
+	}
+	d.submissionMu.Unlock()
 }
 
 func (d *Device) canActivateSubmissionLocked(candidate *submissionReservation) bool {

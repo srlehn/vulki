@@ -1598,3 +1598,49 @@ func TestDispatchAndWaitDeviceLossRetainsBindings(t *testing.T) {
 		t.Fatalf("destroyed command pools after device close = %d, want 1", destroyedPools)
 	}
 }
+
+func TestDeviceCloseRejectsSubmitWaitingForAConflict(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	buffer, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	newWriter := func() *Recording {
+		t.Helper()
+		recorder, err := device.NewReusableRecorder()
+		if err != nil {
+			t.Fatalf("NewReusableRecorder: %v", err)
+		}
+		slot, err := recorder.UploadSlot(buffer, 0, 8)
+		if err != nil {
+			t.Fatalf("UploadSlot: %v", err)
+		}
+		recording := sealForTest(t, recorder)
+		if err := slot.Write(make([]byte, 8)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		return recording
+	}
+	first, second := newWriter(), newWriter()
+	// The first submission stays in flight: nobody ever calls Wait or Poll.
+	if _, err := first.Submit(); err != nil {
+		t.Fatalf("first Submit: %v", err)
+	}
+	submitted := make(chan error, 1)
+	go func() {
+		_, err := second.Submit()
+		submitted <- err
+	}()
+	waitForPendingSubmissions(t, device, 1)
+
+	closed := make(chan error, 1)
+	go func() { closed <- device.Close() }()
+	if err := receiveError(t, submitted, "the conflicting submit"); err == nil {
+		t.Fatal("conflicting submit succeeded while the device closed")
+	}
+	if err := receiveError(t, closed, "Device.Close"); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
