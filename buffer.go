@@ -245,6 +245,13 @@ func (b *Buffer) UploadAt(offset uint64, data []byte) error {
 		return err
 	}
 	defer b.device.endOperation()
+	// A blocking upload whose completion could not be established leaves its
+	// submission, and so this buffer's staging, in use until device close, and
+	// it marks the device unavailable before returning. Check that before
+	// rewriting the staging rather than at the submit that would follow.
+	if err := b.device.Err(); err != nil {
+		return fmt.Errorf("vulki: upload buffer: %w", err)
+	}
 	staging, err := b.ensureStaging(state, TransferUpload)
 	if err != nil {
 		return err
@@ -528,6 +535,10 @@ func (d *Device) copyBufferAndWait(
 		return errors.Join(err, resetErr)
 	}
 	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, submission.fence.fence); err != nil {
+		if errors.Is(err, ErrDeviceLost) {
+			d.retainUnknownTransientSubmission(submission, err)
+			return err
+		}
 		submission.releaseBufferLocked(trackedBuffer)
 		submission.cleanup(state)
 		return err

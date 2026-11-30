@@ -541,6 +541,10 @@ func (d *Device) DispatchAndWait(kernel *Kernel, bindings *BindingSet, groups Wo
 	}
 	submit := vk.SubmitInfo{SType: vk.StructureTypeSubmitInfo, CommandBufferCount: 1, PCommandBuffers: &command}
 	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, submission.fence.fence); err != nil {
+		if errors.Is(err, ErrDeviceLost) {
+			d.retainUnknownTransientSubmission(submission, err)
+			cleanupSubmission = false
+		}
 		return fmt.Errorf("vulki: submit dispatch: %w", err)
 	}
 	if err := state.ops.waitForFences(

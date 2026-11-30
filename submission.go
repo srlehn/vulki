@@ -165,6 +165,12 @@ func removeSubmissionReservation(
 
 // submitQueue serializes only host access to the shared Vulkan queue. Callers
 // wait on their exclusively owned fences after this method releases queueMu.
+//
+// An error matching ErrDeviceLost counts as a successful submission when
+// Vulkan decides whether command buffers are pending and resources are in
+// use, so callers retain everything the batch references until device close,
+// as for a submission whose completion is unknown. Out-of-memory failures
+// leave that state unaffected, so the batch may be released or retried.
 func (d *Device) submitQueue(
 	state *deviceState,
 	submits []vk.SubmitInfo,
@@ -284,10 +290,23 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 		CommandBufferCount: uint32(len(commands)),
 		PCommandBuffers:    &commands[0],
 	}
-	// A failed vkQueueSubmit leaves the submitted command buffers in their
-	// prior state, so the recordings stay sealed and submittable. Their
-	// command buffers are still never returned to the idle pool.
 	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, fence.fence); err != nil {
+		if errors.Is(err, ErrDeviceLost) {
+			d.retainUnknownTransientSubmission(&transientSubmission{
+				device:      d,
+				fence:       fence,
+				reservation: reservation,
+			}, err)
+			for _, recorder := range recorders {
+				recorder.state = recorderUnknown
+				recorder.submitted = true
+				recorder.inflight = nil
+			}
+			return nil, fmt.Errorf("vulki: submit recordings: %w", err)
+		}
+		// Any other vkQueueSubmit failure leaves the command buffers in their
+		// prior state, so the recordings stay sealed and submittable. Their
+		// command buffers are still never returned to the idle pool.
 		d.releaseSubmission(reservation)
 		d.discardFenceResource(state, fence)
 		for _, recorder := range recorders {

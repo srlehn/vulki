@@ -1400,3 +1400,201 @@ func closeChannelOnce(channel chan struct{}) func() {
 		once.Do(func() { close(channel) })
 	}
 }
+
+func TestQueueSubmitDeviceLossRetainsRecordingsUntilDeviceClose(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	buffer, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	recorder, err := device.NewReusableRecorder()
+	if err != nil {
+		t.Fatalf("NewReusableRecorder: %v", err)
+	}
+	slot, err := recorder.UploadSlot(buffer, 0, 8)
+	if err != nil {
+		t.Fatalf("UploadSlot: %v", err)
+	}
+	if err := recorder.Download(buffer, 0, make([]byte, 8)); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	recording := sealForTest(t, recorder)
+	if err := slot.Write(make([]byte, 8)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	fixture.submitErr = &vk.Error{Op: "vkQueueSubmit", Result: vk.ErrorDeviceLost}
+	if _, err := recording.Submit(); !errors.Is(err, ErrDeviceLost) {
+		t.Fatalf("Submit error = %v, want ErrDeviceLost", err)
+	}
+	fixture.submitErr = nil
+	if recorder.state != recorderUnknown {
+		t.Fatalf("recording state = %d, want unknown: device loss counts as submitted", recorder.state)
+	}
+	if err := device.Err(); !errors.Is(err, ErrDeviceUnavailable) || !errors.Is(err, ErrDeviceLost) {
+		t.Fatalf("Device.Err = %v, want ErrDeviceUnavailable wrapping ErrDeviceLost", err)
+	}
+	if _, err := recording.Submit(); !errors.Is(err, ErrDeviceUnavailable) {
+		t.Fatalf("resubmit error = %v, want ErrDeviceUnavailable", err)
+	}
+	if err := slot.Write(make([]byte, 8)); !errors.Is(err, ErrDeviceUnavailable) {
+		t.Fatalf("slot Write error = %v, want ErrDeviceUnavailable", err)
+	}
+	if err := recording.Close(); !errors.Is(err, ErrDeviceUnavailable) {
+		t.Fatalf("Recording.Close error = %v, want ErrDeviceUnavailable", err)
+	}
+	if err := buffer.Close(); err == nil {
+		t.Fatal("buffer closed while a lost submission may still use it")
+	}
+	if fixture.counts.fenceDestroys != 0 || fixture.counts.poolDestroys != 0 {
+		t.Fatalf("lost submission released fences=%d pools=%d before device close",
+			fixture.counts.fenceDestroys, fixture.counts.poolDestroys)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
+
+func TestQueueSubmitOutOfMemoryKeepsRecordingsSubmittable(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	recorder, err := device.NewReusableRecorder()
+	if err != nil {
+		t.Fatalf("NewReusableRecorder: %v", err)
+	}
+	recording := sealForTest(t, recorder)
+	fixture.submitErr = &vk.Error{Op: "vkQueueSubmit", Result: vk.ErrorOutOfDeviceMemory}
+	if _, err := recording.Submit(); !errors.Is(err, ErrOutOfDeviceMemory) {
+		t.Fatalf("Submit error = %v, want ErrOutOfDeviceMemory", err)
+	}
+	fixture.submitErr = nil
+	if recorder.state != recorderSealed || device.Err() != nil {
+		t.Fatalf("after out of memory: state %d, Device.Err %v, want sealed and available",
+			recorder.state, device.Err())
+	}
+	submission, err := recording.Submit()
+	if err != nil {
+		t.Fatalf("retry Submit: %v", err)
+	}
+	if err := submission.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if err := recording.Close(); err != nil {
+		t.Fatalf("Recording.Close: %v", err)
+	}
+}
+
+func TestBufferUploadNeverRewritesStagingOfAnUnknownSubmission(t *testing.T) {
+	lost := &vk.Error{Op: "vkQueueSubmit", Result: vk.ErrorDeviceLost}
+	waitErr := errors.New("injected upload wait failure")
+	tests := []struct {
+		name      string
+		submitErr error
+		waitErr   error
+		want      error
+	}{
+		{name: "lost submit", submitErr: lost, want: ErrDeviceLost},
+		{name: "failed wait", waitErr: waitErr, want: waitErr},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			device, _, _ := fakeBufferDevice("")
+			maps := 0
+			mapMemory := device.state.ops.mapMemory
+			device.state.ops.mapMemory = func(
+				functions *vk.DeviceFuncs, handle vk.Device, memory vk.DeviceMemory, offset, size uint64,
+			) (unsafe.Pointer, error) {
+				maps++
+				return mapMemory(functions, handle, memory, offset, size)
+			}
+			device.state.ops.bufferBarriers = func(
+				*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineStageFlags, vk.PipelineStageFlags, []vk.BufferMemoryBarrier,
+			) {
+			}
+			device.state.ops.copyBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, vk.Buffer, []vk.BufferCopy) {}
+			device.state.ops.queueSubmit = func(*vk.DeviceFuncs, vk.Queue, []vk.SubmitInfo, vk.Fence) error {
+				return test.submitErr
+			}
+			device.state.ops.waitForFences = func(*vk.DeviceFuncs, vk.Device, []vk.Fence, bool, uint64) error {
+				return test.waitErr
+			}
+			device.state.deviceFns = &vk.DeviceFuncs{}
+			device.state.hooks.deviceWaitIdle = func(*vk.DeviceFuncs, vk.Device) error { return nil }
+			device.state.hooks.destroyDevice = func(*vk.DeviceFuncs, vk.Device) {}
+			buffer, err := device.NewBuffer(16)
+			if err != nil {
+				t.Fatalf("NewBuffer: %v", err)
+			}
+			if err := buffer.UploadAt(0, []byte{1, 2, 3, 4}); !errors.Is(err, test.want) {
+				t.Fatalf("first UploadAt error = %v, want %v", err, test.want)
+			}
+			mapped := maps
+			if err := buffer.UploadAt(0, []byte{5, 6, 7, 8}); !errors.Is(err, ErrDeviceUnavailable) {
+				t.Fatalf("retry UploadAt error = %v, want ErrDeviceUnavailable", err)
+			}
+			if maps != mapped {
+				t.Fatalf("retry mapped the staging %d more times, want none", maps-mapped)
+			}
+			if err := buffer.Close(); err == nil {
+				t.Fatal("buffer closed while its unknown submission may still use it")
+			}
+			if err := device.Close(); err != nil {
+				t.Fatalf("Device.Close: %v", err)
+			}
+		})
+	}
+}
+
+func TestDispatchAndWaitDeviceLossRetainsBindings(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	device.state.ops.bufferBarriers = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineStageFlags, vk.PipelineStageFlags, []vk.BufferMemoryBarrier,
+	) {
+	}
+	device.state.ops.queueSubmit = func(*vk.DeviceFuncs, vk.Queue, []vk.SubmitInfo, vk.Fence) error {
+		return &vk.Error{Op: "vkQueueSubmit", Result: vk.ErrorDeviceLost}
+	}
+	destroyedPools := 0
+	device.state.ops.destroyCommandPool = func(*vk.DeviceFuncs, vk.Device, vk.CommandPool) { destroyedPools++ }
+	device.state.deviceFns = &vk.DeviceFuncs{}
+	device.state.hooks.deviceWaitIdle = func(*vk.DeviceFuncs, vk.Device) error { return nil }
+	device.state.hooks.destroyDevice = func(*vk.DeviceFuncs, vk.Device) {}
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	operations.bindPipeline = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {}
+	operations.bindDescriptorSets = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet,
+	) {
+	}
+	operations.dispatch = func(*vk.DeviceFuncs, vk.CommandBuffer, uint32, uint32, uint32) {}
+	device.state.kernelOps = operations
+	buffer, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	kernel := &Kernel{device: device, descriptorLayout: 2, layouts: map[uint32]BufferAccess{0: BufferReadWrite}}
+	bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); !errors.Is(err, ErrDeviceLost) {
+		t.Fatalf("DispatchAndWait error = %v, want ErrDeviceLost", err)
+	}
+	if err := device.Err(); !errors.Is(err, ErrDeviceUnavailable) {
+		t.Fatalf("Device.Err = %v, want ErrDeviceUnavailable", err)
+	}
+	if err := bindings.Close(); err == nil {
+		t.Fatal("binding set closed while a lost dispatch may still use it")
+	}
+	if destroyedPools != 0 {
+		t.Fatalf("lost dispatch destroyed %d command pools before device close", destroyedPools)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	if destroyedPools != 1 {
+		t.Fatalf("destroyed command pools after device close = %d, want 1", destroyedPools)
+	}
+}
