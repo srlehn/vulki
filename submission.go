@@ -299,19 +299,26 @@ type Submission struct {
 // submittable: a one-shot recording not yet submitted, or a reusable recording
 // whose previous submission has had its completion observed, with every
 // upload slot written. On success every recording has this submission in
-// flight and the returned Submission owns completion tracking. On an error
-// before the queue accepts the batch, every recording stays sealed and can be
-// submitted again or closed; a recording whose queue submission failed
-// discards its command buffer on release instead of returning it to the
-// device pool. If the queue reports device loss, the error matches
-// ErrDeviceLost and the batch counts as submitted with unknown completion:
-// its recordings refuse further submits with an error matching
-// ErrDeviceUnavailable and keep their resources until the Device is closed.
+// flight and the returned Submission owns completion tracking.
 //
 // Submit claims its recordings before it waits for a conflicting submission
 // to complete, and it holds no recording lock while it waits. A concurrent
 // Submit naming a claimed recording fails at once, and closing a claimed
-// recording during the wait cancels this Submit.
+// recording during the wait cancels this Submit. An error leaves the
+// recordings as follows:
+//
+//   - A validation failure, including a recording already claimed by a
+//     concurrent Submit, changes none of them.
+//   - When a recording is closed during the wait, the closed recording stays
+//     closed and the other recordings this call claimed return to sealed.
+//   - Any other failure before the queue accepts the batch returns every
+//     recording this call claimed to sealed, ready to be submitted again or
+//     closed. A recording whose queue submission failed discards its command
+//     buffer on release instead of returning it to the device pool.
+//   - If the queue reports device loss, the error matches ErrDeviceLost and
+//     the batch counts as submitted with unknown completion: its recordings
+//     refuse further submits with an error matching ErrDeviceUnavailable and
+//     keep their resources until the Device is closed.
 func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 	if len(recordings) == 0 {
 		return nil, fmt.Errorf("vulki: submit requires at least one recording")
