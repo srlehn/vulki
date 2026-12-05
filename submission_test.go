@@ -157,6 +157,228 @@ func TestSubmissionSchedulerDoesNotBypassWaitingWriter(t *testing.T) {
 	device.releaseSubmission(reader.reservation)
 }
 
+func TestBatchReservationOfOneRecordingClonesItsList(t *testing.T) {
+	buffers := newSyntheticBuffers(3)
+	recorder := &Recorder{state: recorderSealed, resources: submissionResources{
+		{buffer: buffers[0], access: submissionRead},
+		{buffer: buffers[1], access: submissionWrite},
+		{buffer: buffers[2], access: submissionRead},
+	}}
+	reservation := newBatchReservation([]*Recorder{recorder})
+	if !reflect.DeepEqual(reservation.resources, recorder.resources) {
+		t.Fatalf("reservation = %v, want the recording's list %v", reservation.resources, recorder.resources)
+	}
+	if &reservation.resources[0] == &recorder.resources[0] {
+		t.Fatal("reservation shares the recording's list instead of cloning it")
+	}
+}
+
+func TestBatchReservationMergesSharedBuffers(t *testing.T) {
+	accessCases := []struct {
+		name   string
+		first  submissionAccess
+		second submissionAccess
+		want   submissionAccess
+	}{
+		{name: "read then write", first: submissionRead, second: submissionWrite, want: submissionWrite},
+		{name: "write then read", first: submissionWrite, second: submissionRead, want: submissionWrite},
+		{name: "read and read", first: submissionRead, second: submissionRead, want: submissionRead},
+	}
+	sizeCases := []struct {
+		name    string
+		padding int
+		above   bool
+	}{
+		{name: "below threshold", padding: 3},
+		{name: "above threshold", padding: indexedReservationEntries, above: true},
+	}
+	for _, size := range sizeCases {
+		for _, access := range accessCases {
+			t.Run(size.name+"/"+access.name, func(t *testing.T) {
+				shared := &Buffer{}
+				firstPadding := newSyntheticBuffers(size.padding)
+				secondPadding := newSyntheticBuffers(size.padding)
+				first := &Recorder{state: recorderSealed, resources: append(
+					syntheticResources(firstPadding, submissionRead),
+					submissionResource{buffer: shared, access: access.first},
+				)}
+				second := &Recorder{state: recorderSealed, resources: append(
+					submissionResources{{buffer: shared, access: access.second}},
+					syntheticResources(secondPadding, submissionWrite)...,
+				)}
+				total := len(first.resources) + len(second.resources)
+				if above := total > indexedReservationEntries; above != size.above {
+					t.Fatalf("%d entries in total do not exercise the %s case", total, size.name)
+				}
+				reservation := newBatchReservation([]*Recorder{first, second})
+
+				want := syntheticResources(firstPadding, submissionRead)
+				want = append(want, submissionResource{buffer: shared, access: access.want})
+				want = append(want, syntheticResources(secondPadding, submissionWrite)...)
+				if !reflect.DeepEqual(reservation.resources, want) {
+					t.Fatalf("merged reservation has %d entries, want each buffer once in first-seen order (%d)",
+						len(reservation.resources), len(want))
+				}
+
+				index := newSubmissionIndex(reservation.resources)
+				if !size.above {
+					if index != nil {
+						t.Fatalf("index of %d entries = %v, want none below the threshold", len(want), index)
+					}
+					return
+				}
+				if len(index) != len(reservation.resources) {
+					t.Fatalf("index has %d buffers, want %d", len(index), len(reservation.resources))
+				}
+				for _, resource := range reservation.resources {
+					if got := index[resource.buffer]; got != resource.access {
+						t.Fatalf("index access = %d, want the list's %d", got, resource.access)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSubmissionIndexKeepsTheStrongestAccess(t *testing.T) {
+	buffers := newSyntheticBuffers(indexedReservationEntries)
+	repeated := &Buffer{}
+	resources := append(
+		syntheticResources(buffers, submissionRead),
+		submissionResource{buffer: repeated, access: submissionRead},
+		submissionResource{buffer: repeated, access: submissionWrite},
+		submissionResource{buffer: repeated, access: submissionRead},
+	)
+	index := newSubmissionIndex(resources)
+	if got := index[repeated]; got != submissionWrite {
+		t.Fatalf("repeated buffer indexed as %d, want a write", got)
+	}
+	if got := index[buffers[0]]; got != submissionRead {
+		t.Fatalf("read buffer indexed as %d, want a read", got)
+	}
+}
+
+func TestSubmissionReservationsConflictMatrix(t *testing.T) {
+	sizes := map[string]int{
+		"small":  8,
+		"large":  indexedReservationEntries + 44,
+		"larger": indexedReservationEntries + 144,
+	}
+	sizePairs := [][2]string{
+		{"small", "small"},
+		{"small", "large"},
+		{"large", "small"},
+		{"large", "larger"},
+		{"larger", "large"},
+	}
+	cases := []struct {
+		name     string
+		first    submissionAccess
+		second   submissionAccess
+		shared   bool
+		conflict bool
+	}{
+		{name: "disjoint writes", first: submissionWrite, second: submissionWrite},
+		{name: "shared reads", first: submissionRead, second: submissionRead, shared: true},
+		{name: "first writes shared", first: submissionWrite, second: submissionRead, shared: true, conflict: true},
+		{name: "second writes shared", first: submissionRead, second: submissionWrite, shared: true, conflict: true},
+	}
+	for _, pair := range sizePairs {
+		for _, test := range cases {
+			t.Run(pair[0]+"/"+pair[1]+"/"+test.name, func(t *testing.T) {
+				// The last entry of each list carries the tested access, and of
+				// both lists when the buffer is shared, so a check must walk
+				// the whole list to find it.
+				firstResources := syntheticResources(newSyntheticBuffers(sizes[pair[0]]), submissionRead)
+				secondResources := syntheticResources(newSyntheticBuffers(sizes[pair[1]]), submissionRead)
+				firstLast := &firstResources[len(firstResources)-1]
+				secondLast := &secondResources[len(secondResources)-1]
+				firstLast.access = test.first
+				secondLast.access = test.second
+				if test.shared {
+					secondLast.buffer = firstLast.buffer
+				}
+				first := newScheduledReservation(firstResources)
+				second := newScheduledReservation(secondResources)
+				if indexed := first.index != nil; indexed != (pair[0] != "small") {
+					t.Fatalf("first %s reservation indexed = %v", pair[0], indexed)
+				}
+				if indexed := second.index != nil; indexed != (pair[1] != "small") {
+					t.Fatalf("second %s reservation indexed = %v", pair[1], indexed)
+				}
+				// The scheduler compares the candidate with active and with
+				// earlier waiting reservations in separate loops; both run.
+				placements := map[string]*Device{
+					"active":  {activeSubmissions: []scheduledReservation{first}},
+					"pending": {pendingSubmissions: []scheduledReservation{first, second}},
+				}
+				for placement, device := range placements {
+					device.submissionMu.Lock()
+					conflict := !device.canActivateSubmissionLocked(second)
+					device.submissionMu.Unlock()
+					if conflict != test.conflict {
+						t.Fatalf("conflict with the %s reservation = %v, want %v", placement, conflict, test.conflict)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSubmissionSchedulerOrdersLargeReservations(t *testing.T) {
+	size := indexedReservationEntries + 44
+	device := &Device{}
+	shared := &Buffer{}
+	readerBuffers := append(newSyntheticBuffers(size-1), shared)
+	reader, err := device.acquireSubmission(syntheticResources(readerBuffers, submissionRead))
+	if err != nil {
+		t.Fatalf("acquire large reader: %v", err)
+	}
+	defer device.releaseSubmission(reader)
+
+	writerResources := append(
+		submissionResources{{buffer: shared, access: submissionWrite}},
+		syntheticResources(newSyntheticBuffers(size-1), submissionWrite)...,
+	)
+	writerResult := make(chan submissionReservationResult, 1)
+	go func() {
+		reservation, err := device.acquireSubmission(writerResources)
+		writerResult <- submissionReservationResult{reservation: reservation, err: err}
+	}()
+	waitForPendingSubmissions(t, device, 1)
+
+	disjointResult := make(chan submissionReservationResult, 1)
+	go func() {
+		reservation, err := device.acquireSubmission(syntheticResources(newSyntheticBuffers(size), submissionWrite))
+		disjointResult <- submissionReservationResult{reservation: reservation, err: err}
+	}()
+	disjoint := receiveReservationResult(t, disjointResult, "disjoint large reservation")
+	if disjoint.err != nil {
+		t.Fatalf("acquire disjoint large reservation: %v", disjoint.err)
+	}
+	device.releaseSubmission(disjoint.reservation)
+	select {
+	case acquired := <-writerResult:
+		device.releaseSubmission(acquired.reservation)
+		t.Fatal("large writer acquired while a large reader of the shared buffer was active")
+	default:
+	}
+
+	device.releaseSubmission(reader)
+	writer := receiveReservationResult(t, writerResult, "large writer after reader")
+	if writer.err != nil {
+		t.Fatalf("acquire large writer after reader: %v", writer.err)
+	}
+	device.releaseSubmission(writer.reservation)
+}
+
+func newScheduledReservation(resources submissionResources) scheduledReservation {
+	return scheduledReservation{
+		reservation: &submissionReservation{resources: resources},
+		index:       newSubmissionIndex(resources),
+	}
+}
+
 func TestRecorderCompatibleSubmissionsWaitConcurrently(t *testing.T) {
 	tests := []struct {
 		name      string

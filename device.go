@@ -24,8 +24,8 @@ type Device struct {
 	state                       *deviceState
 	info                        DeviceInfo
 	children                    []childRecord
-	pendingSubmissions          []*submissionReservation
-	activeSubmissions           []*submissionReservation
+	pendingSubmissions          []scheduledReservation
+	activeSubmissions           []scheduledReservation
 	unknownTransientSubmissions []*transientSubmission
 	submissionErr               error
 	submissionClosing           bool

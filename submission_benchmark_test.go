@@ -1,6 +1,114 @@
 package vulki
 
-import "testing"
+import (
+	"strconv"
+	"testing"
+)
+
+// submissionBenchmarkSizes are the distinct buffer counts of the reservation
+// and conflict-check benchmarks.
+var submissionBenchmarkSizes = []int{8, 128, 4096}
+
+// BenchmarkSubmissionReservation measures how Submit builds the reservation of
+// a batch while it holds the batch's recording mutexes: claimRecordings
+// followed by releaseClaims on synthetic sealed recordings. Case single is one
+// recording reading every buffer. Case pair is one recording writing a
+// quarter of the buffers followed by one reading all of them, so the shared
+// buffers exercise the write-wins merge. The scheduler index of a large
+// reservation is built later, when the reservation waits to be granted, and
+// is not part of this benchmark.
+func BenchmarkSubmissionReservation(b *testing.B) {
+	cases := []struct {
+		name      string
+		recorders func([]*Buffer) []*Recorder
+	}{
+		{
+			name: "single",
+			recorders: func(buffers []*Buffer) []*Recorder {
+				return []*Recorder{sealedSyntheticRecorder(1, buffers, submissionRead)}
+			},
+		},
+		{
+			name: "pair",
+			recorders: func(buffers []*Buffer) []*Recorder {
+				return []*Recorder{
+					sealedSyntheticRecorder(1, buffers[:len(buffers)/4], submissionWrite),
+					sealedSyntheticRecorder(2, buffers, submissionRead),
+				}
+			},
+		},
+	}
+	for _, test := range cases {
+		b.Run(test.name, func(b *testing.B) {
+			for _, size := range submissionBenchmarkSizes {
+				b.Run(strconv.Itoa(size), func(b *testing.B) {
+					recorders := test.recorders(newSyntheticBuffers(size))
+					b.ReportAllocs()
+					for b.Loop() {
+						reservation, err := claimRecordings(recorders, recorders)
+						if err != nil {
+							b.Fatalf("claimRecordings: %v", err)
+						}
+						releaseClaims(recorders, reservation)
+					}
+				})
+			}
+		})
+	}
+}
+
+// BenchmarkSubmissionConflictCheck measures acquiring and releasing a
+// reservation while one other is active: with one active reservation of N
+// written buffers, it acquires and releases a reservation of N other written
+// buffers, so every entry is compared and nothing waits. Each acquire
+// includes building the candidate's index, for a list long enough to have
+// one, before submissionMu is taken, and the conflict check under the lock.
+func BenchmarkSubmissionConflictCheck(b *testing.B) {
+	for _, size := range submissionBenchmarkSizes {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			buffers := newSyntheticBuffers(2 * size)
+			device := &Device{}
+			active, err := device.acquireSubmission(syntheticResources(buffers[:size], submissionWrite))
+			if err != nil {
+				b.Fatalf("acquire active reservation: %v", err)
+			}
+			defer device.releaseSubmission(active)
+			candidate := syntheticResources(buffers[size:], submissionWrite)
+			b.ReportAllocs()
+			for b.Loop() {
+				reservation, err := device.acquireSubmission(candidate)
+				if err != nil {
+					b.Fatalf("acquire disjoint reservation: %v", err)
+				}
+				device.releaseSubmission(reservation)
+			}
+		})
+	}
+}
+
+func newSyntheticBuffers(count int) []*Buffer {
+	buffers := make([]*Buffer, count)
+	for index := range buffers {
+		buffers[index] = &Buffer{}
+	}
+	return buffers
+}
+
+func syntheticResources(buffers []*Buffer, access submissionAccess) submissionResources {
+	resources := make(submissionResources, len(buffers))
+	for index, buffer := range buffers {
+		resources[index] = submissionResource{buffer: buffer, access: access}
+	}
+	return resources
+}
+
+func sealedSyntheticRecorder(childID uint64, buffers []*Buffer, access submissionAccess) *Recorder {
+	return &Recorder{
+		childID:   childID,
+		state:     recorderSealed,
+		resources: syntheticResources(buffers, access),
+	}
+}
 
 // BenchmarkSubmissionModes measures per-submission fixed cost for many small
 // recorded batches: blocking per-batch submission, asynchronous pipelined

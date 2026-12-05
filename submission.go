@@ -60,6 +60,13 @@ func submissionResourcesConflict(left, right submissionResources) bool {
 	return false
 }
 
+// indexedReservationEntries is the longest resource list that is merged and
+// compared pairwise. Up to this length no map is needed, so the reservations
+// of ordinary batches and blocking transfers allocate nothing beyond their
+// list; longer lists go through maps, which keeps construction and conflict
+// checks linear in the number of entries.
+const indexedReservationEntries = 256
+
 // submissionReservation tracks the buffer accesses of one queue submission.
 // Its resources are compared only by buffer identity, never dereferenced for a
 // native handle, so a reservation stays valid even if a buffer it names has
@@ -70,6 +77,95 @@ type submissionReservation struct {
 	// canceled, guarded by Device.submissionMu, makes a waiting reservation
 	// give up instead of being granted.
 	canceled bool
+}
+
+// newBatchReservation builds the reservation of the recordings of one Submit,
+// listing each buffer once in first-seen order with a write from any
+// recording taking precedence over reads. Recording resource lists hold each
+// buffer once and do not change after Seal, so one recording is cloned
+// without a scan. A batch of at most indexedReservationEntries entries in
+// total merges pairwise without a map; a larger one merges through a map.
+func newBatchReservation(recorders []*Recorder) *submissionReservation {
+	if len(recorders) == 1 {
+		return &submissionReservation{resources: slices.Clone(recorders[0].resources)}
+	}
+	total := 0
+	for _, recorder := range recorders {
+		total += len(recorder.resources)
+	}
+	resources := make(submissionResources, 0, total)
+	if total <= indexedReservationEntries {
+		for _, recorder := range recorders {
+			resources.merge(recorder.resources)
+		}
+		return &submissionReservation{resources: resources}
+	}
+	merged := make(map[*Buffer]submissionAccess, total)
+	for _, recorder := range recorders {
+		for _, resource := range recorder.resources {
+			if resource.buffer == nil {
+				continue
+			}
+			access, seen := merged[resource.buffer]
+			if !seen {
+				resources = append(resources, resource)
+			}
+			if access != submissionWrite {
+				merged[resource.buffer] = resource.access
+			}
+		}
+	}
+	for position := range resources {
+		resources[position].access = merged[resources[position].buffer]
+	}
+	return &submissionReservation{resources: resources}
+}
+
+// newSubmissionIndex maps each buffer of a list longer than
+// indexedReservationEntries to its strongest access, and returns nil for a
+// shorter list. A buffer listed more than once is indexed as a write if any
+// of its entries writes it.
+func newSubmissionIndex(resources submissionResources) map[*Buffer]submissionAccess {
+	if len(resources) <= indexedReservationEntries {
+		return nil
+	}
+	index := make(map[*Buffer]submissionAccess, len(resources))
+	for _, resource := range resources {
+		if index[resource.buffer] != submissionWrite {
+			index[resource.buffer] = resource.access
+		}
+	}
+	return index
+}
+
+// scheduledReservation is an entry of the scheduler's pending and active
+// lists. Its index is newSubmissionIndex of the reservation's resources, so
+// only a reservation longer than indexedReservationEntries pays for a map,
+// and the reservation that every Submit and blocking transfer allocates stays
+// compact. The index is built before the entry is published, outside
+// submissionMu, and never changes.
+type scheduledReservation struct {
+	reservation *submissionReservation
+	index       map[*Buffer]submissionAccess
+}
+
+// indexedReservationsConflict reports whether two scheduled reservations, at
+// least one of them indexed, share a buffer that either of them writes. It
+// walks one list and looks each buffer up in the other's index, choosing the
+// longer indexed list for the lookups when both have one.
+func indexedReservationsConflict(first, second scheduledReservation) bool {
+	walked, indexed := first, second
+	if indexed.index == nil ||
+		(walked.index != nil && len(walked.reservation.resources) > len(indexed.reservation.resources)) {
+		walked, indexed = indexed, walked
+	}
+	for _, resource := range walked.reservation.resources {
+		access, ok := indexed.index[resource.buffer]
+		if ok && (access == submissionWrite || resource.access == submissionWrite) {
+			return true
+		}
+	}
+	return false
 }
 
 // errSubmissionCanceled reports a submit whose recording was closed while the
@@ -89,6 +185,10 @@ func (d *Device) acquireSubmission(resources submissionResources) (*submissionRe
 // when earlier completion is unknown, the device closes, or cancelSubmission
 // cancels the reservation.
 func (d *Device) waitForSubmission(reservation *submissionReservation) error {
+	candidate := scheduledReservation{
+		reservation: reservation,
+		index:       newSubmissionIndex(reservation.resources),
+	}
 	d.submissionMu.Lock()
 	if d.submissionCond == nil {
 		d.submissionCond = sync.NewCond(&d.submissionMu)
@@ -101,7 +201,7 @@ func (d *Device) waitForSubmission(reservation *submissionReservation) error {
 		d.submissionMu.Unlock()
 		return errSubmissionCanceled
 	}
-	d.pendingSubmissions = append(d.pendingSubmissions, reservation)
+	d.pendingSubmissions = append(d.pendingSubmissions, candidate)
 	for {
 		err := d.submissionRefusalLocked()
 		if err == nil && reservation.canceled {
@@ -113,10 +213,10 @@ func (d *Device) waitForSubmission(reservation *submissionReservation) error {
 			d.submissionMu.Unlock()
 			return err
 		}
-		if d.canActivateSubmissionLocked(reservation) {
+		if d.canActivateSubmissionLocked(candidate) {
 			d.pendingSubmissions = removeSubmissionReservation(d.pendingSubmissions, reservation)
 			reservation.active = true
-			d.activeSubmissions = append(d.activeSubmissions, reservation)
+			d.activeSubmissions = append(d.activeSubmissions, candidate)
 			d.submissionMu.Unlock()
 			return nil
 		}
@@ -176,17 +276,31 @@ func (d *Device) rejectSubmissionWaiters() {
 	d.submissionMu.Unlock()
 }
 
-func (d *Device) canActivateSubmissionLocked(candidate *submissionReservation) bool {
+// canActivateSubmissionLocked reports whether candidate conflicts with no
+// active and no earlier waiting reservation. Two reservations conflict when
+// they share a buffer that either of them writes. Two unindexed lists, each
+// at most indexedReservationEntries long, are compared pairwise in place, so
+// the common case of small reservations runs without a call; a pair with an
+// index goes through indexedReservationsConflict.
+func (d *Device) canActivateSubmissionLocked(candidate scheduledReservation) bool {
 	for _, active := range d.activeSubmissions {
-		if submissionResourcesConflict(active.resources, candidate.resources) {
+		if active.index == nil && candidate.index == nil {
+			if submissionResourcesConflict(active.reservation.resources, candidate.reservation.resources) {
+				return false
+			}
+		} else if indexedReservationsConflict(active, candidate) {
 			return false
 		}
 	}
 	for _, pending := range d.pendingSubmissions {
-		if pending == candidate {
+		if pending.reservation == candidate.reservation {
 			break
 		}
-		if submissionResourcesConflict(pending.resources, candidate.resources) {
+		if pending.index == nil && candidate.index == nil {
+			if submissionResourcesConflict(pending.reservation.resources, candidate.reservation.resources) {
+				return false
+			}
+		} else if indexedReservationsConflict(pending, candidate) {
 			return false
 		}
 	}
@@ -229,18 +343,18 @@ func (d *Device) submissionUnavailableErrorLocked() error {
 }
 
 func removeSubmissionReservation(
-	reservations []*submissionReservation,
+	scheduled []scheduledReservation,
 	target *submissionReservation,
-) []*submissionReservation {
-	for index, reservation := range reservations {
-		if reservation != target {
+) []scheduledReservation {
+	for index, entry := range scheduled {
+		if entry.reservation != target {
 			continue
 		}
-		copy(reservations[index:], reservations[index+1:])
-		reservations[len(reservations)-1] = nil
-		return reservations[:len(reservations)-1]
+		copy(scheduled[index:], scheduled[index+1:])
+		scheduled[len(scheduled)-1] = scheduledReservation{}
+		return scheduled[:len(scheduled)-1]
 	}
-	return reservations
+	return scheduled
 }
 
 // submitQueue serializes only host access to the shared Vulkan queue. Callers
@@ -475,9 +589,8 @@ func claimRecordings(recorders, locked []*Recorder) (*submissionReservation, err
 			return nil, err
 		}
 	}
-	reservation := &submissionReservation{}
+	reservation := newBatchReservation(recorders)
 	for _, recorder := range recorders {
-		reservation.resources.merge(recorder.resources)
 		recorder.state = recorderClaimed
 		recorder.claim = reservation
 	}
