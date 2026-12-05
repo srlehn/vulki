@@ -23,10 +23,12 @@
 // queue cannot write usable timestamps. Device serializes calls that access
 // its Vulkan queue, while submissions using disjoint buffers or only shared
 // read-only buffers may remain in flight concurrently. Overlapping writes
-// retain submission order. Individual child resources and recorders must not
-// be used concurrently with Close; Recorder also rejects commands after Seal
-// or Close. If a submitted
-// fence cannot establish completion, later submissions fail and Device.Close
+// retain submission order. A submit that conflicts with a submission in flight
+// waits until that submission's completion is observed through Wait, Poll, or
+// Recording.Close, not merely until the device finishes it. Individual child
+// resources and recorders must not be used concurrently with Close; Recorder
+// also rejects commands after Seal or Close. If a submitted fence cannot
+// establish completion, later submissions fail and Device.Close
 // retains the uncertain resources through its device-idle cleanup. Refused
 // submissions match ErrDeviceUnavailable and Device.Err reports the sticky
 // cause; ErrOutOfDeviceMemory and ErrDeviceLost classify the underlying

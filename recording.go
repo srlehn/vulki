@@ -172,9 +172,11 @@ func (s *UploadSlot) Write(data []byte) error {
 // recording. It returns an error for a one-shot recording that was already
 // submitted, while an earlier submission of a reusable recording has not had
 // its completion observed, and while an upload slot has never been written;
-// such a validation failure leaves the recording unchanged. If Close cancels
-// this Submit while it waits for a conflicting submission, the recording stays
-// closed. Any other failure before the queue accepts it leaves the recording
+// such a validation failure leaves the recording unchanged. While the
+// recording shares a buffer with another submission in flight and either
+// writes it, Submit waits until that submission's completion is observed,
+// under the rules on Device.Submit. If Close cancels this Submit while it
+// waits for a conflicting submission, the recording stays closed. Any other failure before the queue accepts it leaves the recording
 // sealed and submittable, and after device loss it counts as submitted with
 // unknown completion, as described on Device.Submit.
 func (rec *Recording) Submit() (*Submission, error) {

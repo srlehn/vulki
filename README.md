@@ -148,7 +148,19 @@ recorder features are exercised end to end by the direct-device tests in
 `recorder_test.go` and `recording_test.go`.
 Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
-overlapping write remains ordered.
+overlapping write remains ordered. A submit that shares a buffer with a
+submission in flight, where either side writes it, waits until that earlier
+completion is observed through `Submission.Wait`, a `Submission.Poll` that
+reports completion, or `Recording.Close` of the earlier recording; completion
+on the device alone does not end the wait. The wait also ends, with an error,
+when a recording of the waiting batch is closed, when the device becomes
+unavailable, or when the device closes. A goroutine that is responsible for
+observing the earlier submission must therefore wait for it before it submits
+a conflicting recording, or that submit can block indefinitely. Submitting a
+recording whose own submission is still pending fails at once instead of
+waiting. Even with nothing else in flight, `Device.Submit` can spend a long
+time inside the driver, so a caller that records its next recording meanwhile
+can submit from another goroutine.
 
 Recordings come in two kinds, chosen when recording begins.
 `Device.NewRecorder` records a one-shot command buffer with the one-time-submit

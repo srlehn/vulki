@@ -415,11 +415,28 @@ type Submission struct {
 // upload slot written. On success every recording has this submission in
 // flight and the returned Submission owns completion tracking.
 //
-// Submit claims its recordings before it waits for a conflicting submission
-// to complete, and it holds no recording lock while it waits. A concurrent
-// Submit naming a claimed recording fails at once, and closing a claimed
-// recording during the wait cancels this Submit. An error leaves the
-// recordings as follows:
+// Three rules say when Submit blocks:
+//
+//   - Driver time: Submit can spend a long time inside the driver even when
+//     nothing else is in flight. A caller that records its next recording
+//     meanwhile can submit from another goroutine.
+//   - Conflict wait: when the batch shares a buffer with a submission A in
+//     flight and either side writes it, Submit waits until A's completion is
+//     observed through Submission.Wait, a Submission.Poll that reports
+//     completion, or Recording.Close of A's recording. Completion on the
+//     device alone does not end the wait. A Submit that conflicts with an
+//     earlier Submit still waiting also waits behind it. The wait instead
+//     ends with an error when a recording of the waiting batch is closed
+//     (which cancels this Submit), when the device becomes unavailable, or
+//     when the device closes. If this goroutine is responsible for observing
+//     A, wait for A before submitting a different recording that conflicts
+//     with it; otherwise the second Submit can block indefinitely.
+//   - Own pending submission: submitting a recording whose own submission is
+//     still pending fails at once instead of waiting.
+//
+// Submit claims its recordings before any conflict wait and holds no
+// recording lock while it waits. A concurrent Submit naming a claimed
+// recording fails at once. An error leaves the recordings as follows:
 //
 //   - A validation failure, including a recording already claimed by a
 //     concurrent Submit, changes none of them.
