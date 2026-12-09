@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/srlehn/vulki/internal/testshaders"
+	"github.com/srlehn/vulki/shader"
 	"github.com/srlehn/vulki/vk"
 )
 
@@ -478,6 +479,22 @@ func TestNewKernelRefusesPinnedWorkgroupOverBound(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "workgroup size 8x1x1 has 8 invocations, more than the 4") {
 		t.Fatalf("override-sized workgroup error = %v, want the bound of 4 exceeded by 8", err)
 	}
+	// An Overrides value sizes the workgroup the same way: 4 fits, 5 does not.
+	fitting := pinned(testshaders.OverrideWorkgroup, "", 4)
+	fitting.Overrides = map[string]float64{"S": 4}
+	kernel, err := device.NewKernel(fitting)
+	if err != nil {
+		t.Fatalf("override-valued workgroup at the bound: %v", err)
+	}
+	if err := kernel.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	oversized := pinned(testshaders.OverrideWorkgroup, "", 4)
+	oversized.Overrides = map[string]float64{"S": 5}
+	if _, err := device.NewKernel(oversized); err == nil ||
+		!strings.Contains(err.Error(), "workgroup size 5x1x1 has 5 invocations, more than the 4") {
+		t.Fatalf("override-valued workgroup error = %v, want the bound of 4 exceeded by 5", err)
+	}
 
 	// A device that reports no bound leaves the check to the driver, and an
 	// unpinned kernel is not bounded by it.
@@ -581,6 +598,199 @@ func TestKernelPinnedWorkgroupBoundDirectVulkan(t *testing.T) {
 	}
 	t.Logf("adapter %q: pinned subgroup size %d, bound %d invocations; %s ran, %q refused: %v",
 		device.Info().AdapterName, size, bound, atBound, above.EntryPoint, err)
+}
+
+// overrideArrayResult dispatches a kernel built from testshaders.OverrideArray
+// and returns N plus BIAS and the observed workgroup array length.
+func overrideArrayResult(t *testing.T, device *Device, kernel *Kernel) (uint32, uint32) {
+	t.Helper()
+	results, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatalf("results NewBuffer: %v", err)
+	}
+	defer results.Close()
+	probe, err := device.NewBuffer(4)
+	if err != nil {
+		t.Fatalf("probe NewBuffer: %v", err)
+	}
+	defer probe.Close()
+	if err := results.Upload(make([]byte, 8)); err != nil {
+		t.Fatalf("results Upload: %v", err)
+	}
+	if err := probe.Upload(binary.LittleEndian.AppendUint32(nil, math.MaxUint32)); err != nil {
+		t.Fatalf("probe Upload: %v", err)
+	}
+	bindings, err := kernel.NewBindings(BindBuffer(0, results), BindBuffer(1, probe))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	defer bindings.Close()
+	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("DispatchAndWait: %v", err)
+	}
+	raw, err := results.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	return binary.LittleEndian.Uint32(raw), binary.LittleEndian.Uint32(raw[4:])
+}
+
+var overrideArrayBindings = []BindingLayout{
+	{Binding: 0, Access: BufferReadWrite},
+	{Binding: 1, Access: BufferReadOnly},
+}
+
+// An override without a default sizes a workgroup array, and the kernel
+// observes both the value and the array length it was created with. Two
+// kernels from one source with different values coexist.
+func TestKernelOverridesDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	first, err := device.NewKernel(KernelOptions{
+		WGSL:      testshaders.OverrideArray,
+		Bindings:  overrideArrayBindings,
+		Overrides: map[string]float64{"N": 37},
+	})
+	if err != nil {
+		t.Fatalf("NewKernel N=37: %v", err)
+	}
+	defer first.Close()
+	second, err := device.NewKernel(KernelOptions{
+		WGSL:      testshaders.OverrideArray,
+		Bindings:  overrideArrayBindings,
+		Overrides: map[string]float64{"N": 64, "BIAS": 1000},
+	})
+	if err != nil {
+		t.Fatalf("NewKernel N=64: %v", err)
+	}
+	defer second.Close()
+
+	if value, length := overrideArrayResult(t, device, first); value != 37 || length != 37 {
+		t.Fatalf("N=37 kernel read N %d and array length %d, want 37 twice", value, length)
+	}
+	if value, length := overrideArrayResult(t, device, second); value != 1064 || length != 64 {
+		t.Fatalf("N=64 BIAS=1000 kernel read N+BIAS %d and array length %d, want 1064 and 64", value, length)
+	}
+	// The first kernel keeps its own values after the second was created.
+	if value, length := overrideArrayResult(t, device, first); value != 37 || length != 37 {
+		t.Fatalf("N=37 kernel read N %d and array length %d after the second, want 37 twice", value, length)
+	}
+}
+
+func TestKernelOverrideWorkgroupSizeDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	kernel, err := device.NewKernel(KernelOptions{
+		WGSL:      testshaders.OverrideWorkgroup,
+		Bindings:  []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
+		Overrides: map[string]float64{"S": 16},
+	})
+	if err != nil {
+		t.Fatalf("NewKernel: %v", err)
+	}
+	defer kernel.Close()
+	values, err := device.NewBuffer(32 * 4)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer values.Close()
+	if err := values.Upload(make([]byte, 32*4)); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	bindings, err := kernel.NewBindings(BindBuffer(0, values))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	defer bindings.Close()
+	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("DispatchAndWait: %v", err)
+	}
+	raw, err := values.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	// One workgroup of 16 invocations writes S to the first 16 elements.
+	for index := range uint32(32) {
+		want := uint32(0)
+		if index < 16 {
+			want = 16
+		}
+		if got := binary.LittleEndian.Uint32(raw[4*index:]); got != want {
+			t.Fatalf("values[%d] = %d, want %d", index, got, want)
+		}
+	}
+}
+
+// Override failures surface from NewKernel with the shader errors and the
+// key, before any Vulkan object is created.
+func TestNewKernelReportsOverrideErrors(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	shaderModules := 0
+	createShaderModule := operations.createShaderModule
+	operations.createShaderModule = func(
+		functions *vk.DeviceFuncs, handle vk.Device, info *vk.ShaderModuleCreateInfo,
+	) (vk.ShaderModule, error) {
+		shaderModules++
+		return createShaderModule(functions, handle, info)
+	}
+	device.state.kernelOps = operations
+
+	tests := []struct {
+		name      string
+		overrides map[string]float64
+		key       string
+		want      error
+	}{
+		{name: "missing value", key: "N", want: shader.ErrOverrideMissingValue},
+		{name: "missing value beside another key", overrides: map[string]float64{"BIAS": 1}, key: "N", want: shader.ErrOverrideMissingValue},
+		{name: "unknown key", overrides: map[string]float64{"N": 37, "LENGTH": 1}, key: "LENGTH", want: shader.ErrOverrideNotFound},
+		{name: "out of range", overrides: map[string]float64{"N": -1}, key: "N", want: shader.ErrOverrideValueOutOfRange},
+		{name: "not finite", overrides: map[string]float64{"N": math.Inf(-1)}, key: "N", want: shader.ErrOverrideValueNotFinite},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := device.NewKernel(KernelOptions{
+				WGSL:      testshaders.OverrideArray,
+				Bindings:  overrideArrayBindings,
+				Overrides: test.overrides,
+			})
+			if !errors.Is(err, test.want) {
+				t.Fatalf("NewKernel error = %v, want %v", err, test.want)
+			}
+			var compileErr *shader.CompileError
+			if !errors.As(err, &compileErr) || compileErr.Key != test.key {
+				t.Fatalf("NewKernel error = %v, want a shader.CompileError for key %q", err, test.key)
+			}
+			if !strings.Contains(err.Error(), test.key) {
+				t.Fatalf("NewKernel error %q does not name %q", err, test.key)
+			}
+		})
+	}
+	if shaderModules != 0 {
+		t.Fatalf("failed kernels created %d shader modules", shaderModules)
+	}
+
+	kernel, err := device.NewKernel(KernelOptions{
+		WGSL:      testshaders.OverrideArray,
+		Bindings:  overrideArrayBindings,
+		Overrides: map[string]float64{"N": 37},
+	})
+	if err != nil {
+		t.Fatalf("NewKernel with N: %v", err)
+	}
+	if err := kernel.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 }
 
 func TestKernelBindingValidationRejectsWrongOwner(t *testing.T) {

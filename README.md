@@ -222,10 +222,21 @@ larger one with an error that names the workgroup size and the bound. That
 limit is zero, meaning unknown, on a device that does not report subgroup size
 control.
 
-WGSL `override` declarations compile with their declared default values,
-including an override that sets the workgroup size. vulki has no API to supply
-a different value when a kernel is created, so constants that must vary
-between kernels still need separate WGSL sources.
+WGSL `override` declarations take their declared default values unless
+`KernelOptions.Overrides` or `shader.WithOverrides` supplies values for
+them, as WebGPU's pipeline constants do. A key is the override's `@id` as a
+decimal string, or its name when it has no `@id`, and every override that an
+entry point of the source uses needs a value or a default. A fractional value
+for an integer override is truncated toward zero. The values are substituted
+before SPIR-V generation, so each set of values compiles to its own module and
+compile cache entry, and no Vulkan specialization constant is involved. A
+failure matches `shader.ErrOverrideNotFound`,
+`shader.ErrOverrideMissingValue`, `shader.ErrOverrideValueNotFinite`, or
+`shader.ErrOverrideValueOutOfRange` with `errors.Is` and names the key. WGSL
+lets an override size a
+`var<workgroup>` array but not a private or function-local one. vulki does not
+check a host-supplied workgroup size or workgroup array against the device
+limits, apart from the bound of a pinned subgroup size.
 
 Kernels that use subgroup builtins or operations must start with the
 `enable subgroups;` directive, which Naga 0.22 enforces as WGSL requires.

@@ -56,6 +56,18 @@ type KernelOptions struct {
 	// Limits.MaxComputeWorkgroupSubgroups invocations; NewKernel refuses a
 	// larger one before it creates any Vulkan object.
 	RequiredSubgroupSize uint32
+	// Overrides supplies values for the WGSL override declarations, as
+	// WebGPU's pipeline constants do. A key is the override's @id as a decimal
+	// string, or its name when it has no @id. Every override that any entry
+	// point of the source uses needs a value here or a default in the WGSL,
+	// not only the overrides of EntryPoint. The values are substituted when
+	// the WGSL is compiled, before the pipeline is created, and stay fixed for
+	// the kernel's lifetime; they are not passed as Vulkan specialization
+	// constants. NewKernel reads the map during the call only. A failure
+	// matches shader.ErrOverrideNotFound, shader.ErrOverrideMissingValue,
+	// shader.ErrOverrideValueNotFinite, or shader.ErrOverrideValueOutOfRange
+	// with errors.Is; shader.WithOverrides documents the value rules.
+	Overrides map[string]float64
 }
 
 // Workgroups is a three-dimensional compute dispatch size.
@@ -212,7 +224,11 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 		}
 	}
 
-	spirv, err := shader.Compile(options.WGSL)
+	var compileOptions []shader.Option
+	if len(options.Overrides) != 0 {
+		compileOptions = append(compileOptions, shader.WithOverrides(options.Overrides))
+	}
+	spirv, err := shader.Compile(options.WGSL, compileOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("vulki: compile kernel WGSL: %w", err)
 	}
