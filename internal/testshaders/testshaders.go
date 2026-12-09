@@ -69,6 +69,19 @@ var OutOfBoundsIndex string
 //go:embed override_workgroup.wgsl
 var OverrideWorkgroup string
 
+// OversizedWorkgroup counts the invocations of its 2048-invocation workgroup
+// in the atomic u32 at binding 0.
+//
+//go:embed oversized_workgroup.wgsl
+var OversizedWorkgroup string
+
+// PinnedWorkgroups has one entry point per workgroup size, named after it:
+// size16x8, size64, size128, size256, size512, and size1024. Each counts the
+// invocations of its workgroup in the atomic u32 at binding 0.
+//
+//go:embed pinned_workgroups.wgsl
+var PinnedWorkgroups string
+
 // SubgroupOperations uses the subgroup features consumer kernels rely on: the
 // size and invocation builtins, a ballot, an arithmetic reduction, and a
 // barrier.

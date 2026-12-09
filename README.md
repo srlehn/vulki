@@ -217,8 +217,10 @@ its workgroup into a known number of subgroups. It takes a power of two within
 `ErrRequiredSubgroupSizeUnsupported` on a device that cannot pin one, which
 `Limits.RequiredSubgroupSizeSupported` predicts. Vulkan also bounds a pinned
 kernel's workgroup: it may hold at most the required size times
-`Limits.MaxComputeWorkgroupSubgroups` invocations. That limit is zero, meaning
-unknown, on a device that does not report subgroup size control.
+`Limits.MaxComputeWorkgroupSubgroups` invocations, and `NewKernel` refuses a
+larger one with an error that names the workgroup size and the bound. That
+limit is zero, meaning unknown, on a device that does not report subgroup size
+control.
 
 WGSL `override` declarations compile with their declared default values,
 including an override that sets the workgroup size. vulki has no API to supply

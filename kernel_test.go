@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -409,6 +410,177 @@ func TestNewKernelValidatesRequiredSubgroupSize(t *testing.T) {
 	if chained != nil {
 		t.Fatalf("unpinned kernel chained %+v, want no structure", *chained)
 	}
+}
+
+// A pinned subgroup size bounds the workgroup at the required size times
+// maxComputeWorkgroupSubgroups invocations. NewKernel refuses a larger
+// workgroup before it creates any Vulkan object and names every number of the
+// bound in its error.
+func TestNewKernelRefusesPinnedWorkgroupOverBound(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	shaderModules := 0
+	createShaderModule := operations.createShaderModule
+	operations.createShaderModule = func(
+		functions *vk.DeviceFuncs, handle vk.Device, info *vk.ShaderModuleCreateInfo,
+	) (vk.ShaderModule, error) {
+		shaderModules++
+		return createShaderModule(functions, handle, info)
+	}
+	device.state.kernelOps = operations
+	device.state.subgroupSizeControl = true
+	device.state.subgroupSizeStages = vk.ShaderStageComputeBit
+	device.info.Limits.MinSubgroupSize = 32
+	device.info.Limits.MaxSubgroupSize = 32
+	device.info.Limits.MaxComputeWorkgroupSubgroups = 4
+	pinned := func(wgsl, entryPoint string, size uint32) KernelOptions {
+		return KernelOptions{
+			WGSL:                 wgsl,
+			EntryPoint:           entryPoint,
+			Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
+			RequiredSubgroupSize: size,
+		}
+	}
+
+	_, err := device.NewKernel(pinned(testshaders.PinnedWorkgroups, "size256", 32))
+	if err == nil {
+		t.Fatal("workgroup of 256 invocations passed a bound of 128")
+	}
+	if errors.Is(err, ErrRequiredSubgroupSizeUnsupported) {
+		t.Fatalf("bound error = %v, want a plain validation failure", err)
+	}
+	want := "vulki: workgroup size 256x1x1 has 256 invocations, more than the 128 allowed" +
+		" by required subgroup size 32 times maxComputeWorkgroupSubgroups 4"
+	if err.Error() != want {
+		t.Fatalf("bound error = %q, want %q", err, want)
+	}
+	if shaderModules != 0 {
+		t.Fatalf("refused kernel created %d shader modules", shaderModules)
+	}
+
+	for _, entryPoint := range []string{"size128", "size16x8", "size64"} {
+		kernel, err := device.NewKernel(pinned(testshaders.PinnedWorkgroups, entryPoint, 32))
+		if err != nil {
+			t.Fatalf("%s within the bound: %v", entryPoint, err)
+		}
+		if err := kernel.Close(); err != nil {
+			t.Fatalf("%s Close: %v", entryPoint, err)
+		}
+	}
+
+	// The override's default of 8 sets the workgroup size, so the check must
+	// read the size after substitution rather than from the WGSL text.
+	device.info.Limits.MinSubgroupSize = 4
+	device.info.Limits.MaxSubgroupSize = 4
+	device.info.Limits.MaxComputeWorkgroupSubgroups = 1
+	_, err = device.NewKernel(pinned(testshaders.OverrideWorkgroup, "", 4))
+	if err == nil || !strings.Contains(err.Error(), "workgroup size 8x1x1 has 8 invocations, more than the 4") {
+		t.Fatalf("override-sized workgroup error = %v, want the bound of 4 exceeded by 8", err)
+	}
+
+	// A device that reports no bound leaves the check to the driver, and an
+	// unpinned kernel is not bounded by it.
+	device.info.Limits.MinSubgroupSize = 32
+	device.info.Limits.MaxSubgroupSize = 32
+	device.info.Limits.MaxComputeWorkgroupSubgroups = 0
+	unknown, err := device.NewKernel(pinned(testshaders.PinnedWorkgroups, "size256", 32))
+	if err != nil {
+		t.Fatalf("NewKernel without a reported bound: %v", err)
+	}
+	if err := unknown.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	device.info.Limits.MaxComputeWorkgroupSubgroups = 4
+	unpinned, err := device.NewKernel(pinned(testshaders.PinnedWorkgroups, "size256", 0))
+	if err != nil {
+		t.Fatalf("unpinned NewKernel: %v", err)
+	}
+	if err := unpinned.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// The bound holds on real devices: a workgroup exactly at the pinned size
+// times maxComputeWorkgroupSubgroups creates and runs every invocation, and a
+// larger one is refused before it reaches the driver.
+func TestKernelPinnedWorkgroupBoundDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	limits := device.Info().Limits
+	if !limits.RequiredSubgroupSizeSupported {
+		t.Skipf("device %q cannot pin a compute subgroup size", device.Info().AdapterName)
+	}
+	size := limits.MinSubgroupSize
+	bound := uint64(size) * uint64(limits.MaxComputeWorkgroupSubgroups)
+	if bound == 0 {
+		t.Fatal("device supports a pinned subgroup size but reports no workgroup bound")
+	}
+	entryPoints := map[uint64]string{64: "size64", 128: "size128", 256: "size256", 512: "size512", 1024: "size1024"}
+	atBound, ok := entryPoints[bound]
+	if !ok || bound > uint64(limits.MaxComputeWorkGroupInvocations) {
+		t.Skipf("bound %d invocations at subgroup size %d has no test entry point within the device limit %d",
+			bound, size, limits.MaxComputeWorkGroupInvocations)
+	}
+	options := KernelOptions{
+		WGSL:                 testshaders.PinnedWorkgroups,
+		EntryPoint:           atBound,
+		Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
+		RequiredSubgroupSize: size,
+	}
+	kernel, err := device.NewKernel(options)
+	if err != nil {
+		t.Fatalf("NewKernel at the bound of %d invocations: %v", bound, err)
+	}
+	defer kernel.Close()
+	counter, err := device.NewBuffer(4)
+	if err != nil {
+		t.Fatalf("NewBuffer: %v", err)
+	}
+	defer counter.Close()
+	if err := counter.Upload(make([]byte, 4)); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	bindings, err := kernel.NewBindings(BindBuffer(0, counter))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	defer bindings.Close()
+	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("DispatchAndWait: %v", err)
+	}
+	result, err := counter.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	if got := binary.LittleEndian.Uint32(result); uint64(got) != bound {
+		t.Fatalf("workgroup at the bound ran %d invocations, want %d", got, bound)
+	}
+
+	// Twice the bound, from the same module when it has such an entry point.
+	above := KernelOptions{
+		WGSL:                 testshaders.OversizedWorkgroup,
+		EntryPoint:           "main",
+		Bindings:             options.Bindings,
+		RequiredSubgroupSize: size,
+	}
+	if entryPoint, ok := entryPoints[2*bound]; ok {
+		above.WGSL, above.EntryPoint = testshaders.PinnedWorkgroups, entryPoint
+	}
+	refused, err := device.NewKernel(above)
+	if err == nil {
+		_ = refused.Close()
+		t.Fatalf("NewKernel above the bound of %d invocations succeeded", bound)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("more than the %d allowed by required subgroup size %d", bound, size)) {
+		t.Fatalf("above-bound error = %v", err)
+	}
+	t.Logf("adapter %q: pinned subgroup size %d, bound %d invocations; %s ran, %q refused: %v",
+		device.Info().AdapterName, size, bound, atBound, above.EntryPoint, err)
 }
 
 func TestKernelBindingValidationRejectsWrongOwner(t *testing.T) {

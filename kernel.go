@@ -51,7 +51,10 @@ type KernelOptions struct {
 	// must be a power of two within Limits.MinSubgroupSize and
 	// Limits.MaxSubgroupSize. NewKernel fails with an error matching
 	// ErrRequiredSubgroupSizeUnsupported when the device cannot pin a size,
-	// which Limits.RequiredSubgroupSizeSupported reports in advance.
+	// which Limits.RequiredSubgroupSizeSupported reports in advance. A pinned
+	// kernel's workgroup may hold at most RequiredSubgroupSize times
+	// Limits.MaxComputeWorkgroupSubgroups invocations; NewKernel refuses a
+	// larger one before it creates any Vulkan object.
 	RequiredSubgroupSize uint32
 }
 
@@ -234,6 +237,9 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 			return nil, ErrRequiredSubgroupSizeUnsupported
 		}
 		if err := d.validateSubgroupSize(options.RequiredSubgroupSize); err != nil {
+			return nil, err
+		}
+		if err := d.validatePinnedWorkgroup(spirv, entryPoint, options.RequiredSubgroupSize); err != nil {
 			return nil, err
 		}
 		requiredSize.RequiredSubgroupSize = options.RequiredSubgroupSize
@@ -720,6 +726,32 @@ func (d *Device) validateSubgroupSize(size uint32) error {
 	if size < limits.MinSubgroupSize || size > limits.MaxSubgroupSize {
 		return fmt.Errorf("vulki: required subgroup size %d is outside the supported range %d to %d",
 			size, limits.MinSubgroupSize, limits.MaxSubgroupSize)
+	}
+	return nil
+}
+
+// validatePinnedWorkgroup refuses a workgroup larger than Vulkan allows for a
+// pinned subgroup size: at most subgroupSize times
+// maxComputeWorkgroupSubgroups invocations. Passing a larger one to pipeline
+// creation is invalid usage (VUID-VkPipelineShaderStageCreateInfo-pNext-02756)
+// with undefined results, and no driver has to report it. The check is skipped
+// when the device reports no bound or the module does not state the entry
+// point's size as LocalSize operands.
+func (d *Device) validatePinnedWorkgroup(module []byte, entryPoint string, subgroupSize uint32) error {
+	maxSubgroups := d.Info().Limits.MaxComputeWorkgroupSubgroups
+	if maxSubgroups == 0 {
+		return nil
+	}
+	size, ok := spirvWorkgroupSize(module, entryPoint)
+	if !ok {
+		return nil
+	}
+	invocations := uint64(size[0]) * uint64(size[1]) * uint64(size[2])
+	bound := uint64(subgroupSize) * uint64(maxSubgroups)
+	if invocations > bound {
+		return fmt.Errorf("vulki: workgroup size %dx%dx%d has %d invocations, more than the %d allowed"+
+			" by required subgroup size %d times maxComputeWorkgroupSubgroups %d",
+			size[0], size[1], size[2], invocations, bound, subgroupSize, maxSubgroups)
 	}
 	return nil
 }
