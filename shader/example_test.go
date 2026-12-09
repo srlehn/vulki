@@ -27,3 +27,16 @@ func ExampleCompileError() {
 		_ = compileError.Message
 	}
 }
+
+func ExampleWithOverrides() {
+	// The WGSL declares `override S: u32 = 8u;` and `@workgroup_size(S)`.
+	_, err := shader.Compile(
+		testshaders.OverrideWorkgroup,
+		shader.WithOverrides(map[string]float64{"S": 64}),
+	)
+	if errors.Is(err, shader.ErrOverrideNotFound) {
+		var compileError *shader.CompileError
+		_ = errors.As(err, &compileError)
+		_ = compileError.Key
+	}
+}

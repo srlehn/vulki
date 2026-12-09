@@ -5,10 +5,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/gogpu/naga"
 	"github.com/srlehn/vulki/internal/testshaders"
 )
 
@@ -343,4 +347,382 @@ func spirvLocalSize(t *testing.T, module []byte) ([3]uint32, bool) {
 		}
 	}
 	return [3]uint32{}, false
+}
+
+// spirvConstantArrayLengths returns the lengths of the module's array types
+// whose length is an integer constant.
+func spirvConstantArrayLengths(t *testing.T, module []byte) []uint32 {
+	t.Helper()
+	const (
+		opTypeArray = 28
+		opConstant  = 43
+	)
+	instructions := spirvInstructions(t, module)
+	constants := map[uint32]uint32{}
+	for _, instruction := range instructions {
+		if instruction[0]&0xffff == opConstant && len(instruction) == 4 {
+			constants[instruction[2]] = instruction[3]
+		}
+	}
+	var lengths []uint32
+	for _, instruction := range instructions {
+		if instruction[0]&0xffff == opTypeArray && len(instruction) == 4 {
+			if length, ok := constants[instruction[3]]; ok {
+				lengths = append(lengths, length)
+			}
+		}
+	}
+	return lengths
+}
+
+// spirvHasConstant reports whether the module declares a 32-bit OpConstant
+// with value.
+func spirvHasConstant(t *testing.T, module []byte, value uint32) bool {
+	t.Helper()
+	const opConstant = 43
+	for _, instruction := range spirvInstructions(t, module) {
+		if instruction[0]&0xffff == opConstant && len(instruction) == 4 && instruction[3] == value {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCompileWithOverridesSetsWorkgroupSize(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	module, err := Compile(testshaders.OverrideWorkgroup, WithOverrides(map[string]float64{"S": 16}))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if size, ok := spirvLocalSize(t, module); !ok || size != [3]uint32{16, 1, 1} {
+		t.Fatalf("LocalSize = %v, %v, want [16 1 1]", size, ok)
+	}
+	defaults, err := Compile(testshaders.OverrideWorkgroup)
+	if err != nil {
+		t.Fatalf("Compile with defaults: %v", err)
+	}
+	if size, ok := spirvLocalSize(t, defaults); !ok || size != [3]uint32{8, 1, 1} {
+		t.Fatalf("default LocalSize = %v, %v, want [8 1 1]", size, ok)
+	}
+}
+
+// One source compiled with two value sets gives two modules, and the cache
+// returns each again without adding an entry.
+func TestCompileWithOverridesCachesPerValueSet(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	sixteen, err := Compile(testshaders.OverrideWorkgroup, WithOverrides(map[string]float64{"S": 16}))
+	if err != nil {
+		t.Fatalf("Compile S=16: %v", err)
+	}
+	thirtyTwo, err := Compile(testshaders.OverrideWorkgroup, WithOverrides(map[string]float64{"S": 32}))
+	if err != nil {
+		t.Fatalf("Compile S=32: %v", err)
+	}
+	if bytes.Equal(sixteen, thirtyTwo) {
+		t.Fatal("two values compiled to the same module")
+	}
+	if got := cachedModuleCount(); got != 2 {
+		t.Fatalf("cached modules = %d, want 2", got)
+	}
+	for value, want := range map[float64][]byte{16: sixteen, 32: thirtyTwo} {
+		again, err := Compile(testshaders.OverrideWorkgroup, WithOverrides(map[string]float64{"S": value}))
+		if err != nil {
+			t.Fatalf("Compile S=%v again: %v", value, err)
+		}
+		if !bytes.Equal(again, want) {
+			t.Fatalf("S=%v compiled again to different bytes", value)
+		}
+	}
+	if got := cachedModuleCount(); got != 2 {
+		t.Fatalf("cached modules after recompiling = %d, want 2", got)
+	}
+}
+
+func TestWithOverridesCopiesValues(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	values := map[string]float64{"S": 16}
+	option := WithOverrides(values)
+	values["S"] = 32
+	module, err := Compile(testshaders.OverrideWorkgroup, option)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if size, ok := spirvLocalSize(t, module); !ok || size != [3]uint32{16, 1, 1} {
+		t.Fatalf("LocalSize = %v, %v, want the value at option creation [16 1 1]", size, ok)
+	}
+}
+
+// Two equal maps built in different insertion orders compile once. With one
+// key any encoding is canonical, so eight keys make Go's randomized map
+// iteration order differ between the two.
+func TestCompileWithOverridesEncodingIsCanonical(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	keys := []string{"a", "b", "c", "d", "e", "f", "g", "7"}
+	forward := map[string]float64{}
+	for index, key := range keys {
+		forward[key] = float64(10 + index)
+	}
+	backward := map[string]float64{}
+	for index := len(keys) - 1; index >= 0; index-- {
+		backward[keys[index]] = float64(10 + index)
+	}
+	if encodeOverrides(forward) != encodeOverrides(backward) {
+		t.Fatal("equal maps encode differently")
+	}
+	first, err := Compile(testshaders.OverrideSet, WithOverrides(forward))
+	if err != nil {
+		t.Fatalf("Compile forward: %v", err)
+	}
+	second, err := Compile(testshaders.OverrideSet, WithOverrides(backward))
+	if err != nil {
+		t.Fatalf("Compile backward: %v", err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Fatal("equal maps compiled to different bytes")
+	}
+	if got := cachedModuleCount(); got != 1 {
+		t.Fatalf("cached modules = %d, want 1", got)
+	}
+}
+
+// The cache is looked up before the compiler sees the keys, so no key that
+// contains separator-like characters may reach another set's cached module.
+func TestCompileWithOverridesKeysCannotAlias(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	if _, err := Compile(testshaders.OverrideSet, WithOverrides(map[string]float64{"a": 1, "b": 2})); err != nil {
+		t.Fatalf("Compile a=1 b=2: %v", err)
+	}
+	_, err := Compile(testshaders.OverrideSet, WithOverrides(map[string]float64{"a=1;b": 2}))
+	var compileErr *CompileError
+	if !errors.As(err, &compileErr) || !errors.Is(err, ErrOverrideNotFound) || compileErr.Key != "a=1;b" {
+		t.Fatalf("aliasing key error = %v, want ErrOverrideNotFound for key \"a=1;b\"", err)
+	}
+	for _, sets := range [][2]map[string]float64{
+		{{"a": 1, "b": 2}, {"a=1;b": 2}},
+		{{"ab": 1}, {"a": 1, "b": 1}},
+		{{"": 0}, nil},
+		{{"a": 0}, {"a": math.Copysign(0, -1)}},
+	} {
+		if encodeOverrides(sets[0]) == encodeOverrides(sets[1]) {
+			t.Fatalf("%v and %v encode alike", sets[0], sets[1])
+		}
+	}
+}
+
+// An override without a default sizes a workgroup array; the array type gets
+// the supplied length.
+func TestCompileWithOverridesSizesWorkgroupArray(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	for _, length := range []uint32{37, 64} {
+		module, err := Compile(testshaders.OverrideArray, WithOverrides(map[string]float64{"N": float64(length)}))
+		if err != nil {
+			t.Fatalf("Compile N=%d: %v", length, err)
+		}
+		if lengths := spirvConstantArrayLengths(t, module); !slices.Contains(lengths, length) {
+			t.Fatalf("N=%d: array lengths = %v, want one of %d", length, lengths, length)
+		}
+	}
+}
+
+func TestCompileWithOverridesSetsIDOverride(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	defaults, err := Compile(testshaders.OverrideSet)
+	if err != nil {
+		t.Fatalf("Compile with defaults: %v", err)
+	}
+	if spirvHasConstant(t, defaults, 80) {
+		t.Fatal("default module already holds the constant 80")
+	}
+	module, err := Compile(testshaders.OverrideSet, WithOverrides(map[string]float64{"7": 80}))
+	if err != nil {
+		t.Fatalf("Compile with key \"7\": %v", err)
+	}
+	if !spirvHasConstant(t, module, 80) {
+		t.Fatal("key \"7\" did not set the @id(7) override to 80")
+	}
+	_, err = Compile(testshaders.OverrideSet, WithOverrides(map[string]float64{"h": 80}))
+	var compileErr *CompileError
+	if !errors.As(err, &compileErr) || !errors.Is(err, ErrOverrideNotFound) || compileErr.Key != "h" {
+		t.Fatalf("name of an @id override error = %v, want ErrOverrideNotFound for key \"h\"", err)
+	}
+}
+
+func TestCompileWithOverridesReportsErrors(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	tests := []struct {
+		name    string
+		options []Option
+		key     string
+		want    error
+	}{
+		{name: "no overrides", key: "N", want: ErrOverrideMissingValue},
+		{name: "empty overrides", options: []Option{WithOverrides(map[string]float64{})}, key: "N", want: ErrOverrideMissingValue},
+		{name: "other key only", options: []Option{WithOverrides(map[string]float64{"BIAS": 1})}, key: "N", want: ErrOverrideMissingValue},
+		{name: "unknown key", options: []Option{WithOverrides(map[string]float64{"N": 37, "M": 1})}, key: "M", want: ErrOverrideNotFound},
+		{name: "negative", options: []Option{WithOverrides(map[string]float64{"N": -1})}, key: "N", want: ErrOverrideValueOutOfRange},
+		{name: "above u32", options: []Option{WithOverrides(map[string]float64{"N": 4294967296})}, key: "N", want: ErrOverrideValueOutOfRange},
+		{name: "NaN", options: []Option{WithOverrides(map[string]float64{"N": math.NaN()})}, key: "N", want: ErrOverrideValueNotFinite},
+		{name: "infinity", options: []Option{WithOverrides(map[string]float64{"N": math.Inf(1)})}, key: "N", want: ErrOverrideValueNotFinite},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resetModuleCache()
+			_, err := Compile(testshaders.OverrideArray, test.options...)
+			var compileErr *CompileError
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("Compile error = %v, want *CompileError", err)
+			}
+			if compileErr.Stage != CompileStageOverrides || compileErr.Key != test.key || !errors.Is(err, test.want) {
+				t.Fatalf("Compile error = stage %q key %q err %v, want stage %q key %q err %v",
+					compileErr.Stage, compileErr.Key, compileErr.Err, CompileStageOverrides, test.key, test.want)
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("%q", test.key)) {
+				t.Fatalf("message %q does not name the key %q", err, test.key)
+			}
+			if got := cachedModuleCount(); got != 0 {
+				t.Fatalf("failed compilation cached %d modules", got)
+			}
+		})
+	}
+
+	// A failure that concerns no single key belongs to the overrides stage
+	// too, without a key or an error to match.
+	_, err := Compile(testshaders.OverrideWorkgroup, WithOverrides(map[string]float64{"S": 0}))
+	var compileErr *CompileError
+	if !errors.As(err, &compileErr) || compileErr.Stage != CompileStageOverrides ||
+		compileErr.Key != "" || compileErr.Err != nil || !strings.Contains(compileErr.Message, "workgroup_size") {
+		t.Fatalf("zero workgroup size error = %#v, want a keyless overrides failure", compileErr)
+	}
+}
+
+// A fractional value for an integer override is truncated toward zero
+// before the range check, as WebGPU converts pipeline constants.
+func TestCompileWithOverridesTruncatesFractionalIntegers(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	compile := func(value float64) []byte {
+		t.Helper()
+		module, err := Compile(testshaders.OverrideWorkgroup, WithOverrides(map[string]float64{"S": value}))
+		if err != nil {
+			t.Fatalf("Compile S=%v: %v", value, err)
+		}
+		return module
+	}
+	if !bytes.Equal(compile(16.75), compile(16)) {
+		t.Fatal("S=16.75 differs from S=16")
+	}
+	_, err := Compile(testshaders.OverrideArray, WithOverrides(map[string]float64{"N": 37, "BIAS": -0.5}))
+	if err != nil {
+		t.Fatalf("BIAS=-0.5: %v", err)
+	}
+	_, err = Compile(testshaders.OverrideArray, WithOverrides(map[string]float64{"N": 37, "BIAS": -1.5}))
+	if !errors.Is(err, ErrOverrideValueOutOfRange) {
+		t.Fatalf("BIAS=-1.5 error = %v, want ErrOverrideValueOutOfRange", err)
+	}
+}
+
+// The overrides path repeats naga.CompileWithOptions with override values
+// added. Without values both must produce the same bytes and messages for
+// every test shader and for a syntax error, so the paths cannot drift apart.
+func TestCompileWithOverridesMatchesDefaultPath(t *testing.T) {
+	entries, err := testshaders.Files.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read test shaders: %v", err)
+	}
+	sources := map[string]string{"syntax error": "not wgsl"}
+	for _, entry := range entries {
+		source, err := testshaders.Files.ReadFile(entry.Name())
+		if err != nil {
+			t.Fatalf("read %s: %v", entry.Name(), err)
+		}
+		sources[entry.Name()] = string(source)
+	}
+	for _, config := range []compileConfig{
+		defaultCompileConfig(),
+		{version: SPIRV1_0, debug: true},
+		{version: SPIRV1_3, skipValidation: true},
+	} {
+		for name, source := range sources {
+			options := config.nagaOptions()
+			want, wantErr := naga.CompileWithOptions(source, options)
+			got, gotErr := compileWithOverrides(source, options, nil)
+			switch {
+			case wantErr == nil && gotErr == nil:
+				if !bytes.Equal(got, want) {
+					t.Fatalf("%s with %+v: overrides path bytes differ", name, config)
+				}
+			case wantErr != nil && gotErr != nil:
+				if got, want := gotErr.Error(), compilerError(wantErr).Error(); got != want {
+					t.Fatalf("%s with %+v: overrides path error %q, want %q", name, config, got, want)
+				}
+			default:
+				t.Fatalf("%s with %+v: default path error %v, overrides path error %v", name, config, wantErr, gotErr)
+			}
+		}
+	}
+}
+
+func TestCompileWithOverridesPassesSPIRVValidation(t *testing.T) {
+	validator, err := exec.LookPath("spirv-val")
+	if err != nil {
+		t.Skip("spirv-val is not installed")
+	}
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	cases := []struct {
+		name      string
+		source    string
+		overrides map[string]float64
+	}{
+		{name: "workgroup array", source: testshaders.OverrideArray, overrides: map[string]float64{"N": 37, "BIAS": 2}},
+		{name: "workgroup size", source: testshaders.OverrideWorkgroup, overrides: map[string]float64{"S": 16}},
+		{name: "every override and an id", source: testshaders.OverrideSet,
+			overrides: map[string]float64{"a": 11, "b": 12, "c": 13, "d": 14, "e": 15, "f": 16, "g": 17, "7": 18}},
+	}
+	for _, test := range cases {
+		module, err := Compile(test.source, WithOverrides(test.overrides))
+		if err != nil {
+			t.Fatalf("%s: Compile: %v", test.name, err)
+		}
+		command := exec.Command(validator, "--target-env", "vulkan1.1", "-")
+		command.Stdin = bytes.NewReader(module)
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("%s: spirv-val: %v\n%s", test.name, err, output)
+		}
+	}
+}
+
+func TestCompileWithOverridesConcurrently(t *testing.T) {
+	t.Cleanup(resetModuleCache)
+	resetModuleCache()
+	const workers = 16
+	modules := make([][]byte, workers)
+	failures := make([]error, workers)
+	var group sync.WaitGroup
+	for index := range workers {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			size := float64(index%8 + 1)
+			modules[index], failures[index] = Compile(testshaders.OverrideWorkgroup,
+				WithOverrides(map[string]float64{"S": size}))
+		}()
+	}
+	group.Wait()
+	for index := range workers {
+		if failures[index] != nil {
+			t.Fatalf("worker %d: %v", index, failures[index])
+		}
+		want := uint32(index%8 + 1)
+		if size, ok := spirvLocalSize(t, modules[index]); !ok || size != [3]uint32{want, 1, 1} {
+			t.Fatalf("worker %d: LocalSize = %v, %v, want [%d 1 1]", index, size, ok, want)
+		}
+	}
 }

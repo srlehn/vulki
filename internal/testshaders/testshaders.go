@@ -2,7 +2,13 @@
 // compile, one file per shader, so editors can highlight and check them.
 package testshaders
 
-import _ "embed"
+import "embed"
+
+// Files holds every shader of the package, named by file, so a test can
+// cover all of them.
+//
+//go:embed *.wgsl
+var Files embed.FS
 
 // DoubleKernel writes binding 0 doubled into binding 1, both 64 f32 values,
 // in one workgroup of 64 invocations.
@@ -62,6 +68,21 @@ var Int16Storage string
 //
 //go:embed out_of_bounds_index.wgsl
 var OutOfBoundsIndex string
+
+// OverrideArray sizes a workgroup array with the override N, which has no
+// default, and stores N plus the override BIAS, whose default is 0, and the
+// array's observed length in the two u32 values of binding 0, when the first
+// u32 of binding 1 is past the end.
+//
+//go:embed override_array.wgsl
+var OverrideArray string
+
+// OverrideSet declares the overrides a to g and h with @id(7), whose
+// defaults are 1 to 8, and stores their values in the eight u32 values of
+// binding 0.
+//
+//go:embed override_set.wgsl
+var OverrideSet string
 
 // OverrideWorkgroup sizes its workgroup with an override whose default is 8
 // and stores that value at each global invocation of binding 0.
