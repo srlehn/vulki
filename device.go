@@ -107,6 +107,15 @@ type Limits struct {
 	// report SubgroupSize for both. They are zero exactly when SubgroupSize is.
 	MinSubgroupSize uint32
 	MaxSubgroupSize uint32
+	// MaxComputeWorkgroupSubgroups is the maximum number of subgroups in one
+	// compute workgroup when KernelOptions.RequiredSubgroupSize pins the
+	// subgroup size, so a pinned kernel's workgroup may have at most
+	// RequiredSubgroupSize times this many invocations. It is the physical
+	// device's report and stays set when RequiredSubgroupSizeSupported is
+	// false. It is zero when the device does not report subgroup size control,
+	// which happens below Vulkan 1.3, without the query, or with an unusable
+	// report; zero means unknown, not unlimited.
+	MaxComputeWorkgroupSubgroups uint32
 	// SubgroupOperations reports the subgroup operation classes the device
 	// supports. It is zero when subgroup properties are unknown.
 	SubgroupOperations SubgroupFeatures
@@ -663,6 +672,9 @@ type subgroupInfo struct {
 	minSize    uint32
 	maxSize    uint32
 	operations SubgroupFeatures
+	// maxWorkgroupSubgroups bounds the subgroups in one workgroup whose
+	// pipeline pins the subgroup size. Zero means not reported.
+	maxWorkgroupSubgroups uint32
 	// sizeStages lists the shader stages that accept a required subgroup size.
 	sizeStages vk.ShaderStageFlags
 	// fullSubgroups and requiredSize report the enabled device capabilities
@@ -702,6 +714,7 @@ func readSubgroupInfo(
 		return info
 	}
 	info.minSize, info.maxSize = sizeControl.MinSubgroupSize, sizeControl.MaxSubgroupSize
+	info.maxWorkgroupSubgroups = sizeControl.MaxComputeWorkgroupSubgroups
 	info.sizeStages = sizeControl.RequiredSubgroupSizeStages
 	return info
 }
@@ -734,6 +747,7 @@ func deviceInfoSnapshot(
 			SubgroupSize:                    subgroups.size,
 			MinSubgroupSize:                 subgroups.minSize,
 			MaxSubgroupSize:                 subgroups.maxSize,
+			MaxComputeWorkgroupSubgroups:    subgroups.maxWorkgroupSubgroups,
 			SubgroupOperations:              subgroups.operations,
 			FullSubgroupsSupported:          subgroups.fullSubgroups,
 			RequiredSubgroupSizeSupported:   subgroups.requiredSize,

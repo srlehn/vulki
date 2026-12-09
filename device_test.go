@@ -257,7 +257,9 @@ func TestReadSubgroupInfoGatesOnVulkanVersion(t *testing.T) {
 		},
 		subgroupSizeControl: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool) {
 			sizeControlCalls++
-			return vk.PhysicalDeviceSubgroupSizeControlProperties{MinSubgroupSize: 8, MaxSubgroupSize: 64}, true
+			return vk.PhysicalDeviceSubgroupSizeControlProperties{
+				MinSubgroupSize: 8, MaxSubgroupSize: 64, MaxComputeWorkgroupSubgroups: 4,
+			}, true
 		},
 	}
 
@@ -279,7 +281,10 @@ func TestReadSubgroupInfoGatesOnVulkanVersion(t *testing.T) {
 		t.Fatalf("size control queried %d times below Vulkan 1.3", sizeControlCalls)
 	}
 
-	want = subgroupInfo{size: 32, minSize: 8, maxSize: 64, operations: SubgroupBasic | SubgroupBallot}
+	want = subgroupInfo{
+		size: 32, minSize: 8, maxSize: 64, operations: SubgroupBasic | SubgroupBallot,
+		maxWorkgroupSubgroups: 4,
+	}
 	if got := readSubgroupInfo(hooks, nil, 1, vk.MakeAPIVersion(1, 3, 0)); got != want {
 		t.Fatalf("Vulkan 1.3 info = %+v, want %+v", got, want)
 	}
@@ -307,17 +312,45 @@ func TestReadSubgroupInfoIgnoresUnusableReports(t *testing.T) {
 		t.Fatalf("zero-size info = %+v, want zero", got)
 	}
 
-	inconsistent := openHooks{
-		subgroupProperties: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupProperties, bool) {
-			return vk.PhysicalDeviceSubgroupProperties{SubgroupSize: 16}, true
+	// A size-control report that is absent or unusable leaves every value from
+	// it unset, the workgroup subgroup bound included.
+	want := subgroupInfo{size: 16, minSize: 16, maxSize: 16}
+	sizeControlReports := []struct {
+		name     string
+		report   vk.PhysicalDeviceSubgroupSizeControlProperties
+		reported bool
+	}{
+		{
+			name: "query unavailable", reported: false,
+			report: vk.PhysicalDeviceSubgroupSizeControlProperties{
+				MinSubgroupSize: 8, MaxSubgroupSize: 32, MaxComputeWorkgroupSubgroups: 4,
+			},
 		},
-		subgroupSizeControl: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool) {
-			return vk.PhysicalDeviceSubgroupSizeControlProperties{MinSubgroupSize: 32, MaxSubgroupSize: 16}, true
+		{
+			name: "zero minimum", reported: true,
+			report: vk.PhysicalDeviceSubgroupSizeControlProperties{
+				MinSubgroupSize: 0, MaxSubgroupSize: 32, MaxComputeWorkgroupSubgroups: 4,
+			},
+		},
+		{
+			name: "maximum below minimum", reported: true,
+			report: vk.PhysicalDeviceSubgroupSizeControlProperties{
+				MinSubgroupSize: 32, MaxSubgroupSize: 16, MaxComputeWorkgroupSubgroups: 4,
+			},
 		},
 	}
-	want := subgroupInfo{size: 16, minSize: 16, maxSize: 16}
-	if got := readSubgroupInfo(inconsistent, nil, 1, vk.MakeAPIVersion(1, 3, 0)); got != want {
-		t.Fatalf("inconsistent size control info = %+v, want %+v", got, want)
+	for _, test := range sizeControlReports {
+		hooks := openHooks{
+			subgroupProperties: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupProperties, bool) {
+				return vk.PhysicalDeviceSubgroupProperties{SubgroupSize: 16}, true
+			},
+			subgroupSizeControl: func(*vk.InstanceFuncs, vk.PhysicalDevice) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool) {
+				return test.report, test.reported
+			},
+		}
+		if got := readSubgroupInfo(hooks, nil, 1, vk.MakeAPIVersion(1, 3, 0)); got != want {
+			t.Fatalf("%s: info = %+v, want %+v", test.name, got, want)
+		}
 	}
 }
 
@@ -462,20 +495,23 @@ func TestDeviceReportsSubgroupCapabilitiesInLimits(t *testing.T) {
 		sizeStages        vk.ShaderStageFlags
 		wantFullSubgroups bool
 		wantRequiredSize  bool
+		// wantWorkgroupSubgroups is the physical device's report, kept even
+		// when a pinned size is unsupported.
+		wantWorkgroupSubgroups uint32
 	}{
 		{
 			name: "both features", deviceVersion: vk.MakeAPIVersion(1, 3, 0), queryReports: true,
 			fullSubgroups: true, sizeControl: true, sizeStages: vk.ShaderStageComputeBit,
-			wantFullSubgroups: true, wantRequiredSize: true,
+			wantFullSubgroups: true, wantRequiredSize: true, wantWorkgroupSubgroups: 4,
 		},
 		{
 			name: "full subgroups only", deviceVersion: vk.MakeAPIVersion(1, 3, 0), queryReports: true,
 			fullSubgroups: true, sizeStages: vk.ShaderStageComputeBit,
-			wantFullSubgroups: true,
+			wantFullSubgroups: true, wantWorkgroupSubgroups: 4,
 		},
 		{
 			name: "size control without the compute stage", deviceVersion: vk.MakeAPIVersion(1, 3, 0),
-			queryReports: true, sizeControl: true,
+			queryReports: true, sizeControl: true, wantWorkgroupSubgroups: 4,
 		},
 		{
 			name: "below Vulkan 1.3", deviceVersion: vk.MakeAPIVersion(1, 1, 0), queryReports: true,
@@ -504,9 +540,10 @@ func TestDeviceReportsSubgroupCapabilitiesInLimits(t *testing.T) {
 				*vk.InstanceFuncs, vk.PhysicalDevice,
 			) (vk.PhysicalDeviceSubgroupSizeControlProperties, bool) {
 				return vk.PhysicalDeviceSubgroupSizeControlProperties{
-					MinSubgroupSize:            4,
-					MaxSubgroupSize:            32,
-					RequiredSubgroupSizeStages: test.sizeStages,
+					MinSubgroupSize:              4,
+					MaxSubgroupSize:              32,
+					MaxComputeWorkgroupSubgroups: 4,
+					RequiredSubgroupSizeStages:   test.sizeStages,
 				}, true
 			}
 			hooks.subgroupSizeControlFeatures = func(
@@ -535,6 +572,10 @@ func TestDeviceReportsSubgroupCapabilitiesInLimits(t *testing.T) {
 			if limits.RequiredSubgroupSizeSupported != test.wantRequiredSize {
 				t.Fatalf("RequiredSubgroupSizeSupported = %v, want %v",
 					limits.RequiredSubgroupSizeSupported, test.wantRequiredSize)
+			}
+			if limits.MaxComputeWorkgroupSubgroups != test.wantWorkgroupSubgroups {
+				t.Fatalf("MaxComputeWorkgroupSubgroups = %d, want %d",
+					limits.MaxComputeWorkgroupSubgroups, test.wantWorkgroupSubgroups)
 			}
 			if limits.FullSubgroupsSupported != device.state.fullSubgroups {
 				t.Fatal("reported full subgroup support disagrees with the enabled feature")
@@ -571,12 +612,38 @@ func TestDeviceReportsSubgroupLimitsDirectVulkan(t *testing.T) {
 	if limits.SubgroupOperations&SubgroupBasic == 0 {
 		t.Fatalf("subgroup operations = %#x, want at least basic support", limits.SubgroupOperations)
 	}
+
+	// Subgroup size control is a physical-device query that needs Vulkan 1.3 in
+	// both the instance and the device, as Open requests it. Where both have
+	// it, Limits must report the bound of a direct query, and the bound is at
+	// least one subgroup.
+	global, err := vk.LoadGlobalFuncs(device.state.loader)
+	if err != nil {
+		t.Fatalf("load global Vulkan functions: %v", err)
+	}
+	version := min(global.InstanceVersion(), device.Info().APIVersion)
+	if version >= vk.MakeAPIVersion(1, 3, 0) {
+		sizeControl, ok := device.state.instanceFns.GetPhysicalDeviceSubgroupSizeControlProperties(device.state.physical)
+		if !ok {
+			t.Fatal("Vulkan 1.3 device reported no subgroup size control properties")
+		}
+		if sizeControl.MaxComputeWorkgroupSubgroups == 0 {
+			t.Fatal("direct query reported maxComputeWorkgroupSubgroups 0")
+		}
+		if limits.MaxComputeWorkgroupSubgroups != sizeControl.MaxComputeWorkgroupSubgroups {
+			t.Fatalf("MaxComputeWorkgroupSubgroups = %d, direct query reports %d",
+				limits.MaxComputeWorkgroupSubgroups, sizeControl.MaxComputeWorkgroupSubgroups)
+		}
+	} else if limits.MaxComputeWorkgroupSubgroups != 0 {
+		t.Fatalf("MaxComputeWorkgroupSubgroups = %d below Vulkan 1.3, want 0", limits.MaxComputeWorkgroupSubgroups)
+	}
 	t.Logf("adapter %q Vulkan %d.%d subgroup size %d (%d to %d) operations %#x"+
-		" full subgroups %v required size %v",
+		" full subgroups %v required size %v max workgroup subgroups %d",
 		device.Info().AdapterName,
 		vk.APIVersionMajor(device.Info().APIVersion), vk.APIVersionMinor(device.Info().APIVersion),
 		limits.SubgroupSize, limits.MinSubgroupSize, limits.MaxSubgroupSize, limits.SubgroupOperations,
-		limits.FullSubgroupsSupported, limits.RequiredSubgroupSizeSupported)
+		limits.FullSubgroupsSupported, limits.RequiredSubgroupSizeSupported,
+		limits.MaxComputeWorkgroupSubgroups)
 }
 
 func TestZeroDeviceIsClosedAndSafe(t *testing.T) {
