@@ -391,9 +391,20 @@ const (
 // resources retained until the Device is closed, unless Recording.Close waits
 // for it.
 type Submission struct {
-	mu          sync.Mutex
-	device      *Device
-	childID     uint64
+	// observeMu admits one observer at a time to the fence wait and to
+	// completion. Wait holds it while blocked on the fence; Poll only tries
+	// it, so Poll never waits behind a blocked Wait.
+	observeMu sync.Mutex
+	// mu guards spans, observed, state, and result, the published outcome.
+	// It is held only to publish or read that outcome, never across a driver
+	// call or the reading of downloads.
+	mu      sync.Mutex
+	device  *Device
+	childID uint64
+	// fence, reservation, and recordings belong to the observer holding
+	// observeMu during its device operation, and otherwise to device close,
+	// which waits for every device operation to end before it closes the
+	// submission.
 	fence       *fenceResource
 	reservation *submissionReservation
 	recordings  []*Recorder
@@ -646,7 +657,9 @@ func (s *Submission) Wait() error {
 
 // Poll reports whether the submission has completed, without blocking. When it
 // returns true the submission result is final and recorded download
-// destinations are filled.
+// destinations are filled. While another Wait or Poll is waiting for the
+// fence or completing the submission, Poll reports false and a nil error
+// instead of waiting for it; once completion is published it reports true.
 func (s *Submission) Poll() (bool, error) {
 	return s.observe(false)
 }
@@ -655,10 +668,14 @@ func (s *Submission) observe(block bool) (bool, error) {
 	if s == nil {
 		return false, fmt.Errorf("vulki: submission is not tracked")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state == submissionDone || s.state == submissionUnknown {
-		return true, s.result
+	if block {
+		s.observeMu.Lock()
+	} else if !s.observeMu.TryLock() {
+		return s.published()
+	}
+	defer s.observeMu.Unlock()
+	if done, err := s.published(); done {
+		return true, err
 	}
 	state, err := s.device.beginOperation()
 	if err != nil {
@@ -688,16 +705,24 @@ func (s *Submission) observe(block bool) (bool, error) {
 			recorder.markReplayUnknown()
 		}
 		s.recordings = nil
+		result := fmt.Errorf("vulki: wait for submission completion: %w", err)
+		s.mu.Lock()
 		s.state = submissionUnknown
-		s.result = fmt.Errorf("vulki: wait for submission completion: %w", err)
-		return true, s.result
+		s.result = result
+		s.mu.Unlock()
+		return true, result
 	}
 	s.device.releaseSubmission(s.reservation)
 	s.reservation = nil
+	var spans []recordingSpans
+	var reseal, release []*Recorder
 	var completionErrors []error
 	for _, recorder := range s.recordings {
-		spans, err := recorder.completeReplay(state)
-		s.spans = append(s.spans, spans)
+		recorderSpans, pending, err := recorder.completeReplay(state)
+		spans = append(spans, recorderSpans)
+		if pending {
+			reseal = append(reseal, recorder)
+		}
 		if err != nil {
 			completionErrors = append(completionErrors, err)
 		}
@@ -707,11 +732,36 @@ func (s *Submission) observe(block bool) (bool, error) {
 		completionErrors = append(completionErrors, err)
 	}
 	s.fence = nil
+	result := errors.Join(completionErrors...)
+	// Reusable recordings become submittable in the same critical section
+	// that publishes completion, so Poll never reports false for a
+	// submission whose recording has already been submitted again.
+	s.mu.Lock()
+	for _, recorder := range reseal {
+		if recorder.sealReplay() {
+			release = append(release, recorder)
+		}
+	}
+	s.spans = spans
 	s.observed = true
 	s.state = submissionDone
-	s.result = errors.Join(completionErrors...)
+	s.result = result
+	s.mu.Unlock()
+	for _, recorder := range release {
+		recorder.releaseReplay(state)
+	}
 	s.device.removeChild(s.childID)
-	return true, s.result
+	return true, result
+}
+
+// published reports the outcome an observer or device close has published.
+func (s *Submission) published() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == submissionDone || s.state == submissionUnknown {
+		return true, s.result
+	}
+	return false, nil
 }
 
 // Timestamps returns the labeled GPU timing spans that recording measured in
@@ -751,29 +801,33 @@ func (s *Submission) closeFromDevice() error {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.state == submissionDone {
+		s.mu.Unlock()
 		return nil
 	}
 	s.device.mu.Lock()
 	state := s.device.state
 	s.device.mu.Unlock()
 	if state == nil {
+		s.mu.Unlock()
 		return fmt.Errorf("vulki: submission owner is closed")
-	}
-	s.device.releaseSubmission(s.reservation)
-	s.reservation = nil
-	if s.fence != nil {
-		s.device.discardFenceResource(state, s.fence)
-		s.fence = nil
 	}
 	if s.state == submissionPending {
 		s.result = fmt.Errorf("vulki: device closed before submission completion was observed")
 	}
 	s.state = submissionDone
+	reservation, fence := s.reservation, s.fence
+	s.reservation, s.fence = nil, nil
 	// Recordings are device children of their own and are released by device
 	// close in whatever state they are in.
 	s.recordings = nil
+	s.mu.Unlock()
+	// The outcome is published first and the fence destroyed without the
+	// result mutex, so a concurrent Poll does not wait for the driver.
+	s.device.releaseSubmission(reservation)
+	if fence != nil {
+		s.device.discardFenceResource(state, fence)
+	}
 	return nil
 }
 

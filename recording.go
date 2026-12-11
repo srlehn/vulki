@@ -194,7 +194,9 @@ func (rec *Recording) Submit() (*Submission, error) {
 //
 // When completion cannot be established, Close returns an error matching
 // ErrDeviceUnavailable and the resources stay retained until the Device is
-// closed. Repeated calls return nil.
+// closed. If device shutdown has already taken over a pending recording,
+// Close can return a shutdown error before the device releases it.
+// Repeated calls after release return nil.
 func (rec *Recording) Close() error {
 	if rec == nil || rec.recorder == nil {
 		return nil
@@ -227,15 +229,17 @@ func (rec *Recording) Close() error {
 		r.closing = true
 		submission := r.inflight
 		r.mu.Unlock()
-		if submission != nil {
-			_ = submission.Wait()
-		}
+		waitErr := submission.Wait()
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.state == recorderUnknown {
+		switch r.state {
+		case recorderUnknown:
 			return errRecordingUnknown()
+		case recorderPending:
+			return waitErr
+		default:
+			return r.releaseErr
 		}
-		return r.releaseErr
 	case recorderUnknown:
 		r.mu.Unlock()
 		return errRecordingUnknown()
@@ -279,29 +283,61 @@ func (r *Recorder) requireSubmittable() error {
 }
 
 // completeReplay reads the timestamps and downloads of one completed
-// submission. A reusable recording returns to the sealed state so it can be
-// submitted again; a one-shot recording, or one closed while in flight,
-// releases its resources. A recording closed while in flight leaves its
-// download destinations untouched.
-func (r *Recorder) completeReplay(state *deviceState) (recordingSpans, error) {
+// submission. A one-shot recording, or one closed while in flight, releases
+// its resources, and a recording closed while in flight leaves its download
+// destinations untouched. A reusable recording stays pending with its
+// submission in flight, and reseal reports that sealReplay must still return
+// it to the sealed state.
+func (r *Recorder) completeReplay(state *deviceState) (spans recordingSpans, reseal bool, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	result := recordingSpans{recorder: r}
+	spans = recordingSpans{recorder: r}
 	if r.state != recorderPending {
-		return result, nil
+		return spans, false, nil
 	}
-	r.inflight = nil
-	result.spans, result.err = r.readTimestampSpans(state)
+	spans.spans, spans.err = r.readTimestampSpans(state)
 	var readErr error
 	if !r.closing {
 		readErr = r.readDownloads(state)
 	}
 	if r.reusable && !r.closing {
-		r.state = recorderSealed
-		return result, readErr
+		return spans, true, readErr
 	}
+	r.inflight = nil
 	r.releaseErr = r.finish(state, recorderClosed, recorderRecycleCommands, recorderRecycleTransfers)
-	return result, errors.Join(readErr, r.releaseErr)
+	return spans, false, errors.Join(readErr, r.releaseErr)
+}
+
+// sealReplay makes a reusable recording that completeReplay kept pending
+// submittable again. The submission calls it while publishing its outcome,
+// so the recording never accepts a new Submit while Poll of its previous
+// submission still reports false. If Close began meanwhile, the recording
+// stays pending and sealReplay reports that releaseReplay must release it.
+func (r *Recorder) sealReplay() (release bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != recorderPending {
+		return false
+	}
+	if r.closing {
+		return true
+	}
+	r.inflight = nil
+	r.state = recorderSealed
+	return false
+}
+
+// releaseReplay releases a recording that Close began to close after its
+// submission completed. Close waits for this through Submission.Wait and
+// reports the release error.
+func (r *Recorder) releaseReplay(state *deviceState) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != recorderPending {
+		return
+	}
+	r.inflight = nil
+	r.releaseErr = r.finish(state, recorderClosed, recorderRecycleCommands, recorderRecycleTransfers)
 }
 
 // markReplayUnknown records that completion of the in-flight submission could

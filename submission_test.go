@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2388,6 +2389,67 @@ func TestCloseCompletesAgainstAWaitingUploadAndAClaimedSubmit(t *testing.T) {
 	fixture.requireNoNativeLeaks(t)
 }
 
+func TestPollReturnsWhileWaitIsInDriver(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	recorder, err := device.NewRecorder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	submission, err := sealAndSubmit(recorder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	release := closeChannelOnce(unblock)
+	defer release()
+	var waits, resets int
+	device.state.ops.waitForFences = func(*vk.DeviceFuncs, vk.Device, []vk.Fence, bool, uint64) error {
+		waits++
+		close(entered)
+		<-unblock
+		return nil
+	}
+	device.state.ops.resetFences = func(*vk.DeviceFuncs, vk.Device, []vk.Fence) error {
+		resets++
+		return nil
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- submission.Wait() }()
+	select {
+	case <-entered:
+	case <-time.After(submissionTestTimeout):
+		t.Fatal("Wait did not reach the fence")
+	}
+	polled := make(chan error, 1)
+	go func() {
+		done, err := submission.Poll()
+		if done || err != nil {
+			polled <- fmt.Errorf("Poll = %v, %v, want false and nil", done, err)
+			return
+		}
+		polled <- nil
+	}()
+	if err := receiveError(t, polled, "concurrent Poll"); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := receiveError(t, waited, "Wait completion"); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := submission.Poll(); !done || err != nil || waits != 1 || resets != 1 {
+		t.Fatalf("final Poll = %v, %v, fence waits=%d and resets=%d", done, err, waits, resets)
+	}
+	// Once completion is published, a Poll that finds another observer in
+	// progress still reports it.
+	submission.observeMu.Lock()
+	done, err := submission.Poll()
+	submission.observeMu.Unlock()
+	if !done || err != nil {
+		t.Fatalf("Poll beside another observer after completion = %v, %v, want true and nil", done, err)
+	}
+}
+
 func TestDeviceCloseReleasesRecordingBeforeLaterDependencies(t *testing.T) {
 	for _, pending := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pending=%t", pending), func(t *testing.T) {
@@ -2448,6 +2510,14 @@ func TestDeviceCloseReleasesRecordingBeforeLaterDependencies(t *testing.T) {
 			case <-time.After(submissionTestTimeout):
 				t.Fatal("Device.Close did not reach its idle wait")
 			}
+			if pending {
+				if err := recording.Close(); err == nil || !strings.Contains(err.Error(), "device is closed") {
+					t.Fatalf("Recording.Close during shutdown = %v, want shutdown error", err)
+				}
+				if recorder.state != recorderPending {
+					t.Fatalf("recorder state during idle wait = %v, want pending", recorder.state)
+				}
+			}
 			release()
 			if err := receiveError(t, closed, "Device.Close"); err != nil {
 				t.Fatal(err)
@@ -2462,5 +2532,117 @@ func TestDeviceCloseReleasesRecordingBeforeLaterDependencies(t *testing.T) {
 				t.Fatalf("buffer cleanup = %v, want %v", *buffers, want)
 			}
 		})
+	}
+}
+
+// Device close publishes the outcome of a pending submission before it
+// destroys the fence, so a Poll during that driver call reports the outcome
+// at once instead of waiting for the driver.
+func TestPollReturnsWhileDeviceCloseDestroysTheFence(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	recorder, err := device.NewRecorder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	submission, err := sealAndSubmit(recorder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := submission.fence.fence
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	release := closeChannelOnce(unblock)
+	defer release()
+	device.state.ops.destroyFence = func(_ *vk.DeviceFuncs, _ vk.Device, destroyed vk.Fence) {
+		if destroyed == fence {
+			close(entered)
+			<-unblock
+		}
+	}
+	device.state.deviceFns = &vk.DeviceFuncs{}
+	device.state.hooks.destroyDevice = func(*vk.DeviceFuncs, vk.Device) {}
+	device.state.hooks.deviceWaitIdle = func(*vk.DeviceFuncs, vk.Device) error { return nil }
+	closed := make(chan error, 1)
+	go func() { closed <- device.Close() }()
+	select {
+	case <-entered:
+	case <-time.After(submissionTestTimeout):
+		t.Fatal("Device.Close did not destroy the submission fence")
+	}
+	polled := make(chan error, 1)
+	go func() {
+		done, err := submission.Poll()
+		if !done || err == nil || !strings.Contains(err.Error(), "device closed before submission completion") {
+			polled <- fmt.Errorf("Poll = %v, %v, want true and the device-close error", done, err)
+			return
+		}
+		polled <- nil
+	}()
+	if err := receiveError(t, polled, "Poll during fence destruction"); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := receiveError(t, closed, "Device.Close"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A reusable recording becomes submittable again in the same step that
+// publishes its submission's completion. While completion holds the fence
+// reset in the driver, Poll reports false and a new Submit of the recording
+// fails as pending; once Wait returns, Poll reports completion and Submit
+// succeeds.
+func TestReusableRecordingResubmitsOnlyAfterCompletionIsPublished(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	recorder, err := device.NewReusableRecorder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recording := sealForTest(t, recorder)
+	first, err := recording.Submit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	release := closeChannelOnce(unblock)
+	defer release()
+	var paused sync.Once
+	device.state.ops.resetFences = func(*vk.DeviceFuncs, vk.Device, []vk.Fence) error {
+		paused.Do(func() {
+			close(entered)
+			<-unblock
+		})
+		return nil
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- first.Wait() }()
+	select {
+	case <-entered:
+	case <-time.After(submissionTestTimeout):
+		t.Fatal("Wait did not reach the fence reset")
+	}
+	if done, err := first.Poll(); done || err != nil {
+		t.Fatalf("Poll during completion = %v, %v, want false and nil", done, err)
+	}
+	if _, err := recording.Submit(); err == nil || !strings.Contains(err.Error(), "completion is not observed") {
+		t.Fatalf("Submit during completion = %v, want the pending-submission error", err)
+	}
+	release()
+	if err := receiveError(t, waited, "Wait completion"); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := first.Poll(); !done || err != nil {
+		t.Fatalf("Poll after completion = %v, %v, want true and nil", done, err)
+	}
+	second, err := recording.Submit()
+	if err != nil {
+		t.Fatalf("Submit after completion: %v", err)
+	}
+	if err := second.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := recording.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
