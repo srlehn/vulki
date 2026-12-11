@@ -456,6 +456,11 @@ func TestNewKernelRefusesPinnedWorkgroupOverBound(t *testing.T) {
 	if err.Error() != want {
 		t.Fatalf("bound error = %q, want %q", err, want)
 	}
+	// A 64-bit product of these dimensions wraps to zero.
+	if _, err := device.NewKernel(pinned(testshaders.OverflowingWorkgroup, "main", 32)); err == nil ||
+		!strings.Contains(err.Error(), "exceeds the 128 invocations allowed") {
+		t.Fatalf("overflowing workgroup error = %v, want invocation bound failure", err)
+	}
 	if shaderModules != 0 {
 		t.Fatalf("refused kernel created %d shader modules", shaderModules)
 	}
@@ -515,6 +520,66 @@ func TestNewKernelRefusesPinnedWorkgroupOverBound(t *testing.T) {
 	}
 	if err := unpinned.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+// Full subgroups require the workgroup's X size to be a multiple of the pinned
+// subgroup size, or of Limits.SubgroupSize when none is pinned
+// (VUID-VkPipelineShaderStageCreateInfo-pNext-02757 and -flags-02759). The
+// 16x8 workgroup holds 128 invocations, a multiple of 32, but its X size is
+// not. NewKernel refuses it before it creates any Vulkan object.
+func TestNewKernelRefusesFullSubgroupsWithMisalignedX(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	shaderModules := 0
+	createShaderModule := operations.createShaderModule
+	operations.createShaderModule = func(
+		functions *vk.DeviceFuncs, handle vk.Device, info *vk.ShaderModuleCreateInfo,
+	) (vk.ShaderModule, error) {
+		shaderModules++
+		return createShaderModule(functions, handle, info)
+	}
+	device.state.kernelOps = operations
+	device.state.fullSubgroups = true
+	device.state.subgroupSizeControl = true
+	device.state.subgroupSizeStages = vk.ShaderStageComputeBit
+	device.info.Limits.SubgroupSize = 32
+	device.info.Limits.MinSubgroupSize = 16
+	device.info.Limits.MaxSubgroupSize = 32
+	device.info.Limits.MaxComputeWorkgroupSubgroups = 8
+	full := func(entryPoint string, size uint32) KernelOptions {
+		return KernelOptions{
+			WGSL:                 testshaders.PinnedWorkgroups,
+			EntryPoint:           entryPoint,
+			Bindings:             []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
+			RequireFullSubgroups: true,
+			RequiredSubgroupSize: size,
+		}
+	}
+
+	for _, size := range []uint32{32, 0} {
+		_, err := device.NewKernel(full("size16x8", size))
+		want := "vulki: workgroup X dimension 16 must be a multiple of subgroup size 32 for full subgroups"
+		if err == nil || err.Error() != want {
+			t.Fatalf("pinned size %d: misaligned error = %v, want %q", size, err, want)
+		}
+	}
+	if shaderModules != 0 {
+		t.Fatalf("refused kernels created %d shader modules", shaderModules)
+	}
+
+	for _, test := range []struct {
+		entryPoint string
+		size       uint32
+	}{{"size16x8", 16}, {"size64", 32}, {"size64", 0}} {
+		kernel, err := device.NewKernel(full(test.entryPoint, test.size))
+		if err != nil {
+			t.Fatalf("%s pinned to %d: %v", test.entryPoint, test.size, err)
+		}
+		if err := kernel.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
 	}
 }
 

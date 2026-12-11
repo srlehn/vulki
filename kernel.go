@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -39,10 +40,11 @@ type KernelOptions struct {
 	// RequireFullSubgroups asks the implementation to launch the kernel with
 	// fully populated subgroups, which makes deriving a subgroup index from the
 	// local invocation index valid. Vulkan requires the workgroup size in x to
-	// be a multiple of Limits.SubgroupSize under this option, and the size
-	// lives in the WGSL rather than in host code. NewKernel fails with an error
-	// matching ErrFullSubgroupsUnsupported when the device cannot guarantee
-	// full subgroups. Limits.FullSubgroupsSupported reports that in advance.
+	// be a multiple of RequiredSubgroupSize when one is pinned, and of
+	// Limits.SubgroupSize otherwise; NewKernel refuses another entry point
+	// before it creates any Vulkan object. It fails with an error matching
+	// ErrFullSubgroupsUnsupported when the device cannot guarantee full
+	// subgroups. Limits.FullSubgroupsSupported reports that in advance.
 	RequireFullSubgroups bool
 	// RequiredSubgroupSize pins the subgroup size the kernel runs with, so a
 	// shader can divide its workgroup into a known number of subgroups instead
@@ -256,10 +258,12 @@ func (d *Device) NewKernel(options KernelOptions) (*Kernel, error) {
 		if err := d.validateSubgroupSize(options.RequiredSubgroupSize); err != nil {
 			return nil, err
 		}
-		if err := d.validatePinnedWorkgroup(spirv, entryPoint, options.RequiredSubgroupSize); err != nil {
+		requiredSize.RequiredSubgroupSize = options.RequiredSubgroupSize
+	}
+	if options.RequireFullSubgroups || options.RequiredSubgroupSize != 0 {
+		if err := validateSubgroupWorkgroup(spirv, entryPoint, options, d.Info().Limits); err != nil {
 			return nil, err
 		}
-		requiredSize.RequiredSubgroupSize = options.RequiredSubgroupSize
 	}
 
 	kernel := &Kernel{device: d, layouts: layouts}
@@ -747,24 +751,46 @@ func (d *Device) validateSubgroupSize(size uint32) error {
 	return nil
 }
 
-// validatePinnedWorkgroup refuses a workgroup larger than Vulkan allows for a
-// pinned subgroup size: at most subgroupSize times
-// maxComputeWorkgroupSubgroups invocations. Passing a larger one to pipeline
-// creation is invalid usage (VUID-VkPipelineShaderStageCreateInfo-pNext-02756)
-// with undefined results, and no driver has to report it. The check is skipped
-// when the device reports no bound or the module does not state the entry
-// point's size as LocalSize operands.
-func (d *Device) validatePinnedWorkgroup(module []byte, entryPoint string, subgroupSize uint32) error {
-	maxSubgroups := d.Info().Limits.MaxComputeWorkgroupSubgroups
-	if maxSubgroups == 0 {
-		return nil
-	}
+// validateSubgroupWorkgroup refuses a workgroup that Vulkan does not allow
+// with the kernel's subgroup options. A pinned subgroup size bounds the
+// workgroup at that size times maxComputeWorkgroupSubgroups invocations
+// (VUID-VkPipelineShaderStageCreateInfo-pNext-02756). Full subgroups need a
+// workgroup X size that is a multiple of the pinned size, or of
+// Limits.SubgroupSize when none is pinned (pNext-02757 and flags-02759).
+// Passing such a workgroup to pipeline creation is invalid usage with
+// undefined results, and no driver has to report it. A check is skipped when
+// the device reports zero for its limit or the module does not state the
+// entry point's size as LocalSize operands.
+func validateSubgroupWorkgroup(module []byte, entryPoint string, options KernelOptions, limits Limits) error {
 	size, ok := spirvWorkgroupSize(module, entryPoint)
 	if !ok {
 		return nil
 	}
-	invocations := uint64(size[0]) * uint64(size[1]) * uint64(size[2])
+	subgroupSize := options.RequiredSubgroupSize
+	if options.RequireFullSubgroups {
+		fullSize := subgroupSize
+		if fullSize == 0 {
+			fullSize = limits.SubgroupSize
+		}
+		if fullSize != 0 && size[0]%fullSize != 0 {
+			return fmt.Errorf("vulki: workgroup X dimension %d must be a multiple of subgroup size %d for full subgroups",
+				size[0], fullSize)
+		}
+	}
+
+	maxSubgroups := limits.MaxComputeWorkgroupSubgroups
+	if subgroupSize == 0 || maxSubgroups == 0 {
+		return nil
+	}
+	// Three uint32 dimensions can multiply past 64 bits and wrap to a small
+	// count, so the product keeps its high word.
+	high, invocations := bits.Mul64(uint64(size[0])*uint64(size[1]), uint64(size[2]))
 	bound := uint64(subgroupSize) * uint64(maxSubgroups)
+	if high != 0 {
+		return fmt.Errorf("vulki: workgroup size %dx%dx%d exceeds the %d invocations allowed"+
+			" by required subgroup size %d times maxComputeWorkgroupSubgroups %d",
+			size[0], size[1], size[2], bound, subgroupSize, maxSubgroups)
+	}
 	if invocations > bound {
 		return fmt.Errorf("vulki: workgroup size %dx%dx%d has %d invocations, more than the %d allowed"+
 			" by required subgroup size %d times maxComputeWorkgroupSubgroups %d",

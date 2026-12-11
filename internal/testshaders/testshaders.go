@@ -132,3 +132,10 @@ var UniformParameter string
 //
 //go:embed override_validation.wgsl
 var OverrideValidation string
+
+// OverflowingWorkgroup has a workgroup of exactly 2^64 invocations, which a
+// 64-bit product wraps to zero. Like PinnedWorkgroups it counts invocations
+// at binding 0.
+//
+//go:embed overflowing_workgroup.wgsl
+var OverflowingWorkgroup string

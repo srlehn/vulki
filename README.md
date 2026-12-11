@@ -240,7 +240,8 @@ A substitution failure such as a resulting zero workgroup size is a
 `Key`, and nil `Err`. WGSL lets an override size a
 `var<workgroup>` array but not a private or function-local one. vulki does not
 check a host-supplied workgroup size or workgroup array against the device
-limits, apart from the bound of a pinned subgroup size.
+limits, apart from the invocation bound for a pinned subgroup size and the
+X-dimension alignment required for full subgroups.
 
 Kernels that use subgroup builtins or operations must start with the
 `enable subgroups;` directive, which Naga 0.22 enforces as WGSL requires.
