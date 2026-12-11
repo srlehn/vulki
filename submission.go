@@ -445,9 +445,13 @@ type Submission struct {
 //   - Own pending submission: submitting a recording whose own submission is
 //     still pending fails at once instead of waiting.
 //
-// Submit claims its recordings before any conflict wait and holds no
-// recording lock while it waits. A concurrent Submit naming a claimed
-// recording fails at once. An error leaves the recordings as follows:
+// Submit claims its recordings before any conflict wait and keeps the claim
+// until it returns, through the conflict wait and the driver call alike. A
+// concurrent Submit naming a recording this call has claimed fails at once.
+// No recording lock is held during the conflict wait, so Recording.Close can
+// cancel this Submit then. During the driver call, Recording.Close and
+// UploadSlot.Write on the batch's recordings wait for the driver to return.
+// An error leaves the recordings as follows:
 //
 //   - A validation failure, including a recording already claimed by a
 //     concurrent Submit, changes none of them.
@@ -479,11 +483,6 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 		}
 		recorders[index] = recorder
 	}
-	state, err := d.beginOperation()
-	if err != nil {
-		return nil, err
-	}
-	defer d.endOperation()
 	// Recording mutexes are always taken in device-child order rather than
 	// argument order, so concurrent submits of the same recordings in
 	// different orders cannot deadlock.
@@ -491,6 +490,26 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 	slices.SortStableFunc(locked, func(first, second *Recorder) int {
 		return cmp.Compare(first.childID, second.childID)
 	})
+	// submitMu marks a recording as taken by this call until it returns. Only
+	// tried, never awaited, so a competing submit fails at once even while this
+	// call holds the recording mutexes across the driver call.
+	held := 0
+	defer func() {
+		for _, recorder := range locked[:held] {
+			recorder.submitMu.Unlock()
+		}
+	}()
+	for _, recorder := range locked {
+		if !recorder.submitMu.TryLock() {
+			return nil, errRecordingClaimed()
+		}
+		held++
+	}
+	state, err := d.beginOperation()
+	if err != nil {
+		return nil, err
+	}
+	defer d.endOperation()
 	reservation, err := claimRecordings(recorders, locked)
 	if err != nil {
 		return nil, err

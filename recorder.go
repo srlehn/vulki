@@ -50,6 +50,7 @@ const (
 // Recorder is not safe for concurrent method calls.
 type Recorder struct {
 	mu        sync.Mutex
+	submitMu  sync.Mutex
 	device    *Device
 	childID   uint64
 	commands  *commandResource

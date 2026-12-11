@@ -2389,6 +2389,45 @@ func TestCloseCompletesAgainstAWaitingUploadAndAClaimedSubmit(t *testing.T) {
 	fixture.requireNoNativeLeaks(t)
 }
 
+func TestCompetingSubmitReturnsWhileQueueSubmitIsInDriver(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	recorder, err := device.NewReusableRecorder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recording := sealForTest(t, recorder)
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	release := closeChannelOnce(unblock)
+	defer release()
+	device.state.ops.queueSubmit = func(*vk.DeviceFuncs, vk.Queue, []vk.SubmitInfo, vk.Fence) error {
+		close(entered)
+		<-unblock
+		return nil
+	}
+	winner, winnerErr := submitAsync(device, recording)
+	select {
+	case <-entered:
+	case <-time.After(submissionTestTimeout):
+		t.Fatal("first submit did not reach the queue")
+	}
+	_, competingErr := submitAsync(device, recording)
+	if err := receiveError(t, competingErr, "competing Submit"); err == nil ||
+		!strings.Contains(err.Error(), "being submitted") {
+		t.Fatalf("competing Submit: %v", err)
+	}
+	release()
+	if err := receiveError(t, winnerErr, "first Submit"); err != nil {
+		t.Fatal(err)
+	}
+	if err := (<-winner).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := recording.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPollReturnsWhileWaitIsInDriver(t *testing.T) {
 	device, _, _ := fakeBufferDevice("")
 	recorder, err := device.NewRecorder()

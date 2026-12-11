@@ -158,9 +158,11 @@ unavailable, or when the device closes. A goroutine that is responsible for
 observing the earlier submission must therefore wait for it before it submits
 a conflicting recording, or that submit can block indefinitely. Submitting a
 recording whose own submission is still pending fails at once instead of
-waiting. Even with nothing else in flight, `Device.Submit` can spend a long
-time inside the driver, so a caller that records its next recording meanwhile
-can submit from another goroutine.
+waiting, as does submitting a recording that another `Submit` call is still
+handling, also while that call is inside the driver. Even with nothing else
+in flight, `Device.Submit` can spend a long time inside the driver, so a
+caller that records its next recording meanwhile can submit from another
+goroutine.
 
 Recordings come in two kinds, chosen when recording begins.
 `Device.NewRecorder` records a one-shot command buffer with the one-time-submit
