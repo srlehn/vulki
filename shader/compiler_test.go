@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/gogpu/naga"
+	"github.com/gogpu/naga/ir"
 	"github.com/srlehn/vulki/internal/testshaders"
 )
 
@@ -723,6 +724,90 @@ func TestCompileWithOverridesConcurrently(t *testing.T) {
 		want := uint32(index%8 + 1)
 		if size, ok := spirvLocalSize(t, modules[index]); !ok || size != [3]uint32{want, 1, 1} {
 			t.Fatalf("worker %d: LocalSize = %v, %v, want [%d 1 1]", index, size, ok, want)
+		}
+	}
+}
+
+func TestCompileValidatesUsedAndUnusedOverrideValues(t *testing.T) {
+	for _, test := range []struct {
+		key   string
+		value float64
+		want  error
+	}{
+		{"ENABLED", math.NaN(), ErrOverrideValueNotFinite},
+		{"ENABLED", math.Inf(1), ErrOverrideValueNotFinite},
+		{"42", math.NaN(), ErrOverrideValueNotFinite},
+		{"42", -1, ErrOverrideValueOutOfRange},
+		{"42", -0.5, nil},
+	} {
+		_, err := Compile(testshaders.OverrideValidation, WithOverrides(map[string]float64{test.key: test.value}))
+		if test.want == nil {
+			if err != nil {
+				t.Fatalf("%s=%v: %v", test.key, test.value, err)
+			}
+			continue
+		}
+		var compileErr *CompileError
+		if !errors.Is(err, test.want) || !errors.As(err, &compileErr) ||
+			compileErr.Stage != CompileStageOverrides || compileErr.Key != test.key {
+			t.Fatalf("%s=%v: %v, want %v for the supplied key", test.key, test.value, err, test.want)
+		}
+	}
+
+	compileBool := func(value float64) []byte {
+		t.Helper()
+		module, err := Compile(testshaders.OverrideValidation, WithOverrides(map[string]float64{"ENABLED": value}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return module
+	}
+	if !bytes.Equal(compileBool(-2), compileBool(1)) || bytes.Equal(compileBool(0), compileBool(1)) {
+		t.Fatal("boolean override conversion did not distinguish zero from finite nonzero values")
+	}
+}
+
+// The bounds are those of the compiler's own conversion: integers truncate
+// before the range check, and floats overflow from halfway between the
+// largest finite value and the next power of two.
+func TestOverrideValueFitsConversionBounds(t *testing.T) {
+	i32 := ir.ScalarType{Kind: ir.ScalarSint, Width: 4}
+	u32 := ir.ScalarType{Kind: ir.ScalarUint, Width: 4}
+	i16 := ir.ScalarType{Kind: ir.ScalarSint, Width: 2}
+	u16 := ir.ScalarType{Kind: ir.ScalarUint, Width: 2}
+	f16 := ir.ScalarType{Kind: ir.ScalarFloat, Width: 2}
+	f32 := ir.ScalarType{Kind: ir.ScalarFloat, Width: 4}
+	f64 := ir.ScalarType{Kind: ir.ScalarFloat, Width: 8}
+	boolean := ir.ScalarType{Kind: ir.ScalarBool, Width: 1}
+	for _, test := range []struct {
+		scalar ir.ScalarType
+		value  float64
+		fits   bool
+	}{
+		{i32, math.MinInt32, true},
+		{i32, math.MinInt32 - 0.5, true},
+		{i32, math.MinInt32 - 1, false},
+		{i32, math.MaxInt32 + 0.5, true},
+		{i32, math.MaxInt32 + 1, false},
+		{u32, -0.5, true},
+		{u32, -1, false},
+		{u32, math.MaxUint32 + 0.5, true},
+		{u32, math.MaxUint32 + 1, false},
+		{i16, math.MinInt16, true},
+		{i16, math.MaxInt16 + 1, false},
+		{u16, math.MaxUint16, true},
+		{u16, math.MaxUint16 + 1, false},
+		{f16, 65519, true},
+		{f16, -65520, false},
+		{f32, math.MaxFloat32, true},
+		{f32, math.Nextafter(0x1.ffffffp127, 0), true},
+		{f32, -0x1.ffffffp127, false},
+		{f64, math.MaxFloat64, true},
+		{boolean, -2, true},
+		{ir.ScalarType{Kind: ir.ScalarSint, Width: 8}, 0, false},
+	} {
+		if got := overrideValueFits(test.value, test.scalar); got != test.fits {
+			t.Errorf("overrideValueFits(%v, %+v) = %v, want %v", test.value, test.scalar, got, test.fits)
 		}
 	}
 }

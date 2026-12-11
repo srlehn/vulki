@@ -127,3 +127,8 @@ var SumLoop string
 //
 //go:embed uniform_parameter.wgsl
 var UniformParameter string
+
+// OverrideValidation declares a used boolean and an unused numeric override.
+//
+//go:embed override_validation.wgsl
+var OverrideValidation string

@@ -63,10 +63,11 @@ type KernelOptions struct {
 	// not only the overrides of EntryPoint. The values are substituted when
 	// the WGSL is compiled, before the pipeline is created, and stay fixed for
 	// the kernel's lifetime; they are not passed as Vulkan specialization
-	// constants. NewKernel reads the map during the call only. A failure
-	// matches shader.ErrOverrideNotFound, shader.ErrOverrideMissingValue,
-	// shader.ErrOverrideValueNotFinite, or shader.ErrOverrideValueOutOfRange
-	// with errors.Is; shader.WithOverrides documents the value rules.
+	// constants. NewKernel reads the map during the call only. An error about
+	// a single key matches shader.ErrOverrideNotFound,
+	// shader.ErrOverrideMissingValue, shader.ErrOverrideValueNotFinite, or
+	// shader.ErrOverrideValueOutOfRange with errors.Is; shader.WithOverrides
+	// documents the value rules and the errors of substitution.
 	Overrides map[string]float64
 }
 

@@ -7,9 +7,11 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/gogpu/naga"
+	"github.com/gogpu/naga/ir"
 	"github.com/gogpu/naga/spirv"
 	"github.com/gogpu/naga/valid"
 	"github.com/gogpu/naga/wgsl"
@@ -215,14 +217,18 @@ func withoutValidation() Option {
 // decimal string, or its name when it has no @id. A value must be finite and
 // fit the override's type. For an integer override, a fractional value is
 // truncated toward zero before the range check, so 1.5 sets a u32 override to
-// 1 and -0.5 sets it to 0. Every override that an entry point of the source
+// 1 and -0.5 sets it to 0. Boolean overrides convert zero to false and other
+// finite values to true. These rules also apply to unused declarations.
+// Every override that an entry point of the source
 // uses needs a value here or a default in the WGSL. The values are
 // substituted before SPIR-V generation, so each set of values compiles to its
 // own module; no Vulkan specialization constant is involved.
 //
-// Failures are CompileStageOverrides errors that match ErrOverrideNotFound,
-// ErrOverrideMissingValue, ErrOverrideValueNotFinite, or
-// ErrOverrideValueOutOfRange with errors.Is and name the key.
+// Errors about an individual key use CompileStageOverrides, name the key and
+// match ErrOverrideNotFound, ErrOverrideMissingValue, ErrOverrideValueNotFinite,
+// or ErrOverrideValueOutOfRange with errors.Is. A failure during substitution
+// such as a resulting zero workgroup size uses the same stage with empty Key
+// and nil Err.
 //
 // WithOverrides copies the values, so a later change to the map does not
 // affect the option, and the option may be reused and shared between
@@ -343,6 +349,9 @@ func compileWithOverrides(source string, options naga.CompileOptions, overrides 
 			return nil, compilerError(fmt.Errorf("validation failed: %w", err))
 		}
 	}
+	if err := validateOverrideValues(module, overrides); err != nil {
+		return nil, err
+	}
 	module, _, err = naga.ProcessOverrides(module, info, naga.OverrideOptions{Constants: overrides})
 	if err != nil {
 		var keyErr *naga.PipelineConstantError
@@ -358,6 +367,91 @@ func compileWithOverrides(source string, options naga.CompileOptions, overrides 
 		return nil, compilerError(fmt.Errorf("SPIR-V generation error: %w", err))
 	}
 	return spirvModule, nil
+}
+
+// validateOverrideValues checks every supplied value against its declaration
+// before substitution, which converts a boolean value without checking that it
+// is finite and drops declarations no entry point uses before converting their
+// values. The checks are those substitution applies to the values it converts.
+func validateOverrideValues(module *ir.Module, overrides naga.PipelineConstants) *CompileError {
+	if len(overrides) == 0 {
+		return nil
+	}
+	types := make(map[string]ir.ScalarType, len(module.Overrides))
+	for _, decl := range module.Overrides {
+		key, named := ir.NamePresence(decl.Name, decl.NamePresent)
+		if decl.ID != nil {
+			key, named = strconv.FormatUint(uint64(*decl.ID), 10), true
+		}
+		if named {
+			scalar, _ := module.Types[decl.Ty].Inner.(ir.ScalarType)
+			types[key] = scalar
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(overrides)) {
+		scalar, ok := types[key]
+		value := overrides[key]
+		var cause error
+		switch {
+		case !ok:
+			cause = ErrOverrideNotFound
+		case math.IsNaN(value) || math.IsInf(value, 0):
+			cause = ErrOverrideValueNotFinite
+		case !overrideValueFits(value, scalar):
+			cause = ErrOverrideValueOutOfRange
+		default:
+			continue
+		}
+		return overrideKeyError(key, cause)
+	}
+	return nil
+}
+
+// Magnitudes from which rounding to nearest, ties to even, overflows to
+// infinity: halfway between the largest finite value and the next power of
+// two. A Go conversion cannot decide this, because its result for a value
+// out of range is implementation-dependent.
+const (
+	overrideF16Overflow = 65520
+	overrideF32Overflow = 0x1.ffffffp127
+)
+
+// overrideValueFits reports whether a finite value fits an override of type
+// scalar once converted: integers truncate toward zero, floats round to
+// nearest, and booleans accept every value.
+func overrideValueFits(value float64, scalar ir.ScalarType) bool {
+	switch scalar.Kind {
+	case ir.ScalarBool:
+		return true
+	case ir.ScalarSint, ir.ScalarUint:
+		if scalar.Width != 2 && scalar.Width != 4 {
+			return false
+		}
+		bits := int(scalar.Width) * 8
+		low, high := 0.0, math.Ldexp(1, bits)
+		if scalar.Kind == ir.ScalarSint {
+			low, high = -math.Ldexp(1, bits-1), math.Ldexp(1, bits-1)
+		}
+		value = math.Trunc(value)
+		return value >= low && value < high
+	case ir.ScalarFloat:
+		switch scalar.Width {
+		case 2:
+			return math.Abs(value) < overrideF16Overflow
+		case 4:
+			return math.Abs(value) < overrideF32Overflow
+		case 8:
+			return true
+		}
+	}
+	return false
+}
+
+func overrideKeyError(key string, cause error) *CompileError {
+	return &CompileError{
+		Stage: CompileStageOverrides, Key: key, Err: cause,
+		Message: fmt.Sprintf("%q: %v", key, cause),
+	}
 }
 
 // compilerError classifies a compiler failure. An error about one override
@@ -385,9 +479,7 @@ func overrideError(err *naga.PipelineConstantError) *CompileError {
 		{naga.ErrOverrideValueOutOfRange, ErrOverrideValueOutOfRange},
 	} {
 		if errors.Is(err.Err, mapping.compiler) {
-			result.Err = mapping.own
-			result.Message = fmt.Sprintf("%q: %v", err.Key, mapping.own)
-			return result
+			return overrideKeyError(err.Key, mapping.own)
 		}
 	}
 	result.Message = fmt.Sprintf("%q: %v", err.Key, err)

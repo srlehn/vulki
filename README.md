@@ -226,14 +226,18 @@ WGSL `override` declarations take their declared default values unless
 `KernelOptions.Overrides` or `shader.WithOverrides` supplies values for
 them, as WebGPU's pipeline constants do. A key is the override's `@id` as a
 decimal string, or its name when it has no `@id`, and every override that an
-entry point of the source uses needs a value or a default. A fractional value
-for an integer override is truncated toward zero. The values are substituted
+entry point of the source uses needs a value or a default. All supplied values
+must be finite and fit the declaration's type, even for unused overrides.
+Integer conversion truncates toward zero. Boolean conversion maps zero to false
+and other finite values to true. The values are substituted
 before SPIR-V generation, so each set of values compiles to its own module and
-compile cache entry, and no Vulkan specialization constant is involved. A
-failure matches `shader.ErrOverrideNotFound`,
+compile cache entry, and no Vulkan specialization constant is involved. An
+error about an individual key matches `shader.ErrOverrideNotFound`,
 `shader.ErrOverrideMissingValue`, `shader.ErrOverrideValueNotFinite`, or
-`shader.ErrOverrideValueOutOfRange` with `errors.Is` and names the key. WGSL
-lets an override size a
+`shader.ErrOverrideValueOutOfRange` with `errors.Is` and names the key.
+A substitution failure such as a resulting zero workgroup size is a
+`*shader.CompileError` with stage `shader.CompileStageOverrides`, empty
+`Key`, and nil `Err`. WGSL lets an override size a
 `var<workgroup>` array but not a private or function-local one. vulki does not
 check a host-supplied workgroup size or workgroup array against the device
 limits, apart from the bound of a pinned subgroup size.
