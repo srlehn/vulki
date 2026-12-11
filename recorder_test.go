@@ -2356,6 +2356,45 @@ func TestRecorderDispatchAfterDownloadWaitsForTheCopy(t *testing.T) {
 	device.drainTransferPool(device.state)
 }
 
+func TestRecorderBarrierRollsBackNewReferences(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	recorder, err := device.NewRecorder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recorder.Close()
+	retained, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.Barrier(retained); err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.Barrier(fresh, retained, fresh, nil); err == nil {
+		t.Fatal("Barrier accepted a nil buffer")
+	}
+	if err := fresh.Close(); err != nil {
+		t.Fatalf("rejected Barrier retained a fresh buffer: %v", err)
+	}
+	if len(recorder.buffers) != 1 || retained.references != 1 || len(recorder.pendingBarriers) != 1 {
+		t.Fatal("rejected Barrier changed the earlier references or pending commands")
+	}
+	barrier := recorder.pendingBarriers[0]
+	if barrier.SrcAccessMask&vk.AccessShaderWriteBit == 0 || barrier.DstAccessMask&vk.AccessUniformReadBit == 0 {
+		t.Fatalf("compute barrier does not make shader writes visible to uniform reads: %+v", barrier)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := retained.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Every recorded write that a later dispatch can read through a uniform
 // binding is followed by a barrier into the compute stage whose destination
 // access includes uniform reads: the transfer writes of Update, Upload, Fill,

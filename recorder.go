@@ -842,18 +842,30 @@ func (r *Recorder) Barrier(buffers ...*Buffer) error {
 	if len(buffers) == 0 {
 		return nil
 	}
-	// The barriers join the pending run, which a rejected buffer rolls back so
-	// that nothing of a failed call is recorded.
-	start := len(r.pendingBarriers)
+	// The barriers join the pending run. A rejected buffer rolls back the
+	// barriers and the references this call took, so a failed call neither
+	// records nor retains anything; references held before the call stay.
+	barrierStart, bufferStart := len(r.pendingBarriers), len(r.buffers)
+	rollback := func() {
+		r.pendingBarriers = r.pendingBarriers[:barrierStart]
+		for _, buffer := range r.buffers[bufferStart:] {
+			buffer.mu.Lock()
+			buffer.references--
+			buffer.mu.Unlock()
+			delete(r.retainedBuffers, buffer)
+		}
+		clear(r.buffers[bufferStart:])
+		r.buffers = r.buffers[:bufferStart]
+	}
 	for index, buffer := range buffers {
 		if buffer == nil || buffer.device != r.device {
-			r.pendingBarriers = r.pendingBarriers[:start]
+			rollback()
 			return fmt.Errorf("vulki: barrier buffer %d belongs to another device", index)
 		}
 		buffer.mu.Lock()
 		if buffer.closed || buffer.buffer == 0 {
 			buffer.mu.Unlock()
-			r.pendingBarriers = r.pendingBarriers[:start]
+			rollback()
 			return fmt.Errorf("vulki: barrier buffer %d is closed", index)
 		}
 		handle := buffer.buffer

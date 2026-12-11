@@ -506,7 +506,8 @@ func (d *Device) Err() error {
 }
 
 // Close waits for active queue work, closes remaining child resources in
-// reverse creation order, and releases the native device. Cleanup continues
+// reverse creation order, recorders and submissions before every other child,
+// and releases the native device. Cleanup continues
 // after a wait or child error. Repeated calls after cleanup return nil.
 func (d *Device) Close() error {
 	if d == nil {
@@ -547,9 +548,22 @@ func (d *Device) Close() error {
 		}
 		d.cleanupUnknownTransientSubmissions(state)
 	}
-	for index := len(children) - 1; index >= 0; index-- {
-		if err := children[index].child.closeFromDevice(); err != nil {
-			closeErrors = append(closeErrors, err)
+	// A recorder can reference buffers and binding sets created after it.
+	// Release submission and recording resources before their dependencies.
+	for _, recordingChildren := range []bool{true, false} {
+		for index := len(children) - 1; index >= 0; index-- {
+			child := children[index].child
+			isRecordingChild := false
+			switch child.(type) {
+			case *Recorder, *Submission:
+				isRecordingChild = true
+			}
+			if isRecordingChild != recordingChildren {
+				continue
+			}
+			if err := child.closeFromDevice(); err != nil {
+				closeErrors = append(closeErrors, err)
+			}
 		}
 	}
 	if state != nil {

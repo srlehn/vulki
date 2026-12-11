@@ -3,6 +3,7 @@ package vulki
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"reflect"
 	"runtime"
 	"sync"
@@ -2385,4 +2386,81 @@ func TestCloseCompletesAgainstAWaitingUploadAndAClaimedSubmit(t *testing.T) {
 		t.Fatalf("Device.Close: %v", err)
 	}
 	fixture.requireNoNativeLeaks(t)
+}
+
+func TestDeviceCloseReleasesRecordingBeforeLaterDependencies(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pending=%t", pending), func(t *testing.T) {
+			device, buffers, _ := fakeBufferDevice("")
+			var kernels []string
+			device.state.kernelOps = fakeKernelOperations("", &kernels)
+			device.state.kernelOps.bindPipeline = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {}
+			device.state.kernelOps.bindDescriptorSets = func(
+				*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet,
+			) {
+			}
+			device.state.kernelOps.dispatch = func(*vk.DeviceFuncs, vk.CommandBuffer, uint32, uint32, uint32) {}
+
+			recorder, err := device.NewReusableRecorder()
+			if err != nil {
+				t.Fatal(err)
+			}
+			buffer, err := device.NewBuffer(16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kernel, err := device.NewKernel(KernelOptions{
+				WGSL:     testshaders.DoubleKernel,
+				Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}, {Binding: 1, Access: BufferReadWrite}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bindings, err := kernel.NewBindings(BindBuffer(0, buffer), BindBuffer(1, buffer))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := recorder.Dispatch(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+				t.Fatal(err)
+			}
+			recording := sealForTest(t, recorder)
+			if pending {
+				if _, err := recording.Submit(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			entered := make(chan struct{})
+			unblock := make(chan struct{})
+			release := closeChannelOnce(unblock)
+			defer release()
+			device.state.deviceFns = &vk.DeviceFuncs{}
+			device.state.hooks.destroyDevice = func(*vk.DeviceFuncs, vk.Device) {}
+			device.state.hooks.deviceWaitIdle = func(*vk.DeviceFuncs, vk.Device) error {
+				close(entered)
+				<-unblock
+				return nil
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- device.Close() }()
+			select {
+			case <-entered:
+			case <-time.After(submissionTestTimeout):
+				t.Fatal("Device.Close did not reach its idle wait")
+			}
+			release()
+			if err := receiveError(t, closed, "Device.Close"); err != nil {
+				t.Fatal(err)
+			}
+			if err := recording.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"pool:5", "pipeline:4", "layout:3", "descriptor:2", "shader:1"}; !reflect.DeepEqual(kernels, want) {
+				t.Fatalf("kernel cleanup = %v, want %v", kernels, want)
+			}
+			if want := []string{"destroy-buffer:1", "free-memory:1"}; !reflect.DeepEqual(*buffers, want) {
+				t.Fatalf("buffer cleanup = %v, want %v", *buffers, want)
+			}
+		})
+	}
 }

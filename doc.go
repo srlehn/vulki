@@ -2,7 +2,9 @@
 //
 // Open acquires a compute device. Resources created from a Device remember
 // their owner and may be closed explicitly; closing the Device closes any
-// remaining children in reverse creation order. The current implementation
+// remaining children in reverse creation order, recorders and submissions
+// before every other child, because a recorder can retain buffers, kernels,
+// and binding sets created after it. The current implementation
 // uses Vulkan directly through the low-level vk package.
 //
 // Buffer uploads and downloads and DispatchAndWait block until the requested
