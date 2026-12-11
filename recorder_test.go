@@ -2084,6 +2084,11 @@ func TestRecorderFillRegionsBatchesBarriers(t *testing.T) {
 		recording.barriers[1][0].SrcAccessMask&vk.AccessTransferWriteBit == 0 {
 		t.Fatal("batched fill barriers do not order the transfer write")
 	}
+	for _, barrier := range recording.barriers[1] {
+		if barrier.DstAccessMask&vk.AccessUniformReadBit == 0 {
+			t.Fatalf("fill post-barrier omits uniform visibility: %+v", barrier)
+		}
+	}
 	if len(recorder.resources) != 2 {
 		t.Fatalf("submission resources = %v, want both buffers", recorder.resources)
 	}
@@ -2349,4 +2354,87 @@ func TestRecorderDispatchAfterDownloadWaitsForTheCopy(t *testing.T) {
 		t.Fatalf("bindings Close: %v", err)
 	}
 	device.drainTransferPool(device.state)
+}
+
+// Every recorded write that a later dispatch can read through a uniform
+// binding is followed by a barrier into the compute stage whose destination
+// access includes uniform reads: the transfer writes of Update, Upload, Fill,
+// FillRegions, and Copy, and the shader writes an explicit Barrier orders.
+// Shader read access alone does not cover uniform reads.
+func TestRecorderWritesBecomeVisibleToUniformReads(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	captureUploadRegions(device, 64)
+	device.state.ops.updateBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, []byte) error {
+		return nil
+	}
+	device.state.ops.fillBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, uint64, uint32) error {
+		return nil
+	}
+	type barrierRun struct {
+		destination vk.PipelineStageFlags
+		barriers    []vk.BufferMemoryBarrier
+	}
+	var runs []barrierRun
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, _, destination vk.PipelineStageFlags, barriers []vk.BufferMemoryBarrier,
+	) {
+		runs = append(runs, barrierRun{destination: destination, barriers: slices.Clone(barriers)})
+	}
+	parameters, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parameters.Close()
+	source, err := device.NewBuffer(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+
+	for _, test := range []struct {
+		name   string
+		record func(*Recorder) error
+		write  vk.AccessFlags
+	}{
+		{"Update", func(r *Recorder) error { return r.Update(parameters, 0, make([]byte, 16)) }, vk.AccessTransferWriteBit},
+		{"Upload", func(r *Recorder) error { return r.Upload(parameters, 0, make([]byte, 16)) }, vk.AccessTransferWriteBit},
+		{"Fill", func(r *Recorder) error { return r.Fill(parameters, 0, 16, 1) }, vk.AccessTransferWriteBit},
+		{"FillRegions", func(r *Recorder) error {
+			return r.FillRegions(FillRegion{Buffer: parameters, Size: 16, Value: 1})
+		}, vk.AccessTransferWriteBit},
+		{"Copy", func(r *Recorder) error { return r.Copy(parameters, 0, source, 0, 16) }, vk.AccessTransferWriteBit},
+		{"Barrier", func(r *Recorder) error { return r.Barrier(parameters) }, vk.AccessShaderWriteBit},
+	} {
+		runs = nil
+		recorder, err := device.NewRecorder()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := test.record(recorder); err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		flushRecordedBarriers(recorder)
+		covered := false
+		for _, run := range runs {
+			if run.destination&vk.PipelineStageComputeShaderBit == 0 {
+				continue
+			}
+			for _, barrier := range run.barriers {
+				if barrier.Buffer != parameters.buffer {
+					continue
+				}
+				if barrier.SrcAccessMask&test.write == 0 || barrier.DstAccessMask&vk.AccessUniformReadBit == 0 {
+					t.Fatalf("%s barrier into the compute stage = %+v, want source %#x and uniform-read destination",
+						test.name, barrier, test.write)
+				}
+				covered = true
+			}
+		}
+		if !covered {
+			t.Fatalf("%s recorded no barrier into the compute stage for the written buffer", test.name)
+		}
+		if err := recorder.Close(); err != nil {
+			t.Fatalf("%s Close: %v", test.name, err)
+		}
+	}
 }

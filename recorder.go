@@ -219,7 +219,7 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 		vk.PipelineStageTransferBit,
 		vk.BufferMemoryBarrier{
 			SType:               vk.StructureTypeBufferMemoryBarrier,
-			SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+			SrcAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 			DstAccessMask:       vk.AccessTransferWriteBit,
 			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 			Buffer: handle, Offset: offset, Size: uint64(len(data)),
@@ -232,7 +232,7 @@ func (r *Recorder) Update(buffer *Buffer, offset uint64, data []byte) error {
 	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
-		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+		DstAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: handle, Offset: offset, Size: uint64(len(data)),
 	})
@@ -381,7 +381,7 @@ func (r *Recorder) recordUpload(
 				vk.PipelineStageTransferBit,
 				vk.BufferMemoryBarrier{
 					SType:               vk.StructureTypeBufferMemoryBarrier,
-					SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+					SrcAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 					DstAccessMask:       vk.AccessTransferWriteBit,
 					SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 					Buffer: group.handle, Offset: region.DstOffset, Size: region.Size,
@@ -400,7 +400,7 @@ func (r *Recorder) recordUpload(
 			r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
 				SType:               vk.StructureTypeBufferMemoryBarrier,
 				SrcAccessMask:       vk.AccessTransferWriteBit,
-				DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+				DstAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 				SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 				Buffer: group.handle, Offset: region.DstOffset, Size: region.Size,
 			})
@@ -654,7 +654,7 @@ func (r *Recorder) fillRegions(regions []FillRegion) error {
 			vk.PipelineStageTransferBit,
 			vk.BufferMemoryBarrier{
 				SType:               vk.StructureTypeBufferMemoryBarrier,
-				SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+				SrcAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 				DstAccessMask:       vk.AccessTransferWriteBit,
 				SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 				Buffer: plan.handle, Offset: plan.offset, Size: plan.size,
@@ -671,7 +671,7 @@ func (r *Recorder) fillRegions(regions []FillRegion) error {
 		r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
 			SType:               vk.StructureTypeBufferMemoryBarrier,
 			SrcAccessMask:       vk.AccessTransferWriteBit,
-			DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+			DstAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 			Buffer: plan.handle, Offset: plan.offset, Size: plan.size,
 		})
@@ -790,7 +790,7 @@ func (r *Recorder) Copy(
 	})
 	r.queueBarrier(preSource, vk.PipelineStageTransferBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+		SrcAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: destinationHandle, Offset: destinationOffset, Size: size,
@@ -801,7 +801,7 @@ func (r *Recorder) Copy(
 	r.queueBarrier(vk.PipelineStageTransferBit, vk.PipelineStageComputeShaderBit, vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
 		SrcAccessMask:       vk.AccessTransferWriteBit,
-		DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+		DstAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 		Buffer: destinationHandle, Offset: destinationOffset, Size: size,
 	})
@@ -863,8 +863,8 @@ func (r *Recorder) Barrier(buffers ...*Buffer) error {
 		// read or write the buffer, so it does not change hazard classification.
 		r.pendingBarriers = append(r.pendingBarriers, vk.BufferMemoryBarrier{
 			SType:               vk.StructureTypeBufferMemoryBarrier,
-			SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
-			DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+			SrcAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+			DstAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 			Buffer: handle, Size: vk.WholeSize,
 		})

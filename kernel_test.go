@@ -178,30 +178,59 @@ func TestKernelUniformBindingDirectVulkan(t *testing.T) {
 		t.Fatalf("values NewBuffer: %v", err)
 	}
 	defer values.Close()
-	encoded := make([]byte, 16)
-	binary.LittleEndian.PutUint32(encoded[0:], 3)
-	binary.LittleEndian.PutUint32(encoded[4:], 7)
-	if err := parameters.Upload(encoded); err != nil {
-		t.Fatalf("parameter Upload: %v", err)
-	}
-
 	bindings, err := kernel.NewBindings(BindBuffer(0, parameters), BindBuffer(1, values))
 	if err != nil {
 		t.Fatalf("NewBindings: %v", err)
 	}
 	defer bindings.Close()
-	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
-		t.Fatalf("DispatchAndWait: %v", err)
-	}
-	result, err := values.Bytes()
+
+	recorder, err := device.NewRecorder()
 	if err != nil {
-		t.Fatalf("Bytes: %v", err)
+		t.Fatalf("NewRecorder: %v", err)
 	}
-	for index, want := range []uint32{7, 10, 13, 16} {
-		if got := binary.LittleEndian.Uint32(result[index*4:]); got != want {
-			t.Fatalf("result %d = %d, want %d", index, got, want)
+	defer recorder.Close()
+	if err := recorder.FillRegions(FillRegion{Buffer: parameters, Size: 16, Value: 3}); err != nil {
+		t.Fatalf("FillRegions: %v", err)
+	}
+	groups := Workgroups{X: 1, Y: 1, Z: 1}
+	if err := recorder.Dispatch(kernel, bindings, groups); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if err := submitAndWait(recorder); err != nil {
+		t.Fatalf("submit recorded fill and dispatch: %v", err)
+	}
+	checkValues := func(want []uint32) {
+		t.Helper()
+		result, err := values.Bytes()
+		if err != nil {
+			t.Fatalf("Bytes: %v", err)
+		}
+		for index, expected := range want {
+			if got := binary.LittleEndian.Uint32(result[index*4:]); got != expected {
+				t.Fatalf("result %d = %d, want %d", index, got, expected)
+			}
 		}
 	}
+	checkValues([]uint32{3, 6, 9, 12})
+
+	uploader, err := device.NewRecorder()
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	defer uploader.Close()
+	encoded := make([]byte, 16)
+	binary.LittleEndian.PutUint32(encoded[0:], 3)
+	binary.LittleEndian.PutUint32(encoded[4:], 7)
+	if err := uploader.Upload(parameters, 0, encoded); err != nil {
+		t.Fatalf("parameter Upload: %v", err)
+	}
+	if err := submitAndWait(uploader); err != nil {
+		t.Fatalf("submit recorded upload: %v", err)
+	}
+	if err := device.DispatchAndWait(kernel, bindings, groups); err != nil {
+		t.Fatalf("DispatchAndWait: %v", err)
+	}
+	checkValues([]uint32{7, 10, 13, 16})
 }
 
 func TestKernelFullSubgroupsDirectVulkan(t *testing.T) {
@@ -1148,6 +1177,34 @@ func TestUniformBindingsUseUniformDescriptorsAndReadHazards(t *testing.T) {
 			t.Fatalf("resource access = %d, want %d", resource.access, wantAccess[resource.buffer])
 		}
 	}
+
+	var masks []vk.BufferMemoryBarrier
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, _, destination vk.PipelineStageFlags, barriers []vk.BufferMemoryBarrier,
+	) {
+		if destination == vk.PipelineStageComputeShaderBit {
+			masks = append(masks, barriers...)
+		}
+	}
+	device.state.kernelOps.bindPipeline = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {}
+	device.state.kernelOps.bindDescriptorSets = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet,
+	) {
+	}
+	device.state.kernelOps.dispatch = func(*vk.DeviceFuncs, vk.CommandBuffer, uint32, uint32, uint32) {}
+
+	if err := device.DispatchAndWait(kernel, bindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
+		t.Fatalf("DispatchAndWait: %v", err)
+	}
+	for _, barrier := range masks {
+		if barrier.Buffer == parameters.buffer &&
+			barrier.SrcAccessMask&(vk.AccessShaderWriteBit|vk.AccessTransferWriteBit) ==
+				(vk.AccessShaderWriteBit|vk.AccessTransferWriteBit) &&
+			barrier.DstAccessMask&vk.AccessUniformReadBit != 0 {
+			return
+		}
+	}
+	t.Fatalf("blocking dispatch barriers omit uniform visibility: %v", masks)
 }
 
 func TestUniformBindingRejectsBufferAboveLimit(t *testing.T) {

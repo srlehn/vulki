@@ -288,6 +288,7 @@ type AccessFlags uint32
 // Access flags.
 const (
 	AccessIndirectCommandReadBit AccessFlags = 0x00000001
+	AccessUniformReadBit         AccessFlags = 0x00000008
 
 	AccessShaderReadBit    AccessFlags = 0x00000020
 	AccessShaderWriteBit   AccessFlags = 0x00000040

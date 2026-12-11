@@ -279,7 +279,7 @@ func (b *Buffer) upload(
 	state.ops.unmapMemory(state.deviceFns, state.device, staging.memory)
 	barrier := vk.BufferMemoryBarrier{
 		SType:               vk.StructureTypeBufferMemoryBarrier,
-		SrcAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+		SrcAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
 		DstAccessMask:       vk.AccessTransferWriteBit,
 		SrcQueueFamilyIndex: vk.QueueFamilyIgnored,
 		DstQueueFamilyIndex: vk.QueueFamilyIgnored,

@@ -530,7 +530,7 @@ func (d *Device) DispatchAndWait(kernel *Kernel, bindings *BindingSet, groups Wo
 		barriers[index] = vk.BufferMemoryBarrier{
 			SType:               vk.StructureTypeBufferMemoryBarrier,
 			SrcAccessMask:       vk.AccessTransferWriteBit | vk.AccessShaderWriteBit,
-			DstAccessMask:       vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
+			DstAccessMask:       vk.AccessUniformReadBit | vk.AccessShaderReadBit | vk.AccessShaderWriteBit,
 			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
 			Buffer: buffer, Size: vk.WholeSize,
 		}
