@@ -90,6 +90,12 @@ var OverrideSet string
 //go:embed override_workgroup.wgsl
 var OverrideWorkgroup string
 
+// OverrideZeroWorkgroup is OverrideWorkgroup with a default of 0, a
+// workgroup size that substituting the default rejects.
+//
+//go:embed override_zero_workgroup.wgsl
+var OverrideZeroWorkgroup string
+
 // OversizedWorkgroup counts the invocations of its 2048-invocation workgroup
 // in the atomic u32 at binding 0.
 //

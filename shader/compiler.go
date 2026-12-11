@@ -305,22 +305,15 @@ func Compile(wgslSource string, options ...Option) ([]byte, error) {
 	if module, ok := loadCachedModule(key); ok {
 		return module, nil
 	}
-	var module []byte
-	if config.overrides == "" {
-		var err error
-		module, err = naga.CompileWithOptions(wgslSource, config.nagaOptions())
-		if err != nil {
-			return nil, compilerError(err)
-		}
-	} else {
-		overrides, err := decodeOverrides(config.overrides)
-		if err != nil {
-			return nil, &CompileError{Stage: CompileStageOptions, Message: err.Error()}
-		}
-		module, err = compileWithOverrides(wgslSource, config.nagaOptions(), overrides)
-		if err != nil {
-			return nil, err
-		}
+	// Compilation without values takes the same path, so a failure while
+	// substituting defaults reports the same stage as with supplied values.
+	overrides, err := decodeOverrides(config.overrides)
+	if err != nil {
+		return nil, &CompileError{Stage: CompileStageOptions, Message: err.Error()}
+	}
+	module, err := compileWithOverrides(wgslSource, config.nagaOptions(), overrides)
+	if err != nil {
+		return nil, err
 	}
 	storeCachedModule(key, module)
 	return module, nil
@@ -328,9 +321,10 @@ func Compile(wgslSource string, options ...Option) ([]byte, error) {
 
 // compileWithOverrides runs the steps of naga.CompileWithOptions, which
 // substitutes only the override defaults, with caller-supplied override
-// values, which the compiler calls pipeline constants. It keeps that
-// function's error wrapping, so the two paths report the same messages for
-// the same failure, and returns every failure as a *CompileError.
+// values, which the compiler calls pipeline constants; with none it
+// substitutes the defaults as that function does. It keeps that function's
+// error wrapping, so messages match the compiler's own, and returns every
+// failure as a *CompileError.
 func compileWithOverrides(source string, options naga.CompileOptions, overrides naga.PipelineConstants) ([]byte, error) {
 	module, _, err := wgsl.Parse(source, wgsl.ParseOptions{})
 	if err != nil {

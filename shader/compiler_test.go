@@ -594,12 +594,20 @@ func TestCompileWithOverridesReportsErrors(t *testing.T) {
 	}
 
 	// A failure that concerns no single key belongs to the overrides stage
-	// too, without a key or an error to match.
-	_, err := Compile(testshaders.OverrideWorkgroup, WithOverrides(map[string]float64{"S": 0}))
-	var compileErr *CompileError
-	if !errors.As(err, &compileErr) || compileErr.Stage != CompileStageOverrides ||
-		compileErr.Key != "" || compileErr.Err != nil || !strings.Contains(compileErr.Message, "workgroup_size") {
-		t.Fatalf("zero workgroup size error = %#v, want a keyless overrides failure", compileErr)
+	// too, without a key or an error to match, whether the value comes from
+	// WithOverrides or from the declaration's default.
+	for name, compile := range map[string]func() ([]byte, error){
+		"supplied": func() ([]byte, error) {
+			return Compile(testshaders.OverrideWorkgroup, WithOverrides(map[string]float64{"S": 0}))
+		},
+		"default": func() ([]byte, error) { return Compile(testshaders.OverrideZeroWorkgroup) },
+	} {
+		_, err := compile()
+		var compileErr *CompileError
+		if !errors.As(err, &compileErr) || compileErr.Stage != CompileStageOverrides ||
+			compileErr.Key != "" || compileErr.Err != nil || !strings.Contains(compileErr.Message, "workgroup_size") {
+			t.Fatalf("%s zero workgroup size error = %#v, want a keyless overrides failure", name, compileErr)
+		}
 	}
 }
 
@@ -630,8 +638,10 @@ func TestCompileWithOverridesTruncatesFractionalIntegers(t *testing.T) {
 }
 
 // The overrides path repeats naga.CompileWithOptions with override values
-// added. Without values both must produce the same bytes and messages for
-// every test shader and for a syntax error, so the paths cannot drift apart.
+// added. Without values both must produce the same bytes and compiler
+// messages for every test shader and for a syntax error, so the paths cannot
+// drift apart. The stage may differ: a failure while substituting defaults
+// is an overrides-stage error on this path.
 func TestCompileWithOverridesMatchesDefaultPath(t *testing.T) {
 	entries, err := testshaders.Files.ReadDir(".")
 	if err != nil {
@@ -660,8 +670,12 @@ func TestCompileWithOverridesMatchesDefaultPath(t *testing.T) {
 					t.Fatalf("%s with %+v: overrides path bytes differ", name, config)
 				}
 			case wantErr != nil && gotErr != nil:
-				if got, want := gotErr.Error(), compilerError(wantErr).Error(); got != want {
-					t.Fatalf("%s with %+v: overrides path error %q, want %q", name, config, got, want)
+				var compileErr *CompileError
+				if !errors.As(gotErr, &compileErr) {
+					t.Fatalf("%s with %+v: overrides path error %v, want *CompileError", name, config, gotErr)
+				}
+				if got, want := compileErr.Message, compilerError(wantErr).Message; got != want {
+					t.Fatalf("%s with %+v: overrides path message %q, want %q", name, config, got, want)
 				}
 			default:
 				t.Fatalf("%s with %+v: default path error %v, overrides path error %v", name, config, wantErr, gotErr)
