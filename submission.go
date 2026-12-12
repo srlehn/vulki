@@ -437,24 +437,36 @@ type Submission struct {
 // upload slot written. On success every recording has this submission in
 // flight and the returned Submission owns completion tracking.
 //
-// Three rules say when Submit blocks:
+// Four rules say when Submit blocks:
 //
 //   - Driver time: Submit can spend a long time inside the driver even when
 //     nothing else is in flight. A caller that records its next recording
 //     meanwhile can submit from another goroutine.
 //   - Conflict wait: when the batch shares a buffer with a submission A in
-//     flight and either side writes it, Submit waits until A's completion is
-//     observed through Submission.Wait, a Submission.Poll that reports
-//     completion, or Recording.Close of A's recording. Completion on the
-//     device alone does not end the wait. A Submit that conflicts with an
-//     earlier Submit still waiting also waits behind it. The wait instead
-//     ends with an error when a recording of the waiting batch is closed
-//     (which cancels this Submit), when the device becomes unavailable, or
-//     when the device closes. If this goroutine is responsible for observing
-//     A, wait for A before submitting a different recording that conflicts
-//     with it; otherwise the second Submit can block indefinitely.
-//   - Own pending submission: submitting a recording whose own submission is
-//     still pending fails at once instead of waiting.
+//     flight and either side writes it, Submit waits until an observer of A
+//     finds A's fence signaled: Submission.Wait, Submission.Poll, or
+//     Recording.Close of A's recording. Completion on the device alone does
+//     not end the wait. A Submit that conflicts with an earlier Submit still
+//     waiting also waits behind it. The wait instead ends with an error when
+//     a recording of the waiting batch is closed (which cancels this Submit),
+//     when the device becomes unavailable, or when the device closes. If this
+//     goroutine is responsible for observing A, wait for A before submitting
+//     a different recording that conflicts with it; otherwise the second
+//     Submit can block indefinitely.
+//   - Fence and publication: the conflict wait ends as soon as the observer
+//     has seen A's fence, before it reads A's download staging into the
+//     destinations and publishes A's result. This Submit can therefore
+//     return, and its commands can write A's buffers, while A's Wait has not
+//     returned and A's Poll still reports false. The device has finished A
+//     by then, and that host readback reads only A's own staging, so this
+//     Submit cannot change what A delivers. A's download destinations and
+//     timestamps are valid only after A's Wait returns or A's Poll reports
+//     true.
+//   - Own pending submission: submitting a recording whose previous
+//     submission has not yet published its completion fails at once instead
+//     of waiting. Publication precedes the return of that submission's Wait
+//     and a Poll that reports true, so the recording can be submitted again
+//     after either one.
 //
 // Submit claims its recordings before any conflict wait and keeps the claim
 // until it returns, through the conflict wait and the driver call alike. A

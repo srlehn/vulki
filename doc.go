@@ -26,15 +26,16 @@
 // its Vulkan queue, while submissions using disjoint buffers or only shared
 // read-only buffers may remain in flight concurrently. Overlapping writes
 // retain submission order. A submit that conflicts with a submission in flight
-// waits until that submission's completion is observed through Wait, Poll, or
-// Recording.Close, not merely until the device finishes it. Individual child
-// resources and recorders must not be used concurrently with Close; Recorder
-// also rejects commands after Seal or Close. If a submitted fence cannot
-// establish completion, later submissions fail and Device.Close
-// retains the uncertain resources through its device-idle cleanup. Refused
-// submissions match ErrDeviceUnavailable and Device.Err reports the sticky
-// cause; ErrOutOfDeviceMemory and ErrDeviceLost classify the underlying
-// Vulkan failures for errors.Is.
+// waits until Wait or Poll of that submission, or Recording.Close of its
+// recording, observes its fence, not merely until the device finishes it; the
+// earlier download destinations are valid only once that Wait returns or a
+// Poll reports completion. Individual child resources and recorders must not
+// be used concurrently with Close; Recorder also rejects commands after Seal
+// or Close. If a submitted fence cannot establish completion, later
+// submissions fail and Device.Close retains the uncertain resources through
+// its device-idle cleanup. Refused submissions match ErrDeviceUnavailable and
+// Device.Err reports the sticky cause; ErrOutOfDeviceMemory and ErrDeviceLost
+// classify the underlying Vulkan failures for errors.Is.
 //
 // The public API is experimental. The direct Vulkan path is cgo-free and has
 // runtime evidence on Linux. All other platforms are unsupported backlog work.

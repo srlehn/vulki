@@ -2759,3 +2759,108 @@ func TestCloseCancelsSubmitWaitingForTheQueue(t *testing.T) {
 	}
 	fixture.requireNoNativeLeaks(t)
 }
+
+// The conflict wait of a different recording ends once an observer has seen
+// the earlier fence, before that observer reads back the earlier downloads
+// and publishes completion, while a replay of the earlier recording itself
+// waits for publication. With the earlier observer paused inside its
+// readback, a conflicting writer submits while the earlier Poll still reports
+// false, and the earlier destination still receives the earlier data.
+func TestConflictingSubmitProceedsWhileEarlierReadbackIsPaused(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	buffer, err := device.NewBuffer(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := device.NewReusableRecorder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := make([]byte, 8)
+	if err := reader.Download(buffer, 0, destination); err != nil {
+		t.Fatal(err)
+	}
+	readerRecording := sealForTest(t, reader)
+	writer, _, _ := newSlotRecording(t, device, buffer)
+	// Every staging mapping of the fixture is this one slice, so the reader's
+	// readback delivers these bytes.
+	want := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	copy(fixture.mapped, want)
+
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	release := closeChannelOnce(unblock)
+	defer release()
+	var paused sync.Once
+	mapMemory := device.state.ops.mapMemory
+	device.state.ops.mapMemory = func(
+		functions *vk.DeviceFuncs, handle vk.Device, memory vk.DeviceMemory, offset, size uint64,
+	) (unsafe.Pointer, error) {
+		paused.Do(func() {
+			close(entered)
+			<-unblock
+		})
+		return mapMemory(functions, handle, memory, offset, size)
+	}
+	first, err := readerRecording.Submit()
+	if err != nil {
+		t.Fatalf("reader Submit: %v", err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- first.Wait() }()
+	select {
+	case <-entered:
+	case <-time.After(submissionTestTimeout):
+		t.Fatal("reader Wait did not reach its readback")
+	}
+	if done, err := first.Poll(); done || err != nil {
+		t.Fatalf("reader Poll during readback = %v, %v, want false and nil", done, err)
+	}
+	// The readback holds no recorder lock, so the replay is refused at once.
+	_, replayErr := submitAsync(device, readerRecording)
+	if err := receiveError(t, replayErr, "the reader replay"); err == nil ||
+		!strings.Contains(err.Error(), "completion is not observed") {
+		t.Fatalf("reader replay during readback = %v, want the pending-submission error", err)
+	}
+	writerSubmission, writerErr := submitAsync(device, writer)
+	if err := receiveError(t, writerErr, "the conflicting writer"); err != nil {
+		t.Fatalf("conflicting writer during the reader's readback: %v", err)
+	}
+	if done, err := first.Poll(); done || err != nil {
+		t.Fatalf("reader Poll after the writer submitted = %v, %v, want false and nil", done, err)
+	}
+	release()
+	if err := receiveError(t, waited, "reader Wait"); err != nil {
+		t.Fatalf("reader Wait: %v", err)
+	}
+	if !bytes.Equal(destination, want) {
+		t.Fatalf("reader destination = %v, want %v", destination, want)
+	}
+	if done, err := first.Poll(); !done || err != nil {
+		t.Fatalf("reader Poll after Wait = %v, %v, want true and nil", done, err)
+	}
+	if err := (<-writerSubmission).Wait(); err != nil {
+		t.Fatalf("writer Wait: %v", err)
+	}
+	second, err := readerRecording.Submit()
+	if err != nil {
+		t.Fatalf("reader replay after publication: %v", err)
+	}
+	if err := second.Wait(); err != nil {
+		t.Fatalf("reader replay Wait: %v", err)
+	}
+	if err := readerRecording.Close(); err != nil {
+		t.Fatalf("reader Close: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("writer Close: %v", err)
+	}
+	if err := buffer.Close(); err != nil {
+		t.Fatalf("Buffer.Close: %v", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}

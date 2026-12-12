@@ -291,18 +291,29 @@ func (r *Recorder) requireSubmittable() error {
 // destinations untouched. A reusable recording stays pending with its
 // submission in flight, and reseal reports that sealReplay must still return
 // it to the sealed state.
+//
+// The host readback runs without the recorder mutex, so Submit,
+// UploadSlot.Write, and Close of the recording refuse or proceed at once
+// instead of waiting for it. While the recording is pending, every other
+// method checks its state before touching the timestamp queries or the
+// download staging, and device close waits for the observer's device
+// operation, so the observer is their only user.
 func (r *Recorder) completeReplay(state *deviceState) (spans recordingSpans, reseal bool, err error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	spans = recordingSpans{recorder: r}
+	r.mu.Lock()
 	if r.state != recorderPending {
+		r.mu.Unlock()
 		return spans, false, nil
 	}
+	closing := r.closing
+	r.mu.Unlock()
 	spans.spans, spans.err = r.readTimestampSpans(state)
 	var readErr error
-	if !r.closing {
+	if !closing {
 		readErr = r.readDownloads(state)
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.reusable && !r.closing {
 		return spans, true, readErr
 	}

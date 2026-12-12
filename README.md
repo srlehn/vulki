@@ -149,23 +149,28 @@ recorder features are exercised end to end by the direct-device tests in
 Compatible submissions from separate goroutines may remain in flight together:
 disjoint buffers and shared read-only buffers can overlap, while any
 overlapping write remains ordered. A submit that shares a buffer with a
-submission in flight, where either side writes it, waits until that earlier
-completion is observed through `Submission.Wait`, a `Submission.Poll` that
-reports completion, or `Recording.Close` of the earlier recording; completion
-on the device alone does not end the wait. The wait also ends, with an error,
-when a recording of the waiting batch is closed, when the device becomes
-unavailable, or when the device closes. A goroutine that is responsible for
-observing the earlier submission must therefore wait for it before it submits
-a conflicting recording, or that submit can block indefinitely. Submitting a
-recording whose own submission is still pending fails at once instead of
-waiting, as does submitting a recording that another `Submit` call is still
-handling, also while that call is inside the driver. Closing a claimed
-recording cancels its submit until the submit enters the driver, including
-while it waits for another call to leave the queue; once inside the driver
-the batch executes and `Close` waits for it. Even with nothing else
-in flight, `Device.Submit` can spend a long time inside the driver, so a
-caller that records its next recording meanwhile can submit from another
-goroutine.
+submission in flight, where either side writes it, waits until an observer of
+the earlier submission, `Submission.Wait`, `Submission.Poll`, or
+`Recording.Close` of the earlier recording, finds its fence signaled;
+completion on the device alone does not end the wait. The wait also ends,
+with an error, when a recording of the waiting batch is closed, when the
+device becomes unavailable, or when the device closes. A goroutine that is
+responsible for observing the earlier submission must therefore wait for it
+before it submits a conflicting recording, or that submit can block
+indefinitely. The conflict wait ends before the observer fills the earlier
+download destinations and publishes its result, so the later submit can
+return while the earlier `Poll` still reports false. The device has finished
+the earlier work by then and the readback uses that recording's own staging,
+but its destinations are valid only once its `Wait` returns or its `Poll`
+reports true. Submitting a recording whose previous submission has not yet
+published its completion fails at once instead of waiting, as does
+submitting a recording that another `Submit` call is still handling, also
+while that call is inside the driver. Closing a claimed recording cancels its
+submit until the submit enters the driver, including while it waits for
+another call to leave the queue; once inside the driver the batch executes
+and `Close` waits for it. Even with nothing else in flight, `Device.Submit`
+can spend a long time inside the driver, so a caller that records its next
+recording meanwhile can submit from another goroutine.
 
 Recordings come in two kinds, chosen when recording begins.
 `Device.NewRecorder` records a one-shot command buffer with the one-time-submit
