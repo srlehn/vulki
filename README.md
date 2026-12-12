@@ -169,11 +169,12 @@ reports true. Submitting a recording whose previous submission has not yet
 published its completion fails at once instead of waiting, as does
 submitting a recording that another `Submit` call is still handling, also
 while that call is inside the driver. Closing a claimed recording cancels its
-submit until the submit enters the driver, including while it waits for
-another call to leave the queue; once inside the driver the batch executes
-and `Close` waits for it. Even with nothing else in flight, `Device.Submit`
-can spend a long time inside the driver, so a caller that records its next
-recording meanwhile can submit from another goroutine.
+submit while the submit waits for a conflicting submission or for another call
+to leave the queue. Once the submit has taken the queue it is committed, even
+before it calls `vkQueueSubmit`, and `Close` waits for it and for the batch it
+submits. Even with nothing else in flight, `Device.Submit` can spend a long
+time inside the driver, so a caller that records its next recording meanwhile
+can submit from another goroutine.
 
 Recordings come in two kinds, chosen when recording begins.
 `Device.NewRecorder` records a one-shot command buffer with the one-time-submit

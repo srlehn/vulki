@@ -173,7 +173,7 @@ func indexedReservationsConflict(first, second scheduledReservation) bool {
 }
 
 // errSubmissionCanceled reports a submit whose recording was closed while the
-// submit waited for its reservation.
+// submit waited for its reservation or for the queue.
 var errSubmissionCanceled = errors.New("vulki: a submitted recording was closed before it reached the queue")
 
 func (d *Device) acquireSubmission(resources submissionResources) (*submissionReservation, error) {
@@ -489,18 +489,19 @@ type Submission struct {
 // Submit claims its recordings before any conflict wait and keeps the claim
 // until it returns, through the conflict wait and the driver call alike. A
 // concurrent Submit naming a recording this call has claimed fails at once.
-// Until the batch enters the driver's queue submission, Submit holds no
-// recording lock, so Recording.Close can cancel this Submit during the
-// conflict wait and while another call occupies the queue. During the driver
-// call, Recording.Close and UploadSlot.Write on the batch's recordings wait
-// for the driver to return, and the batch executes. An error leaves the
-// recordings as follows:
+//
+// Recording.Close can cancel this Submit until the batch gets its turn on the
+// queue: during the conflict wait, and while another Submit or a blocking
+// transfer or dispatch occupies the queue. Taking the queue commits the batch,
+// shortly before vkQueueSubmit is called. From then on Recording.Close waits
+// for this Submit to return and then for the submission, and
+// UploadSlot.Write on a recording of the batch is refused, possibly only
+// after the driver returns. An error leaves the recordings as follows:
 //
 //   - A validation failure, including a recording already claimed by a
 //     concurrent Submit, changes none of them.
-//   - When a recording is closed before the batch enters the driver, the
-//     closed recording stays closed and the other recordings this call
-//     claimed return to sealed.
+//   - When Recording.Close cancels this Submit, the closed recording stays
+//     closed and the other recordings this call claimed return to sealed.
 //   - Any other failure before the queue accepts the batch returns every
 //     recording this call claimed to sealed, ready to be submitted again or
 //     closed. A recording whose queue submission failed discards its command

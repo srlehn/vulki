@@ -173,10 +173,10 @@ func (s *UploadSlot) Write(data []byte) error {
 // was already submitted, while an earlier submission of a reusable recording
 // has not had its completion observed, and while an upload slot has never
 // been written; such a validation failure leaves the recording unchanged. If
-// Close cancels this Submit before it enters the driver, the recording stays
-// closed. Any other failure before the queue accepts it leaves the recording
-// sealed and submittable, and after device loss it counts as submitted with
-// unknown completion, as described on Device.Submit.
+// Close cancels this Submit while it waits for its turn on the queue, the
+// recording stays closed. Any other failure before the queue accepts it leaves
+// the recording sealed and submittable, and after device loss it counts as
+// submitted with unknown completion, as described on Device.Submit.
 func (rec *Recording) Submit() (*Submission, error) {
 	if rec == nil || rec.recorder == nil {
 		return nil, fmt.Errorf("vulki: recording is closed")
@@ -193,13 +193,12 @@ func (rec *Recording) Submit() (*Submission, error) {
 // still fills them. Nothing writes the destinations once Close has returned,
 // so reuse them only then.
 //
-// A Submit that has claimed the recording but not yet entered the driver's
-// queue submission, whether it waits for a conflicting submission or for
-// another call to leave the queue, is cancelled instead: its batch never
-// executes and Close releases at once. Once that Submit is inside the driver,
-// Close waits for the driver to return and then for the submission as above.
-// A one-shot recording whose submission completed has already released
-// itself, so Close returns nil.
+// A Submit that has claimed the recording but still waits for a conflicting
+// submission or for another call to leave the queue is cancelled instead: its
+// batch never executes and Close releases at once. A Submit that has taken the
+// queue is committed, even if it has not called vkQueueSubmit yet: Close waits
+// for it to return and then for the submission as above. A one-shot recording
+// whose submission completed has already released itself, so Close returns nil.
 //
 // When completion cannot be established, Close returns an error matching
 // ErrDeviceUnavailable and the resources stay retained until the Device is
