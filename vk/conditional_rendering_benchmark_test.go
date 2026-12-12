@@ -141,6 +141,7 @@ type conditionalBench struct {
 	queue           Queue
 	memory          PhysicalDeviceMemoryProperties
 	period          float64
+	timestampMask   uint64
 	begin, end      uintptr
 	beginInfo       conditionalRenderingBeginInfo
 	counters        [2]Buffer
@@ -226,6 +227,9 @@ func openConditionalBench(b *testing.B) *conditionalBench {
 		bench.device, bench.family = device, uint32(family)
 		bench.memory = instanceFunctions.GetPhysicalDeviceMemoryProperties(adapter)
 		bench.period = float64(properties.Limits.TimestampPeriod)
+		// The queue's counter wraps at its valid bits. A shift by 64 yields
+		// zero in Go, so a full-width counter gets a mask of all ones.
+		bench.timestampMask = 1<<families[family].TimestampValidBits - 1
 		bench.begin = instanceFunctions.GetDeviceProcAddr(device, "vkCmdBeginConditionalRenderingEXT")
 		bench.end = instanceFunctions.GetDeviceProcAddr(device, "vkCmdEndConditionalRenderingEXT")
 		break
@@ -481,5 +485,6 @@ func (c *conditionalBench) run(b *testing.B, command CommandBuffer) (float64, in
 	timestamps := make([]uint64, 2)
 	check(c.functions.GetQueryPoolResults(c.device, c.queries, 0, timestamps, QueryResultWait))
 	invocations := unsafe.Slice((*uint32)(c.readbackPointer), len(c.counters))
-	return float64(timestamps[1]-timestamps[0]) * c.period, int(invocations[0]+invocations[1]) / 64
+	ticks := (timestamps[1] - timestamps[0]) & c.timestampMask
+	return float64(ticks) * c.period, int(invocations[0]+invocations[1]) / 64
 }
