@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"testing"
@@ -1541,7 +1542,7 @@ func TestRecorderDispatchIndirectRecordsBarrierAndRetainsArguments(t *testing.T)
 		barrier.SrcAccessMask&vk.AccessShaderWriteBit == 0 {
 		t.Fatalf("barrier access = src %#x dst %#x", barrier.SrcAccessMask, barrier.DstAccessMask)
 	}
-	if barrier.Buffer != arguments.buffer || barrier.Offset != 4 || barrier.Size != DispatchIndirectCommandSize {
+	if barrier.Buffer != arguments.buffer || barrier.Offset != 0 || barrier.Size != vk.WholeSize {
 		t.Fatalf("barrier range = buffer %d offset %d size %d",
 			barrier.Buffer, barrier.Offset, barrier.Size)
 	}
@@ -1560,6 +1561,389 @@ func TestRecorderDispatchIndirectRecordsBarrierAndRetainsArguments(t *testing.T)
 	}
 	if err := arguments.Close(); err != nil {
 		t.Fatalf("argument buffer Close after Abort: %v", err)
+	}
+}
+
+// The argument barrier of an indirect dispatch covers the whole buffer and is
+// recorded again only after a command that may have written that buffer. The
+// test prepares one recording per command, dispatches indirectly twice, runs
+// the command, and dispatches indirectly twice more.
+func TestRecorderRepeatsArgumentBarrierOnlyAfterAWrite(t *testing.T) {
+	fixture := newRecordingFixture(64)
+	device := fixture.device
+	device.state.ops.fillBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, uint64, uint32) error {
+		return nil
+	}
+	device.state.ops.updateBuffer = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64, []byte) error {
+		return nil
+	}
+	var argumentBarriers []vk.BufferMemoryBarrier
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, source, destination vk.PipelineStageFlags, barriers []vk.BufferMemoryBarrier,
+	) {
+		for _, barrier := range barriers {
+			if barrier.DstAccessMask&vk.AccessIndirectCommandReadBit == 0 {
+				continue
+			}
+			argumentBarriers = append(argumentBarriers, barrier)
+			if wantSource := vk.PipelineStageComputeShaderBit | vk.PipelineStageTransferBit; source&wantSource != wantSource ||
+				destination&vk.PipelineStageDrawIndirectBit == 0 {
+				t.Errorf("argument barrier stages = %#x -> %#x", source, destination)
+			}
+		}
+	}
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	operations.bindPipeline = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {}
+	operations.bindDescriptorSets = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet,
+	) {
+	}
+	operations.dispatch = func(*vk.DeviceFuncs, vk.CommandBuffer, uint32, uint32, uint32) {}
+	operations.dispatchIndirect = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64) error { return nil }
+	device.state.kernelOps = operations
+
+	newBuffer := func() *Buffer {
+		buffer, err := device.NewBuffer(64)
+		if err != nil {
+			t.Fatalf("NewBuffer: %v", err)
+		}
+		return buffer
+	}
+	arguments, values, other := newBuffer(), newBuffer(), newBuffer()
+	newBindings := func(access BufferAccess, buffer *Buffer) *BindingSet {
+		kernel := &Kernel{device: device, descriptorLayout: 2, layouts: map[uint32]BufferAccess{0: access}}
+		bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+		if err != nil {
+			t.Fatalf("NewBindings: %v", err)
+		}
+		return bindings
+	}
+	consumer := newBindings(BufferReadWrite, values)
+	writer := newBindings(BufferReadWrite, arguments)
+	reader := newBindings(BufferReadOnly, arguments)
+	uniformReader := newBindings(BufferUniform, arguments)
+	groups := Workgroups{X: 1, Y: 1, Z: 1}
+	data := make([]byte, 8)
+
+	tests := []struct {
+		name     string
+		reusable bool
+		// prepare runs before the first indirect dispatch.
+		prepare func(*Recorder) error
+		command func(*Recorder) error
+		writes  bool
+	}{
+		{name: "nothing", command: func(*Recorder) error { return nil }},
+		{name: "update", writes: true, command: func(r *Recorder) error { return r.Update(arguments, 32, data) }},
+		{name: "upload", writes: true, command: func(r *Recorder) error { return r.Upload(arguments, 32, data) }},
+		{name: "upload regions", writes: true, command: func(r *Recorder) error {
+			return r.UploadRegions(
+				UploadRegion{Buffer: other, Data: data}, UploadRegion{Buffer: arguments, Offset: 32, Data: data},
+			)
+		}},
+		{name: "upload slot", reusable: true, writes: true, command: func(r *Recorder) error {
+			_, err := r.UploadSlot(arguments, 32, 8)
+			return err
+		}},
+		{name: "fill", writes: true, command: func(r *Recorder) error { return r.Fill(arguments, 32, 8, 1) }},
+		{name: "fill regions", writes: true, command: func(r *Recorder) error {
+			return r.FillRegions(FillRegion{Buffer: other, Size: 8}, FillRegion{Buffer: arguments, Offset: 32, Size: 8})
+		}},
+		{name: "copy into", writes: true, command: func(r *Recorder) error { return r.Copy(arguments, 32, other, 0, 8) }},
+		{name: "dispatch writing", writes: true, command: func(r *Recorder) error {
+			return r.Dispatch(writer.kernel, writer, groups)
+		}},
+		{
+			name: "dispatch writing through a set used before", writes: true,
+			prepare: func(r *Recorder) error { return r.Dispatch(writer.kernel, writer, groups) },
+			command: func(r *Recorder) error { return r.Dispatch(writer.kernel, writer, groups) },
+		},
+		{
+			name: "indirect dispatch writing from other arguments", writes: true,
+			prepare: func(r *Recorder) error { return r.DispatchIndirect(writer.kernel, writer, other, 0) },
+			command: func(r *Recorder) error { return r.DispatchIndirect(writer.kernel, writer, other, 0) },
+		},
+		{name: "copy from", command: func(r *Recorder) error { return r.Copy(other, 0, arguments, 0, 8) }},
+		{name: "download", command: func(r *Recorder) error { return r.Download(arguments, 0, make([]byte, 8)) }},
+		{name: "dispatch reading", command: func(r *Recorder) error {
+			return r.Dispatch(reader.kernel, reader, groups)
+		}},
+		{name: "dispatch reading a uniform", command: func(r *Recorder) error {
+			return r.Dispatch(uniformReader.kernel, uniformReader, groups)
+		}},
+		{name: "barrier", command: func(r *Recorder) error { return r.Barrier(arguments, values) }},
+		{name: "write of another buffer", command: func(r *Recorder) error { return r.Fill(other, 0, 8, 1) }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder, err := device.newRecorder(test.reusable)
+			if err != nil {
+				t.Fatalf("new recorder: %v", err)
+			}
+			if test.prepare != nil {
+				if err := test.prepare(recorder); err != nil {
+					t.Fatalf("prepare: %v", err)
+				}
+			}
+			// requireBarrier dispatches indirectly and checks whether that
+			// recorded the argument barrier.
+			requireBarrier := func(when string, offset uint64, want bool) {
+				t.Helper()
+				argumentBarriers = nil
+				if err := recorder.DispatchIndirect(consumer.kernel, consumer, arguments, offset); err != nil {
+					t.Fatalf("%s: DispatchIndirect: %v", when, err)
+				}
+				if !want {
+					if len(argumentBarriers) != 0 {
+						t.Fatalf("%s: argument barriers = %+v, want none", when, argumentBarriers)
+					}
+					return
+				}
+				if len(argumentBarriers) != 1 {
+					t.Fatalf("%s: argument barriers = %d, want 1", when, len(argumentBarriers))
+				}
+				barrier := argumentBarriers[0]
+				if barrier.Buffer != arguments.buffer || barrier.Offset != 0 || barrier.Size != vk.WholeSize ||
+					barrier.SrcAccessMask != vk.AccessShaderWriteBit|vk.AccessTransferWriteBit ||
+					barrier.DstAccessMask != vk.AccessIndirectCommandReadBit {
+					t.Fatalf("%s: argument barrier = %+v", when, barrier)
+				}
+			}
+			requireBarrier("first dispatch of the recording", 0, true)
+			requireBarrier("second dispatch at another offset", 16, false)
+			if err := test.command(recorder); err != nil {
+				t.Fatalf("command: %v", err)
+			}
+			requireBarrier("first dispatch after the command", 48, test.writes)
+			requireBarrier("second dispatch after the command", 0, false)
+			if err := recorder.Close(); err != nil {
+				t.Fatalf("Recorder.Close: %v", err)
+			}
+		})
+	}
+}
+
+// A kernel that writes the buffer holding its own arguments makes the next
+// indirect dispatch from that buffer wait for it, also when its binding set
+// is used over and over, and each argument buffer has its own barrier.
+func TestRecorderArgumentBarriersAreTrackedPerBuffer(t *testing.T) {
+	device, _, _ := fakeBufferDevice("")
+	var barriered []vk.Buffer
+	device.state.ops.bufferBarriers = func(
+		_ *vk.DeviceFuncs, _ vk.CommandBuffer, _, _ vk.PipelineStageFlags, barriers []vk.BufferMemoryBarrier,
+	) {
+		for _, barrier := range barriers {
+			barriered = append(barriered, barrier.Buffer)
+		}
+	}
+	var cleanup []string
+	operations := fakeKernelOperations("", &cleanup)
+	operations.bindPipeline = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.Pipeline) {}
+	operations.bindDescriptorSets = func(
+		*vk.DeviceFuncs, vk.CommandBuffer, vk.PipelineBindPoint, vk.PipelineLayout, uint32, []vk.DescriptorSet,
+	) {
+	}
+	operations.dispatchIndirect = func(*vk.DeviceFuncs, vk.CommandBuffer, vk.Buffer, uint64) error { return nil }
+	device.state.kernelOps = operations
+	var buffers [3]*Buffer
+	for index := range buffers {
+		buffer, err := device.NewBuffer(64)
+		if err != nil {
+			t.Fatalf("NewBuffer: %v", err)
+		}
+		buffers[index] = buffer
+	}
+	first, second, values := buffers[0], buffers[1], buffers[2]
+	kernel := &Kernel{device: device, descriptorLayout: 2, layouts: map[uint32]BufferAccess{0: BufferReadWrite}}
+	writesValues, err := kernel.NewBindings(BindBuffer(0, values))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	writesFirst, err := kernel.NewBindings(BindBuffer(0, first))
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	recorder := &Recorder{device: device, state: recorderRecording}
+	for index, step := range []struct {
+		bindings  *BindingSet
+		arguments *Buffer
+		want      []vk.Buffer
+	}{
+		{writesValues, first, []vk.Buffer{first.buffer}},
+		{writesValues, second, []vk.Buffer{second.buffer}},
+		{writesValues, first, nil},
+		{writesValues, second, nil},
+		// The set that writes first is new to the recording, so its retention
+		// alone already counts as a write.
+		{writesFirst, first, []vk.Buffer{first.buffer}},
+		{writesFirst, first, []vk.Buffer{first.buffer}},
+		{writesValues, first, []vk.Buffer{first.buffer}},
+		{writesValues, first, nil},
+		{writesValues, second, nil},
+	} {
+		barriered = nil
+		if err := recorder.DispatchIndirect(kernel, step.bindings, step.arguments, 0); err != nil {
+			t.Fatalf("step %d: DispatchIndirect: %v", index, err)
+		}
+		if !slices.Equal(barriered, step.want) {
+			t.Fatalf("step %d: argument barriers on buffers %v, want %v", index, barriered, step.want)
+		}
+	}
+	// The next recording starts without knowledge of earlier writes.
+	next := &Recorder{device: device, state: recorderRecording}
+	barriered = nil
+	if err := next.DispatchIndirect(kernel, writesValues, second, 0); err != nil {
+		t.Fatalf("DispatchIndirect in another recording: %v", err)
+	}
+	if !slices.Equal(barriered, []vk.Buffer{second.buffer}) {
+		t.Fatalf("argument barriers of another recording = %v, want one on the buffer", barriered)
+	}
+	for _, recorder := range []*Recorder{recorder, next} {
+		if err := recorder.Close(); err != nil {
+			t.Fatalf("Recorder.Close: %v", err)
+		}
+	}
+}
+
+// One producer writes the counts of two stages that read them at different
+// offsets with a single argument barrier, then a second producer rewrites the
+// buffer and two more stages must run with the new counts.
+func TestRecorderRewrittenIndirectArgumentsDirectVulkan(t *testing.T) {
+	device := openRecordingTestDevice(t)
+	const elements = 128
+	newBuffer := func(size uint64) *Buffer {
+		buffer, err := device.NewBuffer(size)
+		if err != nil {
+			t.Fatalf("NewBuffer: %v", err)
+		}
+		t.Cleanup(func() { _ = buffer.Close() })
+		return buffer
+	}
+	newKernel := func(wgsl string, bindings ...BindingLayout) *Kernel {
+		kernel, err := device.NewKernel(KernelOptions{WGSL: wgsl, Bindings: bindings})
+		if err != nil {
+			t.Fatalf("NewKernel: %v", err)
+		}
+		t.Cleanup(func() { _ = kernel.Close() })
+		return kernel
+	}
+	newBindings := func(kernel *Kernel, buffers ...BufferBinding) *BindingSet {
+		bindings, err := kernel.NewBindings(buffers...)
+		if err != nil {
+			t.Fatalf("NewBindings: %v", err)
+		}
+		t.Cleanup(func() { _ = bindings.Close() })
+		return bindings
+	}
+	arguments := newBuffer(32)
+	producer := newKernel(testshaders.IndirectArgumentPair,
+		BindingLayout{Binding: 0, Access: BufferReadOnly}, BindingLayout{Binding: 1, Access: BufferReadWrite})
+	var controls [2]*Buffer
+	var producerBindings [2]*BindingSet
+	for index := range controls {
+		controls[index] = newBuffer(16)
+		producerBindings[index] = newBindings(producer, BindBuffer(0, controls[index]), BindBuffer(1, arguments))
+	}
+	// Stages 0 and 1 read the counts of the first producer, 2 and 3 those of
+	// the second.
+	var consumers [4]*Kernel
+	var consumerBindings [4]*BindingSet
+	var values [4]*Buffer
+	for stage := range consumers {
+		consumers[stage] = newKernel(testshaders.IndirectDouble, BindingLayout{Binding: 0, Access: BufferReadWrite})
+		values[stage] = newBuffer(elements * 4)
+		consumerBindings[stage] = newBindings(consumers[stage], BindBuffer(0, values[stage]))
+	}
+	results := make([][]byte, len(values))
+	for stage := range results {
+		results[stage] = make([]byte, elements*4)
+	}
+	record := func(recorder *Recorder, writeControl func(producer int) error) *Recording {
+		t.Helper()
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("record: %v", err)
+			}
+		}
+		for _, buffer := range values {
+			check(recorder.Fill(buffer, 0, buffer.Size(), math.Float32bits(1)))
+		}
+		for producing, bindings := range producerBindings {
+			check(writeControl(producing))
+			if producing > 0 {
+				// The rewrite must wait for the indirect reads of the old counts.
+				check(recorder.Barrier(arguments))
+			}
+			check(recorder.Dispatch(producer, bindings, Workgroups{X: 1, Y: 1, Z: 1}))
+			for slot := range 2 {
+				stage := 2*producing + slot
+				check(recorder.DispatchIndirect(consumers[stage], consumerBindings[stage], arguments, uint64(16*slot)))
+			}
+		}
+		for stage, buffer := range values {
+			check(recorder.Download(buffer, 0, results[stage]))
+		}
+		return sealForTest(t, recorder)
+	}
+	encodeControl := func(counts []uint32) []byte {
+		data := make([]byte, 16)
+		for index, count := range counts {
+			binary.LittleEndian.PutUint32(data[4*index:], count)
+		}
+		return data
+	}
+	run := func(recording *Recording, counts [4]uint32) {
+		t.Helper()
+		submission, err := recording.Submit()
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if err := submission.Wait(); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		for stage, count := range counts {
+			for index, got := range decodeFloat32s(results[stage]) {
+				want := float32(1)
+				if uint32(index) < 64*count {
+					want = 2
+				}
+				if got != want {
+					t.Fatalf("counts %v: stage %d value[%d] = %v, want %v", counts, stage, index, got, want)
+				}
+			}
+		}
+	}
+
+	inputs := [][4]uint32{{1, 2, 0, 1}, {0, 1, 2, 0}, {2, 0, 1, 2}}
+	for _, counts := range inputs {
+		recorder, err := device.NewRecorder()
+		if err != nil {
+			t.Fatalf("NewRecorder: %v", err)
+		}
+		run(record(recorder, func(producing int) error {
+			return recorder.Upload(controls[producing], 0, encodeControl(counts[2*producing:2*producing+2]))
+		}), counts)
+	}
+
+	recorder, err := device.NewReusableRecorder()
+	if err != nil {
+		t.Fatalf("NewReusableRecorder: %v", err)
+	}
+	var slots [2]*UploadSlot
+	recording := record(recorder, func(producing int) (err error) {
+		slots[producing], err = recorder.UploadSlot(controls[producing], 0, 16)
+		return err
+	})
+	t.Cleanup(func() { _ = recording.Close() })
+	for _, counts := range inputs {
+		for producing, slot := range slots {
+			if err := slot.Write(encodeControl(counts[2*producing : 2*producing+2])); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+		}
+		run(recording, counts)
 	}
 }
 

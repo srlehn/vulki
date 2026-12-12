@@ -45,6 +45,12 @@ var FullSubgroupLane string
 //go:embed in_place_double.wgsl
 var InPlaceDouble string
 
+// IndirectArgumentPair writes two dispatch argument triples to binding 1, at
+// byte offsets 0 and 16, whose x counts are the first two u32 of binding 0.
+//
+//go:embed indirect_argument_pair.wgsl
+var IndirectArgumentPair string
+
 // IndirectArguments writes dispatch arguments to binding 1 that cover the
 // element count in the first u32 of binding 0 with workgroups of 64.
 //

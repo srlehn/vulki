@@ -51,6 +51,7 @@ func TestSPIRVWorkgroupSizeCoversTestShaders(t *testing.T) {
 		"EmptyCompute":             testshaders.EmptyCompute,
 		"FullSubgroupLane":         testshaders.FullSubgroupLane,
 		"InPlaceDouble":            testshaders.InPlaceDouble,
+		"IndirectArgumentPair":     testshaders.IndirectArgumentPair,
 		"IndirectArguments":        testshaders.IndirectArguments,
 		"IndirectArgumentSequence": testshaders.IndirectArgumentSequence,
 		"IndirectDouble":           testshaders.IndirectDouble,

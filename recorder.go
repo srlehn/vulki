@@ -88,6 +88,10 @@ type Recorder struct {
 	retainedBuffers map[*Buffer]struct{}
 	retainedSets    map[*BindingSet]struct{}
 	resourceIndex   map[*Buffer]int
+	// visibleArguments holds the argument buffers whose every write recorded
+	// so far is already visible to the indirect-command reads of later
+	// dispatches, so DispatchIndirect needs no further barrier for them.
+	visibleArguments map[*Buffer]struct{}
 	// setScratch and copyScratch carry the single descriptor set or copy
 	// region of a command to the driver without a per-call allocation.
 	setScratch  [1]vk.DescriptorSet
@@ -832,7 +836,11 @@ func (r *Recorder) retainForAccess(buffer *Buffer, access submissionAccess) {
 	r.addResource(buffer, access)
 }
 
-// Barrier records a compute-to-compute memory dependency for buffers.
+// Barrier records a compute-to-compute memory dependency for buffers. Two
+// dispatches that access one buffer need it between them when either writes,
+// also when the later one is a DispatchIndirect, which orders only writes of
+// its arguments. Barrier does not itself make a write visible to the argument
+// read of a DispatchIndirect; DispatchIndirect takes care of that.
 func (r *Recorder) Barrier(buffers ...*Buffer) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
@@ -920,6 +928,7 @@ func (r *Recorder) Dispatch(kernel *Kernel, bindings *BindingSet, groups Workgro
 	r.flushBarriers(state)
 	r.bindDispatch(state, kernel, bindings)
 	state.kernelOps.dispatch(state.deviceFns, r.command, groups.X, groups.Y, groups.Z)
+	r.forgetWrittenArguments(bindings)
 	bindings.mu.Unlock()
 	return nil
 }
@@ -954,10 +963,19 @@ const DispatchIndirectCommandSize uint64 = uint64(unsafe.Sizeof(vk.DispatchIndir
 // arguments at byte offset instead of from the host. The offset must be
 // divisible by four and the DispatchIndirectCommandSize bytes at that offset
 // must lie inside the buffer. An earlier dispatch or recorded write in the same
-// recording may produce the counts; DispatchIndirect orders that write before
-// the indirect read. Vulkan reads the counts after this call returns, so they
+// recording, or an earlier submission, may produce the counts;
+// DispatchIndirect orders every such write of the argument buffer before the
+// indirect read. Vulkan reads the counts after this call returns, so they
 // are not validated here and the producing kernel must keep them within
 // Limits.MaxComputeWorkGroupCount.
+//
+// That is the only ordering DispatchIndirect provides. An access in kernel
+// that conflicts with an earlier dispatch needs an explicit Barrier, as with
+// Dispatch. The barrier for the arguments is recorded only when something may
+// have written the argument buffer since the last one: an update, upload,
+// fill, or copy into it, or a dispatch whose kernel binds it as
+// BufferReadWrite. Independent stages that read their counts from one buffer,
+// written once, therefore run side by side between two explicit barriers.
 func (r *Recorder) DispatchIndirect(kernel *Kernel, bindings *BindingSet, arguments *Buffer, offset uint64) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")
@@ -1000,23 +1018,51 @@ func (r *Recorder) DispatchIndirect(kernel *Kernel, bindings *BindingSet, argume
 	defer bindings.mu.Unlock()
 
 	r.retainBindingSet(bindings)
-	r.queueBarrier(
-		vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
-		vk.PipelineStageDrawIndirectBit,
-		vk.BufferMemoryBarrier{
-			SType:               vk.StructureTypeBufferMemoryBarrier,
-			SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
-			DstAccessMask:       vk.AccessIndirectCommandReadBit,
-			SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
-			Buffer: handle, Offset: offset, Size: DispatchIndirectCommandSize,
-		},
-	)
+	// The barrier covers the whole buffer, so it also serves later dispatches
+	// that read their counts at another offset. A write recorded after an
+	// indirect read needs no more than an execution dependency on it, which
+	// every barrier in front of that write provides: its compute source stage
+	// includes the earlier draw-indirect stage.
+	if _, visible := r.visibleArguments[arguments]; !visible {
+		r.queueBarrier(
+			vk.PipelineStageComputeShaderBit|vk.PipelineStageTransferBit,
+			vk.PipelineStageDrawIndirectBit,
+			vk.BufferMemoryBarrier{
+				SType:               vk.StructureTypeBufferMemoryBarrier,
+				SrcAccessMask:       vk.AccessShaderWriteBit | vk.AccessTransferWriteBit,
+				DstAccessMask:       vk.AccessIndirectCommandReadBit,
+				SrcQueueFamilyIndex: vk.QueueFamilyIgnored, DstQueueFamilyIndex: vk.QueueFamilyIgnored,
+				Buffer: handle, Size: vk.WholeSize,
+			},
+		)
+		if r.visibleArguments == nil {
+			r.visibleArguments = make(map[*Buffer]struct{})
+		}
+		r.visibleArguments[arguments] = struct{}{}
+	}
 	r.flushBarriers(state)
 	r.bindDispatch(state, kernel, bindings)
 	if err := state.kernelOps.dispatchIndirect(state.deviceFns, r.command, handle, offset); err != nil {
 		return fmt.Errorf("vulki: record indirect dispatch: %w", err)
 	}
+	r.forgetWrittenArguments(bindings)
 	return nil
+}
+
+// forgetWrittenArguments drops every buffer that a dispatch with set may have
+// written from visibleArguments. It runs after each dispatch is recorded,
+// also when set was retained before, because each dispatch writes anew, and
+// after rather than before an indirect dispatch, whose kernel may write the
+// buffer that holds its own counts.
+func (r *Recorder) forgetWrittenArguments(set *BindingSet) {
+	if len(r.visibleArguments) == 0 {
+		return
+	}
+	for _, resource := range set.resources {
+		if resource.access == submissionWrite {
+			delete(r.visibleArguments, resource.buffer)
+		}
+	}
 }
 
 // Close discards a recording that has not been sealed and releases its
@@ -1107,10 +1153,15 @@ func (r *Recorder) retainBindingSet(set *BindingSet) {
 }
 
 // addResource records how the submission accesses buffer, merging a write
-// into an earlier read of the same buffer.
+// into an earlier read of the same buffer. Every transfer command that writes
+// a buffer calls it, so a write also ends the visibility of the buffer's
+// earlier contents to indirect-command reads.
 func (r *Recorder) addResource(buffer *Buffer, access submissionAccess) {
 	if buffer == nil {
 		return
+	}
+	if access == submissionWrite {
+		delete(r.visibleArguments, buffer)
 	}
 	if r.resourceIndex == nil {
 		r.resourceIndex = make(map[*Buffer]int, len(r.resources)+1)
@@ -1180,6 +1231,7 @@ func (r *Recorder) closeNative(
 	r.slots = nil
 	r.resources = nil
 	r.resourceIndex = nil
+	r.visibleArguments = nil
 	return commandErr
 }
 

@@ -135,7 +135,12 @@ report `ErrTimestampsUnsupported`.
 workgroup counts from a device buffer instead of the host, so a producing
 kernel in the same submission can size the next stage without a readback; the
 counts are three `uint32` values at a four-byte-aligned offset and are not
-validated on the host. `Recorder.Fill` clears or sets a four-byte-aligned range
+validated on the host. It orders only earlier writes of the argument buffer
+before that read, and records the barrier again only after a command that may
+have written the buffer, so independent stages that read their counts from one
+buffer can run side by side. Any other conflict between two dispatches needs an
+explicit `Recorder.Barrier`.
+`Recorder.Fill` clears or sets a four-byte-aligned range
 to a repeated 32-bit value and `Recorder.Copy` copies between two device
 buffers, both without a host round trip. `Recorder.UploadRegions` writes
 several disjoint destination ranges from one staging resource and one host
