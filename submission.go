@@ -359,12 +359,7 @@ func removeSubmissionReservation(
 
 // submitQueue serializes only host access to the shared Vulkan queue. Callers
 // wait on their exclusively owned fences after this method releases queueMu.
-//
-// An error matching ErrDeviceLost counts as a successful submission when
-// Vulkan decides whether command buffers are pending and resources are in
-// use, so callers retain everything the batch references until device close,
-// as for a submission whose completion is unknown. Out-of-memory failures
-// leave that state unaffected, so the batch may be released or retried.
+// Errors are those of submitQueueLocked.
 func (d *Device) submitQueue(
 	state *deviceState,
 	submits []vk.SubmitInfo,
@@ -372,6 +367,22 @@ func (d *Device) submitQueue(
 ) error {
 	d.queueMu.Lock()
 	defer d.queueMu.Unlock()
+	return d.submitQueueLocked(state, submits, fence)
+}
+
+// submitQueueLocked submits to the shared Vulkan queue. The caller holds
+// queueMu.
+//
+// An error matching ErrDeviceLost counts as a successful submission when
+// Vulkan decides whether command buffers are pending and resources are in
+// use, so callers retain everything the batch references until device close,
+// as for a submission whose completion is unknown. Out-of-memory failures
+// leave that state unaffected, so the batch may be released or retried.
+func (d *Device) submitQueueLocked(
+	state *deviceState,
+	submits []vk.SubmitInfo,
+	fence vk.Fence,
+) error {
 	return classifyDeviceError(state.ops.queueSubmit(state.deviceFns, state.queue, submits, fence))
 }
 
@@ -448,15 +459,18 @@ type Submission struct {
 // Submit claims its recordings before any conflict wait and keeps the claim
 // until it returns, through the conflict wait and the driver call alike. A
 // concurrent Submit naming a recording this call has claimed fails at once.
-// No recording lock is held during the conflict wait, so Recording.Close can
-// cancel this Submit then. During the driver call, Recording.Close and
-// UploadSlot.Write on the batch's recordings wait for the driver to return.
-// An error leaves the recordings as follows:
+// Until the batch enters the driver's queue submission, Submit holds no
+// recording lock, so Recording.Close can cancel this Submit during the
+// conflict wait and while another call occupies the queue. During the driver
+// call, Recording.Close and UploadSlot.Write on the batch's recordings wait
+// for the driver to return, and the batch executes. An error leaves the
+// recordings as follows:
 //
 //   - A validation failure, including a recording already claimed by a
 //     concurrent Submit, changes none of them.
-//   - When a recording is closed during the wait, the closed recording stays
-//     closed and the other recordings this call claimed return to sealed.
+//   - When a recording is closed before the batch enters the driver, the
+//     closed recording stays closed and the other recordings this call
+//     claimed return to sealed.
 //   - Any other failure before the queue accepts the batch returns every
 //     recording this call claimed to sealed, ready to be submitted again or
 //     closed. A recording whose queue submission failed discards its command
@@ -527,6 +541,12 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 		releaseClaims(locked, reservation)
 		return nil, fmt.Errorf("vulki: reserve submission resources: %w", err)
 	}
+	// The queue is taken before the recording mutexes, so while another call
+	// is inside the driver this one still holds no recording lock and
+	// Recording.Close can cancel it. No path that takes queueMu holds a
+	// recording mutex, and a claimed recording's mutex is held only briefly,
+	// so holding the queue while taking them adds no long wait.
+	d.queueMu.Lock()
 	for _, recorder := range locked {
 		recorder.mu.Lock()
 	}
@@ -535,10 +555,11 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 			recorder.mu.Unlock()
 		}
 	}()
-	// Close may have released a claimed recording during the wait. No native
-	// handle of the batch is used before every claim is confirmed.
+	// Close may have released a claimed recording before the queue was taken.
+	// No native handle of the batch is used before every claim is confirmed.
 	for _, recorder := range recorders {
 		if recorder.state != recorderClaimed || recorder.claim != reservation {
+			d.queueMu.Unlock()
 			d.releaseSubmission(reservation)
 			d.releaseUnusedFenceResource(state, fence)
 			for _, other := range recorders {
@@ -556,7 +577,9 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 		CommandBufferCount: uint32(len(commands)),
 		PCommandBuffers:    &commands[0],
 	}
-	if err := d.submitQueue(state, []vk.SubmitInfo{submit}, fence.fence); err != nil {
+	err = d.submitQueueLocked(state, []vk.SubmitInfo{submit}, fence.fence)
+	d.queueMu.Unlock()
+	if err != nil {
 		if errors.Is(err, ErrDeviceLost) {
 			d.retainUnknownTransientSubmission(&transientSubmission{
 				device:      d,

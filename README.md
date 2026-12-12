@@ -159,7 +159,10 @@ observing the earlier submission must therefore wait for it before it submits
 a conflicting recording, or that submit can block indefinitely. Submitting a
 recording whose own submission is still pending fails at once instead of
 waiting, as does submitting a recording that another `Submit` call is still
-handling, also while that call is inside the driver. Even with nothing else
+handling, also while that call is inside the driver. Closing a claimed
+recording cancels its submit until the submit enters the driver, including
+while it waits for another call to leave the queue; once inside the driver
+the batch executes and `Close` waits for it. Even with nothing else
 in flight, `Device.Submit` can spend a long time inside the driver, so a
 caller that records its next recording meanwhile can submit from another
 goroutine.
