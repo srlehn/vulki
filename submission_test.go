@@ -2109,8 +2109,6 @@ func TestCloseReleasesGrantedReservationOfAClaimedSubmit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("private NewBuffer: %v", err)
 	}
-	// The partner is created first, so the fused submit locks it first when
-	// it returns from its reservation wait.
 	partner, partnerRecorder, _ := newSlotRecording(t, device, private)
 	target, _, _ := newSlotRecording(t, device, shared)
 	blocker, _, _ := newSlotRecording(t, device, shared)
@@ -2125,27 +2123,26 @@ func TestCloseReleasesGrantedReservationOfAClaimedSubmit(t *testing.T) {
 	go func() { uploaded <- shared.UploadAt(0, make([]byte, 8)) }()
 	waitForPendingSubmissions(t, device, 2)
 
-	// Stall the fused submit right after its reservation is granted: it takes
-	// the queue and then waits for the partner's mutex.
-	partnerRecorder.mu.Lock()
-	unlockPartner := sync.OnceFunc(partnerRecorder.mu.Unlock)
-	defer unlockPartner()
+	// Hold the queue, as another call inside the driver does, so the fused
+	// submit stalls right after its reservation is granted.
+	device.queueMu.Lock()
+	unlockQueue := sync.OnceFunc(device.queueMu.Unlock)
+	defer unlockQueue()
 	if err := blocked.Wait(); err != nil {
 		t.Fatalf("blocker Wait: %v", err)
 	}
 	waitForActiveSubmissions(t, device, 1)
 
 	// Close must release the granted reservation, so the upload waiting behind
-	// it is granted although the fused submit never reaches the queue. The
-	// upload then waits only for the queue, which the stalled submit holds
-	// until it can find its claim cancelled.
+	// it is granted although the fused submit has not returned. The upload then
+	// waits only for the queue.
 	closed := make(chan error, 1)
 	go func() { closed <- target.Close() }()
 	if err := receiveError(t, closed, "Close of the claimed recording"); err != nil {
 		t.Fatalf("Recording.Close: %v", err)
 	}
 	waitForPendingSubmissions(t, device, 0)
-	unlockPartner()
+	unlockQueue()
 	if err := receiveError(t, uploaded, "the blocking upload"); err != nil {
 		t.Fatalf("UploadAt after the cancellation: %v", err)
 	}
@@ -2863,4 +2860,193 @@ func TestConflictingSubmitProceedsWhileEarlierReadbackIsPaused(t *testing.T) {
 		t.Fatalf("Device.Close: %v", err)
 	}
 	fixture.requireNoNativeLeaks(t)
+}
+
+// A cancelled batch leaves the queue to others at once. The fused submit of
+// two recordings waits for the queue while Close of one of them is still
+// resetting its command buffer. Once the queue is free, the cancelled batch
+// must not hold it until that reset returns, so a disjoint recording submits
+// meanwhile, and the batch itself never reaches the driver.
+func TestCancelledSubmitDoesNotHoldTheQueue(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	recordings := make([]*Recording, 4)
+	commands := make([]vk.CommandBuffer, 4)
+	recorders := make([]*Recorder, 4)
+	for index := range recordings {
+		recorder, err := device.NewReusableRecorder()
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorders[index], commands[index] = recorder, recorder.command
+		recordings[index] = sealForTest(t, recorder)
+	}
+	blocker, partner, target, disjoint := recordings[0], recordings[1], recordings[2], recordings[3]
+
+	inDriver := make(chan struct{})
+	leaveDriver := make(chan struct{})
+	releaseDriver := closeChannelOnce(leaveDriver)
+	defer releaseDriver()
+	var submitted []vk.CommandBuffer
+	device.state.ops.queueSubmit = func(_ *vk.DeviceFuncs, _ vk.Queue, submits []vk.SubmitInfo, _ vk.Fence) error {
+		// queueMu serializes these calls.
+		submitted = append(submitted, unsafe.Slice(submits[0].PCommandBuffers, submits[0].CommandBufferCount)...)
+		if len(submitted) == 1 {
+			close(inDriver)
+			<-leaveDriver
+		}
+		return nil
+	}
+	inReset := make(chan struct{})
+	finishReset := make(chan struct{})
+	releaseReset := closeChannelOnce(finishReset)
+	defer releaseReset()
+	reset := device.state.ops.resetCommandBuffer
+	device.state.ops.resetCommandBuffer = func(
+		functions *vk.DeviceFuncs, command vk.CommandBuffer, flags vk.CommandBufferResetFlags,
+	) error {
+		if command == commands[2] {
+			close(inReset)
+			<-finishReset
+		}
+		return reset(functions, command, flags)
+	}
+
+	blockerSubmission, blockerErr := submitAsync(device, blocker)
+	receiveSignal(t, inDriver, "the first queue submission")
+	_, fusedErr := submitAsync(device, partner, target)
+	waitForActiveSubmissions(t, device, 2)
+	closed := make(chan error, 1)
+	go func() { closed <- target.Close() }()
+	receiveSignal(t, inReset, "the command buffer reset of Close")
+	waitForActiveSubmissions(t, device, 1)
+
+	releaseDriver()
+	if err := receiveError(t, blockerErr, "the first submit"); err != nil {
+		t.Fatalf("first Submit: %v", err)
+	}
+	// A newly arriving submit can overtake a waiter the mutex has just woken,
+	// so let the cancelled batch take its turn at the queue first.
+	time.Sleep(50 * time.Millisecond)
+	disjointSubmission, disjointErr := submitAsync(device, disjoint)
+	if err := receiveError(t, disjointErr, "the disjoint submit during the reset"); err != nil {
+		t.Fatalf("disjoint Submit: %v", err)
+	}
+	releaseReset()
+	if err := receiveError(t, closed, "Close of the claimed recording"); err != nil {
+		t.Fatalf("Recording.Close: %v", err)
+	}
+	if err := receiveError(t, fusedErr, "the cancelled submit"); !errors.Is(err, errSubmissionCanceled) {
+		t.Fatalf("cancelled submit error = %v, want the cancellation", err)
+	}
+	if want := []vk.CommandBuffer{commands[0], commands[3]}; !reflect.DeepEqual(submitted, want) {
+		t.Fatalf("submitted command buffers = %v, want %v without the cancelled batch", submitted, want)
+	}
+	recorders[1].mu.Lock()
+	partnerState := recorders[1].state
+	recorders[1].mu.Unlock()
+	if partnerState != recorderSealed {
+		t.Fatalf("partner state after cancellation = %d, want sealed", partnerState)
+	}
+	for _, submissions := range []<-chan *Submission{blockerSubmission, disjointSubmission} {
+		if err := (<-submissions).Wait(); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
+
+// Once a Submit has taken the queue and passed the point where Close can
+// cancel it, the batch executes. Close then waits for the Submit and for the
+// submission instead of releasing a command buffer that is about to be
+// queued. The test stops the Submit between that point and the driver by
+// holding the mutex of the other recording in its batch.
+func TestCloseWaitsForASubmitPastCancellation(t *testing.T) {
+	fixture := newRecordingFixture(8)
+	device := fixture.device
+	partnerRecorder, err := device.NewReusableRecorder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	partner := sealForTest(t, partnerRecorder)
+	targetRecorder, err := device.NewReusableRecorder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := sealForTest(t, targetRecorder)
+
+	// The reservation wait holds no recording mutex, so holding the queue
+	// stops the batch after its claim, where the partner's mutex is free.
+	device.queueMu.Lock()
+	unlockQueue := sync.OnceFunc(device.queueMu.Unlock)
+	defer unlockQueue()
+	fusedSubmission, fusedErr := submitAsync(device, partner, target)
+	waitForActiveSubmissions(t, device, 1)
+	partnerRecorder.mu.Lock()
+	unlockPartner := sync.OnceFunc(partnerRecorder.mu.Unlock)
+	defer unlockPartner()
+	claim := partnerRecorder.claim
+	unlockQueue()
+	waitForCommittedSubmission(t, device, claim)
+
+	closed := make(chan error, 1)
+	go func() { closed <- target.Close() }()
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned %v before the submit it could not cancel", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	unlockPartner()
+	if err := receiveError(t, fusedErr, "the fused submit"); err != nil {
+		t.Fatalf("fused Submit: %v", err)
+	}
+	if err := receiveError(t, closed, "Close of the submitted recording"); err != nil {
+		t.Fatalf("Recording.Close: %v", err)
+	}
+	if len(fixture.submitted) != 1 || len(fixture.submitted[0]) != 2 {
+		t.Fatalf("queue submissions = %v, want the batch of two", fixture.submitted)
+	}
+	if err := (<-fusedSubmission).Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	targetRecorder.mu.Lock()
+	targetState := targetRecorder.state
+	targetRecorder.mu.Unlock()
+	if targetState != recorderClosed {
+		t.Fatalf("target state after Close = %d, want closed", targetState)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatalf("Device.Close: %v", err)
+	}
+	fixture.requireNoNativeLeaks(t)
+}
+
+// receiveSignal waits until signal is closed.
+func receiveSignal(t *testing.T, signal <-chan struct{}, name string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(submissionTestTimeout):
+		t.Fatalf("timed out waiting for %s", name)
+	}
+}
+
+// waitForCommittedSubmission waits until the Submit that owns reservation has
+// passed the point where Recording.Close can cancel it.
+func waitForCommittedSubmission(t *testing.T, device *Device, reservation *submissionReservation) {
+	t.Helper()
+	deadline := time.Now().Add(submissionTestTimeout)
+	for time.Now().Before(deadline) {
+		device.submissionMu.Lock()
+		committed := reservation.committed
+		device.submissionMu.Unlock()
+		if committed {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Fatal("timed out waiting for the submit to commit its reservation")
 }

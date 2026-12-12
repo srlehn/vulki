@@ -74,9 +74,13 @@ const indexedReservationEntries = 256
 type submissionReservation struct {
 	resources submissionResources
 	active    bool
-	// canceled, guarded by Device.submissionMu, makes a waiting reservation
-	// give up instead of being granted.
-	canceled bool
+	// canceled and committed, guarded by Device.submissionMu, decide between a
+	// Submit and a Recording.Close of its batch: whichever is set first wins
+	// and the other is never set. A canceled reservation gives up instead of
+	// being granted, and its batch never reaches the queue. A committed one
+	// belongs to a batch that is entering the driver.
+	canceled  bool
+	committed bool
 }
 
 // newBatchReservation builds the reservation of the recordings of one Submit,
@@ -224,19 +228,19 @@ func (d *Device) waitForSubmission(reservation *submissionReservation) error {
 	}
 }
 
-// cancelSubmission cancels the reservation of a claimed batch: a waiting
-// reservation fails at once, and a granted one is released, so neither keeps
-// holding back the submissions behind it. Recording.Close calls it while
-// holding the mutex of a claimed recording, and a claimed batch reaches the
-// queue only after confirming its claim under that mutex, so releasing a
-// granted reservation never uncovers a queued submission, and submissions and
-// transfers waiting behind it proceed at once. The submitter later finds its
-// claim gone, and its own release is then a no-op.
-func (d *Device) cancelSubmission(reservation *submissionReservation) {
-	if d == nil || reservation == nil {
-		return
-	}
+// cancelSubmission cancels the reservation of a claimed batch for
+// Recording.Close and reports whether it did. A waiting reservation fails at
+// once and a granted one is released, so submissions and transfers waiting
+// behind either proceed. The batch must pass commitSubmission before it
+// reaches the queue, so releasing a granted reservation never uncovers a
+// queued submission. It returns false, changing nothing, when the batch has
+// already been committed.
+func (d *Device) cancelSubmission(reservation *submissionReservation) bool {
 	d.submissionMu.Lock()
+	defer d.submissionMu.Unlock()
+	if reservation.committed {
+		return false
+	}
 	reservation.canceled = true
 	if reservation.active {
 		d.activeSubmissions = removeSubmissionReservation(d.activeSubmissions, reservation)
@@ -247,7 +251,21 @@ func (d *Device) cancelSubmission(reservation *submissionReservation) {
 	if d.submissionCond != nil {
 		d.submissionCond.Broadcast()
 	}
-	d.submissionMu.Unlock()
+	return true
+}
+
+// commitSubmission decides that a batch with a granted reservation enters the
+// driver, and reports false when cancelSubmission came first. It takes no
+// recording mutex, so a cancelled Submit that holds the queue learns of it
+// without waiting for the Close that cancelled it.
+func (d *Device) commitSubmission(reservation *submissionReservation) bool {
+	d.submissionMu.Lock()
+	defer d.submissionMu.Unlock()
+	if reservation.canceled {
+		return false
+	}
+	reservation.committed = true
+	return true
 }
 
 // submissionRefusalLocked reports why a new or waiting reservation must not be
@@ -516,9 +534,9 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 	slices.SortStableFunc(locked, func(first, second *Recorder) int {
 		return cmp.Compare(first.childID, second.childID)
 	})
-	// submitMu marks a recording as taken by this call until it returns. Only
-	// tried, never awaited, so a competing submit fails at once even while this
-	// call holds the recording mutexes across the driver call.
+	// submitMu marks a recording as taken by this call until it returns. Submit
+	// only tries it and never waits for it, so a competing submit fails at once
+	// even while this call holds the recording mutexes across the driver call.
 	held := 0
 	defer func() {
 		for _, recorder := range locked[:held] {
@@ -555,10 +573,19 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 	}
 	// The queue is taken before the recording mutexes, so while another call
 	// is inside the driver this one still holds no recording lock and
-	// Recording.Close can cancel it. No path that takes queueMu holds a
-	// recording mutex, and a claimed recording's mutex is held only briefly,
-	// so holding the queue while taking them adds no long wait.
+	// Recording.Close can cancel it. A cancelled batch gives the queue back
+	// before it touches its recordings, because a Close that cancelled it can
+	// still hold a recording mutex while it releases native objects. Once the
+	// batch is committed, no Close releases its recordings and their mutexes
+	// are held only briefly, so taking them while holding the queue adds no
+	// long wait. No path that takes queueMu holds a recording mutex.
 	d.queueMu.Lock()
+	if !d.commitSubmission(reservation) {
+		d.queueMu.Unlock()
+		d.releaseUnusedFenceResource(state, fence)
+		releaseClaims(locked, reservation)
+		return nil, errSubmissionCanceled
+	}
 	for _, recorder := range locked {
 		recorder.mu.Lock()
 	}
@@ -567,19 +594,6 @@ func (d *Device) Submit(recordings ...*Recording) (*Submission, error) {
 			recorder.mu.Unlock()
 		}
 	}()
-	// Close may have released a claimed recording before the queue was taken.
-	// No native handle of the batch is used before every claim is confirmed.
-	for _, recorder := range recorders {
-		if recorder.state != recorderClaimed || recorder.claim != reservation {
-			d.queueMu.Unlock()
-			d.releaseSubmission(reservation)
-			d.releaseUnusedFenceResource(state, fence)
-			for _, other := range recorders {
-				other.unclaimLocked(reservation)
-			}
-			return nil, errSubmissionCanceled
-		}
-	}
 	commands := make([]vk.CommandBuffer, len(recorders))
 	for index, recorder := range recorders {
 		commands[index] = recorder.command

@@ -206,6 +206,15 @@ func (rec *Recording) Close() error {
 	}
 	r := rec.recorder
 	r.mu.Lock()
+	// Cancelling the claim of a Submit makes this recording releasable at
+	// once: the Submit touches no native handle of a batch it could not
+	// commit. A Submit that has committed its batch is about to take this
+	// mutex for the driver call, so Close lets it finish and looks again.
+	for r.state == recorderClaimed && !r.device.cancelSubmission(r.claim) {
+		r.mu.Unlock()
+		r.awaitSubmit()
+		r.mu.Lock()
+	}
 	switch r.state {
 	case recorderSealed, recorderClaimed:
 		defer r.mu.Unlock()
@@ -214,15 +223,7 @@ func (rec *Recording) Close() error {
 			return err
 		}
 		defer r.device.endOperation()
-		if r.state == recorderClaimed {
-			// A claimed Submit never touches a native handle before confirming
-			// its claim under this mutex, so the recording is released at once
-			// and the Submit is cancelled. Its reservation is released too,
-			// even if already granted, so everything waiting behind it
-			// proceeds.
-			r.device.cancelSubmission(r.claim)
-			r.claim = nil
-		}
+		r.claim = nil
 		return r.finish(state, recorderClosed, recorderRecycleCommands, recorderRecycleTransfers)
 	case recorderPending:
 		// Completion runs through the submission, which locks the submission
@@ -250,6 +251,13 @@ func (rec *Recording) Close() error {
 		r.mu.Unlock()
 		return nil
 	}
+}
+
+// awaitSubmit waits until the Submit call that is handling r has returned. The
+// caller holds no recording mutex.
+func (r *Recorder) awaitSubmit() {
+	r.submitMu.Lock()
+	defer r.submitMu.Unlock()
 }
 
 // requireSubmittable checks a recording before submission. The caller holds

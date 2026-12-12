@@ -49,7 +49,9 @@ const (
 // one command buffer, which Seal turns into a Recording for submission. A
 // Recorder is not safe for concurrent method calls.
 type Recorder struct {
-	mu        sync.Mutex
+	mu sync.Mutex
+	// submitMu is held by the Submit call that is handling this recording, from
+	// before its claim until it returns.
 	submitMu  sync.Mutex
 	device    *Device
 	childID   uint64
