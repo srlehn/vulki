@@ -18,8 +18,8 @@ import (
 //     need.
 //   - groups: one explicit barrier after every eight dispatches, as
 //     independent stages recorded side by side need.
-//   - rewrite: the chain, with a dispatch that writes the argument buffer
-//     before every stage.
+//   - rewrite: the chain, with a dispatch before every stage that writes the
+//     arguments of that stage.
 //   - empty: the timestamps alone, reported in total.
 //
 // One-shot recordings are recorded for every submission; reusable ones are
@@ -48,22 +48,26 @@ func BenchmarkIndirectStages(b *testing.B) {
 		}
 		return buffer
 	}
-	newKernel := func(wgsl string, buffer *Buffer) (*Kernel, *BindingSet) {
-		kernel, err := device.NewKernel(KernelOptions{
-			WGSL:     wgsl,
-			Bindings: []BindingLayout{{Binding: 0, Access: BufferReadWrite}},
-		})
+	newKernel := func(wgsl string, buffers ...*Buffer) (*Kernel, *BindingSet) {
+		options := KernelOptions{WGSL: wgsl}
+		var bound []BufferBinding
+		for index, buffer := range buffers {
+			options.Bindings = append(options.Bindings, BindingLayout{Binding: uint32(index), Access: BufferReadWrite})
+			bound = append(bound, BindBuffer(uint32(index), buffer))
+		}
+		kernel, err := device.NewKernel(options)
 		if err != nil {
 			b.Fatalf("NewKernel: %v", err)
 		}
-		bindings, err := kernel.NewBindings(BindBuffer(0, buffer))
+		bindings, err := kernel.NewBindings(bound...)
 		if err != nil {
 			b.Fatalf("NewBindings: %v", err)
 		}
 		return kernel, bindings
 	}
 	arguments := newBuffer(stages * argumentsSize)
-	rewriter, rewriterBindings := newKernel(testshaders.DoubleU32, arguments)
+	sequence := newBuffer(8)
+	producer, producerBindings := newKernel(testshaders.IndirectArgumentSequence, sequence, arguments)
 	var kernels [lanes]*Kernel
 	var bindings [lanes]*BindingSet
 	var values [lanes]*Buffer
@@ -84,8 +88,8 @@ func BenchmarkIndirectStages(b *testing.B) {
 		{metric: "rewrite-ns/stage", stages: stages, group: 1, rewrite: true},
 		{metric: "empty-ns"},
 	}
-	// record records one arm with the given workgroup count in every argument
-	// dimension of every stage, and downloads the first value of every lane.
+	// record records one arm with the given workgroup count, zero or one, for
+	// every stage, and downloads the first value of every lane.
 	record := func(b *testing.B, reusable bool, arm arm, workgroups uint32, downloads []byte) *Recording {
 		b.Helper()
 		check := func(err error) {
@@ -99,16 +103,30 @@ func BenchmarkIndirectStages(b *testing.B) {
 		for _, buffer := range values {
 			check(recorder.Fill(buffer, 0, buffer.Size(), math.Float32bits(1)))
 		}
-		check(recorder.Fill(arguments, 0, arguments.Size(), workgroups))
+		if arm.rewrite {
+			// The arguments start out with the other count, so a stage whose
+			// producer did not run, or wrote another stage's arguments, runs
+			// the wrong number of workgroups and measure fails.
+			check(recorder.Fill(arguments, 0, arguments.Size(), 1-workgroups))
+			check(recorder.Fill(sequence, 0, 4, workgroups))
+			check(recorder.Fill(sequence, 4, 4, 0))
+		} else {
+			check(recorder.Fill(arguments, 0, arguments.Size(), workgroups))
+		}
 		check(recorder.TimestampBegin("stages"))
 		for stage := range arm.stages {
 			lane := stage % lanes
 			if arm.rewrite {
-				check(recorder.Dispatch(rewriter, rewriterBindings, Workgroups{X: 1, Y: 1, Z: 1}))
+				check(recorder.Dispatch(producer, producerBindings, Workgroups{X: 1, Y: 1, Z: 1}))
 			}
 			check(recorder.DispatchIndirect(kernels[lane], bindings[lane], arguments, uint64(stage*argumentsSize)))
 			if (stage+1)%arm.group == 0 {
 				check(recorder.Barrier(values[lane+1-arm.group : lane+1]...))
+			}
+			if arm.rewrite {
+				// The next producer reads the index this stage's producer
+				// advanced. The barrier joins the one above.
+				check(recorder.Barrier(sequence))
 			}
 		}
 		check(recorder.TimestampEnd("stages"))

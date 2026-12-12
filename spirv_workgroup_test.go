@@ -46,20 +46,21 @@ func TestSPIRVWorkgroupSize(t *testing.T) {
 // LocalSize operands, so the pinned workgroup check never skips them.
 func TestSPIRVWorkgroupSizeCoversTestShaders(t *testing.T) {
 	sources := map[string]string{
-		"DoubleKernel":       testshaders.DoubleKernel,
-		"DoubleU32":          testshaders.DoubleU32,
-		"EmptyCompute":       testshaders.EmptyCompute,
-		"FullSubgroupLane":   testshaders.FullSubgroupLane,
-		"InPlaceDouble":      testshaders.InPlaceDouble,
-		"IndirectArguments":  testshaders.IndirectArguments,
-		"IndirectDouble":     testshaders.IndirectDouble,
-		"OutOfBoundsIndex":   testshaders.OutOfBoundsIndex,
-		"OverrideWorkgroup":  testshaders.OverrideWorkgroup,
-		"OversizedWorkgroup": testshaders.OversizedWorkgroup,
-		"SubgroupOperations": testshaders.SubgroupOperations,
-		"SubgroupSizeReport": testshaders.SubgroupSizeReport,
-		"SumLoop":            testshaders.SumLoop,
-		"UniformParameter":   testshaders.UniformParameter,
+		"DoubleKernel":             testshaders.DoubleKernel,
+		"DoubleU32":                testshaders.DoubleU32,
+		"EmptyCompute":             testshaders.EmptyCompute,
+		"FullSubgroupLane":         testshaders.FullSubgroupLane,
+		"InPlaceDouble":            testshaders.InPlaceDouble,
+		"IndirectArguments":        testshaders.IndirectArguments,
+		"IndirectArgumentSequence": testshaders.IndirectArgumentSequence,
+		"IndirectDouble":           testshaders.IndirectDouble,
+		"OutOfBoundsIndex":         testshaders.OutOfBoundsIndex,
+		"OverrideWorkgroup":        testshaders.OverrideWorkgroup,
+		"OversizedWorkgroup":       testshaders.OversizedWorkgroup,
+		"SubgroupOperations":       testshaders.SubgroupOperations,
+		"SubgroupSizeReport":       testshaders.SubgroupSizeReport,
+		"SumLoop":                  testshaders.SumLoop,
+		"UniformParameter":         testshaders.UniformParameter,
 	}
 	for name, source := range sources {
 		module, err := shader.Compile(source)

@@ -51,6 +51,14 @@ var InPlaceDouble string
 //go:embed indirect_arguments.wgsl
 var IndirectArguments string
 
+// IndirectArgumentSequence writes the dispatch argument triple that binding 0
+// is at to binding 1, where triples are 16 bytes apart, and advances binding 0
+// to the next one. Binding 0 holds the x count to write and the index of the
+// triple, both u32.
+//
+//go:embed indirect_argument_sequence.wgsl
+var IndirectArgumentSequence string
+
 // IndirectDouble doubles up to 128 f32 values at binding 0 with workgroups of
 // 64 invocations.
 //
