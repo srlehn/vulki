@@ -1,6 +1,7 @@
 package vulki
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"testing"
@@ -10,9 +11,12 @@ import (
 )
 
 // BenchmarkRecorderCalls measures the host cost of recording per recorder
-// call on a direct Vulkan device. Each round records a mix shaped like a
+// call on a direct Vulkan device. Mixed records rounds shaped like a
 // device-resident pipeline: a counter fill, explicit barriers, a dispatch, an
-// indirect dispatch with another kernel, and a device copy. Recordings are
+// indirect dispatch with another kernel, and a device copy. Direct records
+// only direct dispatches that write their buffers through two binding sets
+// used over and over, each followed by a barrier, so a cost added to the
+// plain dispatch path cannot hide behind an indirect one. Recordings are
 // sealed and closed without being submitted, so only recording is measured;
 // the recorder lease, Seal, and Close are amortized over every call.
 func BenchmarkRecorderCalls(b *testing.B) {
@@ -56,58 +60,71 @@ func BenchmarkRecorderCalls(b *testing.B) {
 	direct, directBindings := newKernel(testshaders.InPlaceDouble, values)
 	indirect, indirectBindings := newKernel(testshaders.IndirectDouble, indirectValues)
 
-	const rounds = 100
-	const callsPerRound = 7
-	record := func() {
-		recorder, err := device.NewRecorder()
-		if err != nil {
-			b.Fatalf("NewRecorder: %v", err)
-		}
-		for range rounds {
-			if err := recorder.Fill(counters, 0, 16, 0); err != nil {
-				b.Fatalf("Fill: %v", err)
-			}
-			if err := recorder.Barrier(counters); err != nil {
-				b.Fatalf("Barrier: %v", err)
-			}
-			if err := recorder.Dispatch(direct, directBindings, Workgroups{X: 1, Y: 1, Z: 1}); err != nil {
-				b.Fatalf("Dispatch: %v", err)
-			}
-			if err := recorder.Barrier(values); err != nil {
-				b.Fatalf("Barrier: %v", err)
-			}
-			if err := recorder.DispatchIndirect(indirect, indirectBindings, arguments, 0); err != nil {
-				b.Fatalf("DispatchIndirect: %v", err)
-			}
-			if err := recorder.Barrier(indirectValues); err != nil {
-				b.Fatalf("Barrier: %v", err)
-			}
-			if err := recorder.Copy(copyDestination, 0, copySource, 0, 256); err != nil {
-				b.Fatalf("Copy: %v", err)
-			}
-		}
-		recording, err := recorder.Seal()
-		if err != nil {
-			b.Fatalf("Seal: %v", err)
-		}
-		if err := recording.Close(); err != nil {
-			b.Fatalf("Recording.Close: %v", err)
-		}
+	groups := Workgroups{X: 1, Y: 1, Z: 1}
+	mixed := func(recorder *Recorder) error {
+		return errors.Join(
+			recorder.Fill(counters, 0, 16, 0),
+			recorder.Barrier(counters),
+			recorder.Dispatch(direct, directBindings, groups),
+			recorder.Barrier(values),
+			recorder.DispatchIndirect(indirect, indirectBindings, arguments, 0),
+			recorder.Barrier(indirectValues),
+			recorder.Copy(copyDestination, 0, copySource, 0, 256),
+		)
 	}
-	// Warm the command resource pool so the loop measures steady state.
-	record()
+	directOnly := func(recorder *Recorder) error {
+		return errors.Join(
+			recorder.Dispatch(direct, directBindings, groups),
+			recorder.Barrier(values),
+			recorder.Dispatch(indirect, indirectBindings, groups),
+			recorder.Barrier(indirectValues),
+		)
+	}
 
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	b.ResetTimer()
-	for b.Loop() {
-		record()
+	const rounds = 100
+	for _, arm := range []struct {
+		name          string
+		callsPerRound int
+		round         func(*Recorder) error
+	}{
+		{name: "Mixed", callsPerRound: 7, round: mixed},
+		{name: "Direct", callsPerRound: 4, round: directOnly},
+	} {
+		b.Run(arm.name, func(b *testing.B) {
+			record := func() {
+				recorder, err := device.NewRecorder()
+				if err != nil {
+					b.Fatalf("NewRecorder: %v", err)
+				}
+				for range rounds {
+					if err := arm.round(recorder); err != nil {
+						b.Fatalf("record: %v", err)
+					}
+				}
+				recording, err := recorder.Seal()
+				if err != nil {
+					b.Fatalf("Seal: %v", err)
+				}
+				if err := recording.Close(); err != nil {
+					b.Fatalf("Recording.Close: %v", err)
+				}
+			}
+			// Warm the command resource pool so the loop measures steady state.
+			record()
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			b.ResetTimer()
+			for b.Loop() {
+				record()
+			}
+			b.StopTimer()
+			runtime.ReadMemStats(&after)
+			calls := float64(b.N * rounds * arm.callsPerRound)
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/calls, "ns/call")
+			b.ReportMetric(float64(after.Mallocs-before.Mallocs)/calls, "allocs/call")
+		})
 	}
-	b.StopTimer()
-	runtime.ReadMemStats(&after)
-	calls := float64(b.N * rounds * callsPerRound)
-	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/calls, "ns/call")
-	b.ReportMetric(float64(after.Mallocs-before.Mallocs)/calls, "allocs/call")
 }
 
 // BenchmarkRecorderBookkeeping measures vulki's own per-call recording cost
