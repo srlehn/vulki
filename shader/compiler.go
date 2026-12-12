@@ -89,8 +89,8 @@ var (
 	// ErrOverrideMissingValue reports an override that an entry point uses
 	// with neither a default nor a value from WithOverrides.
 	ErrOverrideMissingValue = errors.New("override has neither a default nor a value")
-	// ErrOverrideValueNotFinite reports NaN or an infinity for a numeric
-	// override.
+	// ErrOverrideValueNotFinite reports NaN or an infinity supplied for an
+	// override of any type, a boolean override included.
 	ErrOverrideValueNotFinite = errors.New("override value is not finite")
 	// ErrOverrideValueOutOfRange reports a value that does not fit the
 	// override's type.
