@@ -181,9 +181,11 @@ func openConditionalBench(b *testing.B) *conditionalBench {
 	if err != nil {
 		b.Skipf("Vulkan instance unavailable: %v", err)
 	}
+	// Both loaders return a partial table with their error once the destroy
+	// function is resolved, so register the cleanup before checking the error.
 	instanceFunctions, err := LoadInstanceFuncs(loader, instance)
-	check(err)
 	b.Cleanup(func() { instanceFunctions.DestroyInstance(instance) })
+	check(err)
 	adapters, err := instanceFunctions.EnumeratePhysicalDevices(instance)
 	check(err)
 
@@ -223,6 +225,7 @@ func openConditionalBench(b *testing.B) *conditionalBench {
 		name, _, _ := bytes.Cut(properties.DeviceName[:], []byte{0})
 		b.Logf("adapter %s, driver %#x", name, properties.DriverVersion)
 		bench.functions, err = LoadDeviceFuncs(instanceFunctions, device)
+		b.Cleanup(func() { bench.functions.DestroyDevice(device) })
 		check(err)
 		bench.device, bench.family = device, uint32(family)
 		bench.memory = instanceFunctions.GetPhysicalDeviceMemoryProperties(adapter)
@@ -238,10 +241,6 @@ func openConditionalBench(b *testing.B) *conditionalBench {
 		b.Skip("no adapter offers VK_EXT_conditional_rendering on a compute queue with timestamps")
 	}
 	functions, device := bench.functions, bench.device
-	b.Cleanup(func() {
-		_ = functions.DeviceWaitIdle(device)
-		functions.DestroyDevice(device)
-	})
 	if bench.begin == 0 || bench.end == 0 {
 		b.Fatal("the device does not export the conditional rendering commands")
 	}
@@ -330,6 +329,9 @@ func openConditionalBench(b *testing.B) *conditionalBench {
 	})
 	check(err)
 	b.Cleanup(func() { functions.DestroyQueryPool(device, bench.queries) })
+	// Cleanups run in reverse order, so this wait comes before every
+	// destruction above, also when a run failed with work still pending.
+	b.Cleanup(func() { _ = functions.DeviceWaitIdle(device) })
 	return bench
 }
 
