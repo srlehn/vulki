@@ -121,11 +121,14 @@ earlier one executes, and `Device.Submit` carries several recordings in one
 fused queue submission in argument order. Recorded download destinations
 become valid only once completion is observed. `Recording.Close` behaves the
 same for every recording: it releases an unsubmitted one, waits for a
-submission in flight without filling its downloads, and returns nil once a
-one-shot recording has released itself, so a deferred `Close` is always
-correct. `Recorder.TimestampBegin` and `Recorder.TimestampEnd` record up to
-`MaxTimestampSpans` flat labeled GPU timing spans per recording, and
-`Submission.Timestamps` reports nanoseconds per label once completion is
+submission in flight, and returns nil once a one-shot recording has released
+itself, so a deferred `Close` is always correct. Closing a recording in flight
+leaves its download destinations untouched, unless a `Wait` or `Poll` on
+another goroutine had already begun to read the recording back; that call then
+still fills them. Nothing writes a destination after `Close` has returned, so
+reuse it only then. `Recorder.TimestampBegin` and `Recorder.TimestampEnd`
+record up to `MaxTimestampSpans` flat labeled GPU timing spans per recording,
+and `Submission.Timestamps` reports nanoseconds per label once completion is
 observed; devices without usable compute-queue timestamps record nothing and
 report `ErrTimestampsUnsupported`.
 `Recorder.DispatchIndirect` takes its

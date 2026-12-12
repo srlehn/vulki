@@ -186,14 +186,20 @@ func (rec *Recording) Submit() (*Submission, error) {
 
 // Close releases the recording and everything it retained, returning its
 // command buffer and staging to the device pools. While a submission is in
-// flight, Close waits for it to complete, does not fill the recording's
-// download destinations, and then releases. A Submit that has claimed the
-// recording but not yet entered the driver's queue submission, whether it
-// waits for a conflicting submission or for another call to leave the queue,
-// is cancelled instead: its batch never executes and Close releases at once.
-// Once that Submit is inside the driver, Close waits for the driver to return
-// and then for the submission as above. A one-shot recording whose
-// submission completed has already released itself, so Close returns nil.
+// flight, Close waits for it to complete and then releases. The submission's
+// download destinations stay untouched unless another goroutine's
+// Submission.Wait or Submission.Poll had already seen the fence signaled and
+// begun reading this recording back when Close was called; that call then
+// still fills them. Nothing writes the destinations once Close has returned,
+// so reuse them only then.
+//
+// A Submit that has claimed the recording but not yet entered the driver's
+// queue submission, whether it waits for a conflicting submission or for
+// another call to leave the queue, is cancelled instead: its batch never
+// executes and Close releases at once. Once that Submit is inside the driver,
+// Close waits for the driver to return and then for the submission as above.
+// A one-shot recording whose submission completed has already released
+// itself, so Close returns nil.
 //
 // When completion cannot be established, Close returns an error matching
 // ErrDeviceUnavailable and the resources stay retained until the Device is
@@ -228,8 +234,8 @@ func (rec *Recording) Close() error {
 	case recorderPending:
 		// Completion runs through the submission, which locks the submission
 		// before this recorder, so the recorder mutex is released before
-		// waiting. With closing set, completion releases instead of filling
-		// downloads, whoever observes it first.
+		// waiting. With closing set, an observer that has not yet taken this
+		// recording over in completeReplay skips its downloads.
 		r.closing = true
 		submission := r.inflight
 		r.mu.Unlock()
@@ -295,10 +301,13 @@ func (r *Recorder) requireSubmittable() error {
 
 // completeReplay reads the timestamps and downloads of one completed
 // submission. A one-shot recording, or one closed while in flight, releases
-// its resources, and a recording closed while in flight leaves its download
-// destinations untouched. A reusable recording stays pending with its
-// submission in flight, and reseal reports that sealReplay must still return
-// it to the sealed state.
+// its resources. A reusable recording stays pending with its submission in
+// flight, and reseal reports that sealReplay must still return it to the
+// sealed state.
+//
+// The first look at closing under the recorder mutex decides the downloads: a
+// Close that began before it leaves the destinations untouched, and a later
+// one waits while they are filled.
 //
 // The host readback runs without the recorder mutex, so Submit,
 // UploadSlot.Write, and Close of the recording refuse or proceed at once

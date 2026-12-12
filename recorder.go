@@ -515,8 +515,8 @@ func writeUploadStaging(
 // filled when Submission.Wait or Submission.Poll observes completion, and the
 // caller must not access or modify it until then. The destination is fixed at
 // record time: every completed submission of a reusable Recording refills it.
-// A submission whose Recording was closed before completion leaves it
-// untouched.
+// A submission whose Recording was closed before Wait or Poll began to read it
+// back leaves it untouched; see Recording.Close.
 func (r *Recorder) Download(buffer *Buffer, offset uint64, destination []byte) error {
 	if r == nil {
 		return fmt.Errorf("vulki: recorder is closed")

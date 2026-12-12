@@ -715,9 +715,11 @@ func (r *Recorder) unclaimLocked(reservation *submissionReservation) {
 
 // Wait blocks until the submission completes, fills recorded download
 // destinations, releases one-shot recordings, returns reusable recordings to
-// the submittable state, and returns the submission result. If completion
-// cannot be established, the affected resources remain retained until the
-// Device is closed and later submissions are refused.
+// the submittable state, and returns the submission result. A recording whose
+// Recording.Close began before its readback did keeps its destinations
+// untouched, which is not an error. If completion cannot be established, the
+// affected resources remain retained until the Device is closed and later
+// submissions are refused.
 func (s *Submission) Wait() error {
 	_, err := s.observe(true)
 	return err
@@ -725,9 +727,10 @@ func (s *Submission) Wait() error {
 
 // Poll reports whether the submission has completed, without blocking. When it
 // returns true the submission result is final and recorded download
-// destinations are filled. While another Wait or Poll is waiting for the
-// fence or completing the submission, Poll reports false and a nil error
-// instead of waiting for it; once completion is published it reports true.
+// destinations are filled, with the exception described on Wait. While another
+// Wait or Poll is waiting for the fence or completing the submission, Poll
+// reports false and a nil error instead of waiting for it; once completion is
+// published it reports true.
 func (s *Submission) Poll() (bool, error) {
 	return s.observe(false)
 }

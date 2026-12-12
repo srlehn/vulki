@@ -3024,6 +3024,107 @@ func TestCloseWaitsForASubmitPastCancellation(t *testing.T) {
 	fixture.requireNoNativeLeaks(t)
 }
 
+// Whether an in-flight recording still delivers its downloads is decided when
+// an observer that has seen the fence takes the recording over. A Close that
+// began before leaves the destination untouched; a Close that begins after
+// waits while the observer fills it. In both orders Wait and Close succeed
+// and nothing writes the destination once Close has returned.
+func TestCloseAndObserverOrderDecidesDownloads(t *testing.T) {
+	payload := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	for _, reusable := range []bool{false, true} {
+		for _, closeFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("reusable=%t/closeFirst=%t", reusable, closeFirst), func(t *testing.T) {
+				fixture := newRecordingFixture(8)
+				device := fixture.device
+				configureTimestampFakes(device, 64, 1, &timestampFakes{})
+				inFence, inReadback := make(chan struct{}), make(chan struct{})
+				signalFence, finishReadback := make(chan struct{}), make(chan struct{})
+				releaseFence := closeChannelOnce(signalFence)
+				releaseReadback := closeChannelOnce(finishReadback)
+				defer releaseFence()
+				defer releaseReadback()
+				device.state.ops.waitForFences = func(*vk.DeviceFuncs, vk.Device, []vk.Fence, bool, uint64) error {
+					close(inFence)
+					<-signalFence
+					return nil
+				}
+				// The timestamps are the first thing the observer reads back.
+				device.state.ops.queryPoolResults = func(
+					*vk.DeviceFuncs, vk.Device, vk.QueryPool, uint32, []uint64, vk.QueryResultFlags,
+				) error {
+					close(inReadback)
+					<-finishReadback
+					return nil
+				}
+
+				buffer, err := device.NewBuffer(8)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recorder, err := device.newRecorder(reusable)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := recorder.TimestampBegin("span"); err != nil {
+					t.Fatal(err)
+				}
+				if err := recorder.TimestampEnd("span"); err != nil {
+					t.Fatal(err)
+				}
+				destination := make([]byte, 8)
+				if err := recorder.Download(buffer, 0, destination); err != nil {
+					t.Fatal(err)
+				}
+				recording := sealForTest(t, recorder)
+				copy(fixture.mapped, payload)
+				submission, err := recording.Submit()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				waited := make(chan error, 1)
+				go func() { waited <- submission.Wait() }()
+				receiveSignal(t, inFence, "the fence wait")
+				if !closeFirst {
+					releaseFence()
+					receiveSignal(t, inReadback, "the readback")
+				}
+				closed := make(chan error, 1)
+				go func() { closed <- recording.Close() }()
+				waitForClosingRecorder(t, recorder)
+				if !bytes.Equal(destination, make([]byte, 8)) {
+					t.Fatalf("destination = %v before the readback, want it untouched", destination)
+				}
+				releaseFence()
+				receiveSignal(t, inReadback, "the readback")
+				select {
+				case err := <-closed:
+					t.Fatalf("Close returned %v during the readback", err)
+				default:
+				}
+				releaseReadback()
+				if err := receiveError(t, waited, "Wait"); err != nil {
+					t.Fatalf("Wait: %v", err)
+				}
+				if err := receiveError(t, closed, "Close"); err != nil {
+					t.Fatalf("Recording.Close: %v", err)
+				}
+				want := payload
+				if closeFirst {
+					want = make([]byte, 8)
+				}
+				if !bytes.Equal(destination, want) {
+					t.Fatalf("destination after Close = %v, want %v", destination, want)
+				}
+				if err := device.Close(); err != nil {
+					t.Fatalf("Device.Close: %v", err)
+				}
+				fixture.requireNoNativeLeaks(t)
+			})
+		}
+	}
+}
+
 // receiveSignal waits until signal is closed.
 func receiveSignal(t *testing.T, signal <-chan struct{}, name string) {
 	t.Helper()
@@ -3049,4 +3150,20 @@ func waitForCommittedSubmission(t *testing.T, device *Device, reservation *submi
 		runtime.Gosched()
 	}
 	t.Fatal("timed out waiting for the submit to commit its reservation")
+}
+
+// waitForClosingRecorder waits until Close has marked an in-flight recording.
+func waitForClosingRecorder(t *testing.T, recorder *Recorder) {
+	t.Helper()
+	deadline := time.Now().Add(submissionTestTimeout)
+	for time.Now().Before(deadline) {
+		recorder.mu.Lock()
+		closing := recorder.closing
+		recorder.mu.Unlock()
+		if closing {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Fatal("timed out waiting for Recording.Close to mark the recording")
 }
