@@ -31,12 +31,14 @@ The GPU path stages each packed input once, keeps every intermediate on the
 device, and includes both uploads and the 64-byte result readback in one Vulkan
 queue submission.
 
-The Linux Vulkan path is the only GPU path with current runtime evidence.
+The GPU path is tested on Linux and has run in an app on one iPhone.
 Windows, Android, macOS, browser support, and other platform work are backlog
 only and are not currently supported.
 
-iOS support is new and has not run on a device yet. iOS has no Vulkan loader,
-so the app carries MoltenVK and `Open` looks for it in this order:
+iOS support is new. It has run with MoltenVK 1.4.2 as a framework that the app
+embeds and links; a static MoltenVK, or a framework the app does not link, has
+not been tried. iOS has no Vulkan loader, so the app carries MoltenVK and `Open`
+looks for it in this order:
 
 1. in the images already loaded into the process: a MoltenVK framework the app
    links, or a static MoltenVK whose `vkGetInstanceProcAddr` the link kept and
