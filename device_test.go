@@ -4,7 +4,9 @@ import (
 	"errors"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/srlehn/vulki/vk"
 )
@@ -21,6 +23,7 @@ func TestOpenCleansPartialState(t *testing.T) {
 		{failure: "enumerate", want: []string{"instance", "loader"}},
 		{failure: "no-devices", want: []string{"instance", "loader"}},
 		{failure: "no-queue", want: []string{"instance", "loader"}},
+		{failure: "extensions", want: []string{"instance", "loader"}},
 		{failure: "device-create", want: []string{"instance", "loader"}},
 		{failure: "device-load", want: []string{"device", "instance", "loader"}},
 		{failure: "null-queue", want: []string{"device", "instance", "loader"}},
@@ -485,6 +488,86 @@ func TestOpenChainsFullSubgroupFeatureWhenSupported(t *testing.T) {
 	}
 }
 
+func TestOpenEnablesPortabilitySubsetWhenListed(t *testing.T) {
+	extension := func(name string) vk.ExtensionProperties {
+		var properties vk.ExtensionProperties
+		copy(properties.ExtensionName[:], name)
+		return properties
+	}
+	tests := []struct {
+		name   string
+		listed []vk.ExtensionProperties
+		want   []string
+	}{
+		{name: "no extensions"},
+		{
+			name:   "not listed",
+			listed: []vk.ExtensionProperties{extension("VK_KHR_swapchain"), extension("VK_KHR_portability_subset2")},
+		},
+		{
+			name:   "listed among others",
+			listed: []vk.ExtensionProperties{extension("VK_KHR_swapchain"), extension("VK_KHR_portability_subset")},
+			want:   []string{"VK_KHR_portability_subset"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var cleanup, enabled []string
+			hooks := fakeOpenHooks("", nil, &cleanup)
+			hooks.deviceExtensions = func(
+				_ *vk.InstanceFuncs, physical vk.PhysicalDevice,
+			) ([]vk.ExtensionProperties, error) {
+				if physical != 21 {
+					t.Fatalf("extensions queried on device %d, want the selected device 21", physical)
+				}
+				return test.listed, nil
+			}
+			hooks.createDevice = func(
+				_ *vk.InstanceFuncs, _ vk.PhysicalDevice, info *vk.DeviceCreateInfo,
+			) (vk.Device, error) {
+				if (info.PPEnabledExtensionNames == nil) != (info.EnabledExtensionCount == 0) {
+					t.Fatalf("extension count %d disagrees with its name pointer", info.EnabledExtensionCount)
+				}
+				for _, name := range unsafe.Slice(info.PPEnabledExtensionNames, info.EnabledExtensionCount) {
+					enabled = append(enabled, cString(unsafe.Slice(name, len(vk.KHRPortabilitySubsetExtensionName)+1)))
+				}
+				return vk.Device(31), nil
+			}
+
+			device, err := openWithHooks(hooks)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer device.Close()
+			if !reflect.DeepEqual(enabled, test.want) {
+				t.Fatalf("enabled extensions = %q, want %q", enabled, test.want)
+			}
+		})
+	}
+}
+
+func TestDeviceExtensionEnumerationDirectVulkan(t *testing.T) {
+	device, err := Open()
+	if err != nil {
+		t.Skipf("direct Vulkan device unavailable: %v", err)
+	}
+	defer device.Close()
+
+	extensions, err := device.state.instanceFns.EnumerateDeviceExtensionProperties(device.state.physical)
+	if err != nil {
+		t.Fatalf("enumerate device extensions: %v", err)
+	}
+	// A wrong element size would cut the names after the first one.
+	for index, extension := range extensions {
+		name := cString(extension.ExtensionName[:])
+		if !strings.HasPrefix(name, "VK_") || extension.SpecVersion == 0 {
+			t.Fatalf("extension %d of %d = %q version %d", index, len(extensions), name, extension.SpecVersion)
+		}
+	}
+	t.Logf("adapter %q lists %d extensions, portability subset %v", device.Info().AdapterName,
+		len(extensions), listsExtension(extensions, vk.KHRPortabilitySubsetExtensionName))
+}
+
 func TestDeviceReportsSubgroupCapabilitiesInLimits(t *testing.T) {
 	tests := []struct {
 		name              string
@@ -794,6 +877,12 @@ func fakeOpenHooks(failure string, waitErr error, cleanup *[]string) openHooks {
 		},
 		memoryProperties: func(*vk.InstanceFuncs, vk.PhysicalDevice) vk.PhysicalDeviceMemoryProperties {
 			return vk.PhysicalDeviceMemoryProperties{}
+		},
+		deviceExtensions: func(*vk.InstanceFuncs, vk.PhysicalDevice) ([]vk.ExtensionProperties, error) {
+			if failure == "extensions" {
+				return nil, failureErr
+			}
+			return nil, nil
 		},
 		createDevice: func(*vk.InstanceFuncs, vk.PhysicalDevice, *vk.DeviceCreateInfo) (vk.Device, error) {
 			if failure == "device-create" {

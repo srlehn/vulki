@@ -23,6 +23,7 @@ type InstanceFuncs struct {
 	getPhysicalDeviceMemoryProperties func(device PhysicalDevice, pProps *PhysicalDeviceMemoryProperties)
 	getPhysicalDeviceProperties2      func(device PhysicalDevice, pProperties *PhysicalDeviceProperties2)
 	getPhysicalDeviceFeatures2        func(device PhysicalDevice, pFeatures *PhysicalDeviceFeatures2)
+	enumerateDeviceExtensionProps     func(device PhysicalDevice, pLayerName *byte, pCount *uint32, pProps *ExtensionProperties) Result
 	createDevice                      func(physicalDevice PhysicalDevice, pCreateInfo *DeviceCreateInfo, pAllocator uintptr, pDevice *Device) Result
 	getDeviceProcAddr                 func(device Device, pName *byte) uintptr
 }
@@ -99,6 +100,7 @@ func loadInstanceFuncs(l *Loader, instance Instance, register func(any, uintptr)
 		{&f.getPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties"},
 		{&f.getPhysicalDeviceQueueFamilyProps, "vkGetPhysicalDeviceQueueFamilyProperties"},
 		{&f.getPhysicalDeviceMemoryProperties, "vkGetPhysicalDeviceMemoryProperties"},
+		{&f.enumerateDeviceExtensionProps, "vkEnumerateDeviceExtensionProperties"},
 		{&f.createDevice, "vkCreateDevice"},
 		{&f.getDeviceProcAddr, "vkGetDeviceProcAddr"},
 	}
@@ -280,6 +282,44 @@ func (f *InstanceFuncs) GetPhysicalDeviceSubgroupSizeControlFeatures(device Phys
 	}
 	f.getPhysicalDeviceFeatures2(device, &features)
 	return sizeControl, true
+}
+
+// EnumerateDeviceExtensionProperties returns the extensions that device offers
+// without any layer. It retries when Vulkan reports Incomplete.
+func (f *InstanceFuncs) EnumerateDeviceExtensionProperties(device PhysicalDevice) ([]ExtensionProperties, error) {
+	if f == nil || f.enumerateDeviceExtensionProps == nil {
+		return nil, fmt.Errorf("vk: instance functions are not loaded")
+	}
+	if device == 0 {
+		return nil, fmt.Errorf("vk: vkEnumerateDeviceExtensionProperties requires a physical device")
+	}
+	for {
+		var count uint32
+		res := f.enumerateDeviceExtensionProps(device, nil, &count, nil)
+		if res != Success && res != Incomplete {
+			return nil, resultError("vkEnumerateDeviceExtensionProperties", res)
+		}
+		if count == 0 {
+			return nil, nil
+		}
+
+		extensions := make([]ExtensionProperties, count)
+		res = f.enumerateDeviceExtensionProps(device, nil, &count, &extensions[0])
+		switch res {
+		case Success:
+			if count > uint32(len(extensions)) {
+				return nil, fmt.Errorf(
+					"vk: vkEnumerateDeviceExtensionProperties returned count %d above capacity %d",
+					count, len(extensions),
+				)
+			}
+			return extensions[:count], nil
+		case Incomplete:
+			continue
+		default:
+			return nil, resultError("vkEnumerateDeviceExtensionProperties", res)
+		}
+	}
 }
 
 // CreateDevice creates a logical device with nil allocation callbacks. The

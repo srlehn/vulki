@@ -211,7 +211,7 @@ func openConditionalBench(b *testing.B) *conditionalBench {
 		device, err := instanceFunctions.CreateDevice(adapter, &DeviceCreateInfo{
 			SType: StructureTypeDeviceCreateInfo, PNext: unsafe.Pointer(&features),
 			QueueCreateInfoCount: 1, PQueueCreateInfos: &queueInfo,
-			EnabledExtensionCount: 1, PPEnabledExtensionNames: uintptr(unsafe.Pointer(&bench.extensionNames[0])),
+			EnabledExtensionCount: 1, PPEnabledExtensionNames: &bench.extensionNames[0],
 		})
 		runtime.KeepAlive(bench)
 		// Creation itself reports whether the adapter has the extension and

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -223,6 +224,9 @@ type openHooks struct {
 	subgroupSizeControlFeatures func(
 		*vk.InstanceFuncs, vk.PhysicalDevice,
 	) (vk.PhysicalDeviceSubgroupSizeControlFeatures, bool)
+	deviceExtensions func(
+		*vk.InstanceFuncs, vk.PhysicalDevice,
+	) ([]vk.ExtensionProperties, error)
 	createDevice   func(*vk.InstanceFuncs, vk.PhysicalDevice, *vk.DeviceCreateInfo) (vk.Device, error)
 	loadDevice     func(*vk.InstanceFuncs, vk.Device) (*vk.DeviceFuncs, error)
 	destroyDevice  func(*vk.DeviceFuncs, vk.Device)
@@ -272,6 +276,11 @@ var directVulkanHooks = openHooks{
 		functions *vk.InstanceFuncs, device vk.PhysicalDevice,
 	) (vk.PhysicalDeviceSubgroupSizeControlFeatures, bool) {
 		return functions.GetPhysicalDeviceSubgroupSizeControlFeatures(device)
+	},
+	deviceExtensions: func(
+		functions *vk.InstanceFuncs, device vk.PhysicalDevice,
+	) ([]vk.ExtensionProperties, error) {
+		return functions.EnumerateDeviceExtensionProperties(device)
 	},
 	createDevice: func(functions *vk.InstanceFuncs, physical vk.PhysicalDevice, info *vk.DeviceCreateInfo) (vk.Device, error) {
 		return functions.CreateDevice(physical, info)
@@ -428,6 +437,22 @@ func openWithHooksAndPipelineCache(
 			if state.fullSubgroups || state.subgroupSizeControl {
 				deviceInfo.PNext = unsafe.Pointer(&requestedFeatures)
 			}
+		}
+	}
+	// Vulkan requires VK_KHR_portability_subset to be enabled on every device
+	// that lists it. Vulki uses nothing such a device may leave out.
+	if hooks.deviceExtensions != nil {
+		extensions, err := hooks.deviceExtensions(state.instanceFns, state.physical)
+		if err != nil {
+			return nil, fmt.Errorf("vulki: enumerate device extensions: %w", err)
+		}
+		if listsExtension(extensions, vk.KHRPortabilitySubsetExtensionName) {
+			name, err := syscall.BytePtrFromString(vk.KHRPortabilitySubsetExtensionName)
+			if err != nil {
+				return nil, fmt.Errorf("vulki: encode device extension name: %w", err)
+			}
+			deviceInfo.EnabledExtensionCount = 1
+			deviceInfo.PPEnabledExtensionNames = &name
 		}
 	}
 	state.device, err = hooks.createDevice(state.instanceFns, state.physical, &deviceInfo)
@@ -733,18 +758,27 @@ func readSubgroupInfo(
 	return info
 }
 
+// listsExtension reports whether extensions contains the one called name.
+func listsExtension(extensions []vk.ExtensionProperties, name string) bool {
+	return slices.ContainsFunc(extensions, func(extension vk.ExtensionProperties) bool {
+		return cString(extension.ExtensionName[:]) == name
+	})
+}
+
+// cString returns the text of a fixed-size C string field up to its NUL.
+func cString(field []byte) string {
+	text, _, _ := bytes.Cut(field, []byte{0})
+	return string(text)
+}
+
 func deviceInfoSnapshot(
 	properties vk.PhysicalDeviceProperties,
 	memory vk.PhysicalDeviceMemoryProperties,
 	subgroups subgroupInfo,
 ) DeviceInfo {
-	name := properties.DeviceName[:]
-	if end := bytes.IndexByte(name, 0); end >= 0 {
-		name = name[:end]
-	}
 	return DeviceInfo{
 		Implementation:         "Vulkan",
-		AdapterName:            string(name),
+		AdapterName:            cString(properties.DeviceName[:]),
 		DeviceType:             DeviceType(properties.DeviceType),
 		APIVersion:             properties.APIVersion,
 		DriverVersion:          properties.DriverVersion,

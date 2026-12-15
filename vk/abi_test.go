@@ -12,6 +12,8 @@ func TestCoreStructABI64(t *testing.T) {
 
 	testStructSize(t, "ApplicationInfo", unsafe.Sizeof(ApplicationInfo{}), 48)
 	testStructSize(t, "InstanceCreateInfo", unsafe.Sizeof(InstanceCreateInfo{}), 64)
+	testStructSize(t, "DeviceCreateInfo", unsafe.Sizeof(DeviceCreateInfo{}), 72)
+	testStructSize(t, "ExtensionProperties", unsafe.Sizeof(ExtensionProperties{}), 260)
 	testStructSize(t, "BufferCreateInfo", unsafe.Sizeof(BufferCreateInfo{}), 56)
 	testStructSize(t, "PipelineCacheCreateInfo", unsafe.Sizeof(PipelineCacheCreateInfo{}), 40)
 	testStructSize(t, "QueryPoolCreateInfo", unsafe.Sizeof(QueryPoolCreateInfo{}), 32)
@@ -52,6 +54,19 @@ func TestCoreHandleABI64(t *testing.T) {
 	if got := unsafe.Alignof(PhysicalDeviceProperties{}); got != 8 {
 		t.Fatalf("alignof(PhysicalDeviceProperties) = %d, want 8", got)
 	}
+}
+
+func TestDeviceExtensionOffsets64(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("vk supports only 64-bit targets")
+	}
+
+	info := DeviceCreateInfo{}
+	testFieldOffset(t, "DeviceCreateInfo.EnabledExtensionCount", unsafe.Offsetof(info.EnabledExtensionCount), 48)
+	testFieldOffset(t, "DeviceCreateInfo.PPEnabledExtensionNames", unsafe.Offsetof(info.PPEnabledExtensionNames), 56)
+	testFieldOffset(t, "DeviceCreateInfo.PEnabledFeatures", unsafe.Offsetof(info.PEnabledFeatures), 64)
+	extension := ExtensionProperties{}
+	testFieldOffset(t, "ExtensionProperties.SpecVersion", unsafe.Offsetof(extension.SpecVersion), 256)
 }
 
 func TestPipelineCacheCreateInfoOffsets64(t *testing.T) {

@@ -355,7 +355,9 @@ type DeviceQueueCreateInfo struct {
 
 // DeviceCreateInfo mirrors VkDeviceCreateInfo. Feature structures are chained
 // through PNext, which is typed as unsafe.Pointer so a chained Go structure
-// stays alive for the duration of vkCreateDevice.
+// stays alive for the duration of vkCreateDevice. PPEnabledExtensionNames
+// points to the first of EnabledExtensionCount NUL-terminated names and is a
+// typed pointer for the same reason.
 type DeviceCreateInfo struct {
 	SType                   StructureType
 	PNext                   unsafe.Pointer
@@ -365,8 +367,24 @@ type DeviceCreateInfo struct {
 	EnabledLayerCount       uint32
 	PPEnabledLayerNames     uintptr
 	EnabledExtensionCount   uint32
-	PPEnabledExtensionNames uintptr
+	PPEnabledExtensionNames **byte
 	PEnabledFeatures        uintptr
+}
+
+// MaxExtensionNameSize is the size in bytes of an extension name field,
+// including its terminating NUL.
+const MaxExtensionNameSize = 256
+
+// KHRPortabilitySubsetExtensionName names VK_KHR_portability_subset. A device
+// that lists it implements Vulkan only in part, as MoltenVK does on top of
+// Metal, and Vulkan requires the extension to be enabled on such a device.
+const KHRPortabilitySubsetExtensionName = "VK_KHR_portability_subset"
+
+// ExtensionProperties mirrors VkExtensionProperties. ExtensionName is
+// NUL-terminated.
+type ExtensionProperties struct {
+	ExtensionName [MaxExtensionNameSize]byte
+	SpecVersion   uint32
 }
 
 // BufferCreateInfo mirrors VkBufferCreateInfo.

@@ -84,6 +84,73 @@ func TestEnumeratePhysicalDevicesRejectsInvalidState(t *testing.T) {
 	}
 }
 
+func TestEnumerateDeviceExtensionPropertiesRetriesIncomplete(t *testing.T) {
+	call := 0
+	functions := &InstanceFuncs{
+		enumerateDeviceExtensionProps: func(
+			device PhysicalDevice, layer *byte, count *uint32, extensions *ExtensionProperties,
+		) Result {
+			if device != PhysicalDevice(1) || layer != nil {
+				t.Fatalf("device = %d with layer %v, want device 1 without a layer", device, layer != nil)
+			}
+			call++
+			switch call {
+			case 1:
+				*count = 1
+				return Success
+			case 2:
+				*count = 1
+				return Incomplete
+			case 3:
+				*count = 3
+				return Success
+			case 4:
+				// A driver may report fewer extensions than it announced.
+				*count = 2
+				result := unsafe.Slice(extensions, 2)
+				copy(result[0].ExtensionName[:], "VK_first")
+				copy(result[1].ExtensionName[:], "VK_second")
+				result[1].SpecVersion = 7
+				return Success
+			default:
+				t.Fatalf("unexpected enumeration call %d", call)
+				return ErrorUnknown
+			}
+		},
+	}
+
+	extensions, err := functions.EnumerateDeviceExtensionProperties(PhysicalDevice(1))
+	if err != nil {
+		t.Fatalf("EnumerateDeviceExtensionProperties: %v", err)
+	}
+	if call != 4 || len(extensions) != 2 {
+		t.Fatalf("got %d extensions after %d calls, want 2 after 4", len(extensions), call)
+	}
+	if !strings.HasPrefix(string(extensions[1].ExtensionName[:]), "VK_second\x00") || extensions[1].SpecVersion != 7 {
+		t.Fatalf("second extension = %q version %d", extensions[1].ExtensionName[:9], extensions[1].SpecVersion)
+	}
+}
+
+func TestEnumerateDeviceExtensionPropertiesReportsFailure(t *testing.T) {
+	if _, err := (*InstanceFuncs)(nil).EnumerateDeviceExtensionProperties(PhysicalDevice(1)); err == nil {
+		t.Fatal("nil InstanceFuncs enumeration succeeded")
+	}
+	functions := &InstanceFuncs{enumerateDeviceExtensionProps: func(
+		PhysicalDevice, *byte, *uint32, *ExtensionProperties,
+	) Result {
+		return ErrorOutOfHostMemory
+	}}
+	if _, err := functions.EnumerateDeviceExtensionProperties(0); err == nil {
+		t.Fatal("null physical device enumeration succeeded")
+	}
+	_, err := functions.EnumerateDeviceExtensionProperties(PhysicalDevice(1))
+	var vkErr *Error
+	if !errors.As(err, &vkErr) || vkErr.Op != "vkEnumerateDeviceExtensionProperties" ||
+		vkErr.Result != ErrorOutOfHostMemory {
+		t.Fatalf("enumeration error = %v, want the failed call and its result", err)
+	}
+}
+
 func TestQueueFamilyEnumerationClampsInvalidDriverCount(t *testing.T) {
 	functions := &InstanceFuncs{
 		getPhysicalDeviceQueueFamilyProps: func(_ PhysicalDevice, count *uint32, properties *QueueFamilyProperties) {
