@@ -32,8 +32,20 @@ device, and includes both uploads and the 64-byte result readback in one Vulkan
 queue submission.
 
 The Linux Vulkan path is the only GPU path with current runtime evidence.
-Windows, Android, Apple platforms, browser support, and other platform work are
-backlog only and are not currently supported.
+Windows, Android, macOS, browser support, and other platform work are backlog
+only and are not currently supported.
+
+iOS support is new and has not run on a device yet. iOS has no Vulkan loader,
+so the app carries MoltenVK and `Open` looks for it in this order:
+
+1. in the images already loaded into the process: a MoltenVK framework the app
+   links, or a static MoltenVK whose `vkGetInstanceProcAddr` the link kept and
+   exported;
+1. as `MoltenVK.framework` on the executable's run path;
+1. as `MoltenVK.framework` in the `Frameworks` directory beside the executable.
+
+An embedded framework has to be signed with the app. An iOS build needs
+`CGO_ENABLED=1`, because purego does not support iOS without it.
 
 ## Install
 

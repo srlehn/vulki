@@ -1,6 +1,7 @@
 package vk
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"strconv"
@@ -9,28 +10,43 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// Loader holds the Vulkan library handle and vkGetInstanceProcAddr.
+// Loader holds the Vulkan library handle and vkGetInstanceProcAddr. The handle
+// is zero when the function came from an image the process had already loaded.
 type Loader struct {
 	lib     uintptr
 	getProc func(instance Instance, pName *byte) uintptr
 }
 
-// Open loads the Vulkan shared library and resolves vkGetInstanceProcAddr.
+// processImages names, in place of a library, the images already loaded into
+// the process.
+const processImages = ""
+
+// dynamicLinker holds the dynamic-linking calls that finding Vulkan needs.
+type dynamicLinker struct {
+	open   func(path string, mode int) (uintptr, error)
+	symbol func(handle uintptr, name string) (uintptr, error)
+	close  func(handle uintptr) error
+}
+
+var systemLinker = dynamicLinker{open: purego.Dlopen, symbol: purego.Dlsym, close: purego.Dlclose}
+
+// Open finds Vulkan and resolves vkGetInstanceProcAddr.
+//
+// On iOS, which has no Vulkan loader, the function comes from the MoltenVK that
+// the app carries. Open first looks in the images already loaded into the
+// process, which covers a framework the app links and a static library whose
+// symbol the link kept and exported. It then loads an embedded
+// MoltenVK.framework through the run path, and last from the Frameworks
+// directory beside the executable. Everywhere else it loads the system's Vulkan
+// loader. An error names every place that was tried.
 func Open() (*Loader, error) {
 	if strconv.IntSize != 64 {
 		return nil, fmt.Errorf("vk: only 64-bit targets are supported")
 	}
 
-	libName := vulkanLibraryName()
-	lib, err := purego.Dlopen(libName, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	lib, sym, err := findVulkan(vulkanLibraries(runtime.GOOS), systemLinker)
 	if err != nil {
-		return nil, fmt.Errorf("vk: failed to load %s: %w", libName, err)
-	}
-
-	sym, err := purego.Dlsym(lib, "vkGetInstanceProcAddr")
-	if err != nil {
-		purego.Dlclose(lib)
-		return nil, fmt.Errorf("vk: failed to find vkGetInstanceProcAddr: %w", err)
+		return nil, err
 	}
 
 	var getProc func(instance Instance, pName *byte) uintptr
@@ -59,13 +75,52 @@ func (l *Loader) Close() {
 	}
 }
 
-func vulkanLibraryName() string {
-	switch runtime.GOOS {
+// findVulkan returns vkGetInstanceProcAddr from the first library that has it,
+// with the library's handle, which is zero for processImages. Its error joins
+// the failures of all libraries.
+func findVulkan(libraries []string, linker dynamicLinker) (lib, sym uintptr, err error) {
+	const entryPoint = "vkGetInstanceProcAddr"
+	var failures []error
+	for _, name := range libraries {
+		if name == processImages {
+			sym, err := linker.symbol(purego.RTLD_DEFAULT, entryPoint)
+			if err == nil {
+				return 0, sym, nil
+			}
+			failures = append(failures, fmt.Errorf("vk: failed to find %s in the running process: %w", entryPoint, err))
+			continue
+		}
+		lib, err := linker.open(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("vk: failed to load %s: %w", name, err))
+			continue
+		}
+		sym, err := linker.symbol(lib, entryPoint)
+		if err == nil {
+			return lib, sym, nil
+		}
+		_ = linker.close(lib)
+		failures = append(failures, fmt.Errorf("vk: failed to find %s in %s: %w", entryPoint, name, err))
+	}
+	return 0, 0, errors.Join(failures...)
+}
+
+// vulkanLibraries lists where Open looks for Vulkan on goos, in order.
+func vulkanLibraries(goos string) []string {
+	switch goos {
 	case "windows":
-		return "vulkan-1.dll"
+		return []string{"vulkan-1.dll"}
 	case "darwin":
-		return "libvulkan.1.dylib"
+		return []string{"libvulkan.1.dylib"}
+	case "ios":
+		// The process comes first because a MoltenVK that the app links is
+		// loaded before Open runs, under whatever name the app gave it.
+		return []string{
+			processImages,
+			"@rpath/MoltenVK.framework/MoltenVK",
+			"@executable_path/Frameworks/MoltenVK.framework/MoltenVK",
+		}
 	default:
-		return "libvulkan.so.1"
+		return []string{"libvulkan.so.1"}
 	}
 }
