@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -33,7 +34,13 @@ func TestDefaultPipelineCacheConfig(t *testing.T) {
 
 	root := t.TempDir()
 	t.Setenv("VULKI_PIPELINE_CACHE_PATH", "")
-	t.Setenv("XDG_CACHE_HOME", root)
+	// os.UserCacheDir reads LocalAppData on Windows and XDG_CACHE_HOME on
+	// Linux and the other Unix systems.
+	if runtime.GOOS == "windows" {
+		t.Setenv("LocalAppData", root)
+	} else {
+		t.Setenv("XDG_CACHE_HOME", root)
+	}
 	config := defaultPipelineCacheConfig(uuid)
 	want := filepath.Join(root, "vulki", "pipeline-01020304000000000000000000000000.bin")
 	if !config.enabled || config.path != want {
@@ -388,7 +395,9 @@ func TestWritePipelineCacheFileReplacesAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat replacement: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows files carry no Unix permission bits; a file takes its access
+	// from the access control list of its directory.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("cache mode = %o, want 600", info.Mode().Perm())
 	}
 	entries, err := os.ReadDir(directory)
