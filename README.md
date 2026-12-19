@@ -32,8 +32,12 @@ device, and includes both uploads and the 64-byte result readback in one Vulkan
 queue submission.
 
 The GPU path is tested on Linux and has run in an app on one iPhone.
-Windows, Android, macOS, browser support, and other platform work are backlog
-only and are not currently supported.
+Android, macOS, browser support, and other platform work are backlog only and
+are not currently supported.
+
+Windows support is new. On `windows/amd64` the test suite and the demo pass
+under Wine on Linux, whose Vulkan forwards to the host's driver; they have not
+yet run on Windows itself.
 
 iOS support is new. It has run with MoltenVK 1.4.2 as a framework that the app
 embeds and links; a static MoltenVK, or a framework the app does not link, has

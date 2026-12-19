@@ -21,14 +21,15 @@ type Loader struct {
 // the process.
 const processImages = ""
 
-// dynamicLinker holds the dynamic-linking calls that finding Vulkan needs.
+// dynamicLinker holds the dynamic-linking calls that finding Vulkan needs. open
+// receives openMode, and symbol receives processHandle to search the images
+// already loaded into the process. The system's linker, systemLinker, is
+// defined per platform.
 type dynamicLinker struct {
 	open   func(path string, mode int) (uintptr, error)
 	symbol func(handle uintptr, name string) (uintptr, error)
 	close  func(handle uintptr) error
 }
-
-var systemLinker = dynamicLinker{open: purego.Dlopen, symbol: purego.Dlsym, close: purego.Dlclose}
 
 // Open finds Vulkan and resolves vkGetInstanceProcAddr.
 //
@@ -38,7 +39,8 @@ var systemLinker = dynamicLinker{open: purego.Dlopen, symbol: purego.Dlsym, clos
 // symbol the link kept and exported. It then loads an embedded
 // MoltenVK.framework through the run path, and last from the Frameworks
 // directory beside the executable. Everywhere else it loads the system's Vulkan
-// loader. An error names every place that was tried.
+// loader by its bare name. On Windows that is vulkan-1.dll, searched for in the
+// System32 directory only. An error names every place that was tried.
 func Open() (*Loader, error) {
 	if strconv.IntSize != 64 {
 		return nil, fmt.Errorf("vk: only 64-bit targets are supported")
@@ -70,7 +72,7 @@ func (l *Loader) GetInstanceProcAddr(instance Instance, name string) uintptr {
 // Close releases the library handle.
 func (l *Loader) Close() {
 	if l != nil && l.lib != 0 {
-		purego.Dlclose(l.lib)
+		_ = systemLinker.close(l.lib)
 		l.lib = 0
 	}
 }
@@ -83,14 +85,14 @@ func findVulkan(libraries []string, linker dynamicLinker) (lib, sym uintptr, err
 	var failures []error
 	for _, name := range libraries {
 		if name == processImages {
-			sym, err := linker.symbol(purego.RTLD_DEFAULT, entryPoint)
+			sym, err := linker.symbol(processHandle, entryPoint)
 			if err == nil {
 				return 0, sym, nil
 			}
 			failures = append(failures, fmt.Errorf("vk: failed to find %s in the running process: %w", entryPoint, err))
 			continue
 		}
-		lib, err := linker.open(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		lib, err := linker.open(name, openMode)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("vk: failed to load %s: %w", name, err))
 			continue

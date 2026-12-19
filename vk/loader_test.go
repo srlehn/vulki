@@ -6,8 +6,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/ebitengine/purego"
 )
 
 func TestLoaderInvalidLookupReturnsZero(t *testing.T) {
@@ -35,6 +33,22 @@ func TestNilLoaderCloseIsSafe(t *testing.T) {
 	(*Loader)(nil).Close()
 }
 
+func TestOpenResolvesVulkanAndClosesOnce(t *testing.T) {
+	loader, err := Open()
+	if err != nil {
+		t.Skipf("Vulkan is not available: %v", err)
+	}
+	if loader.GetInstanceProcAddr(0, "vkCreateInstance") == 0 {
+		loader.Close()
+		t.Fatal("vkGetInstanceProcAddr did not resolve vkCreateInstance")
+	}
+	loader.Close()
+	loader.Close()
+	if loader.lib != 0 {
+		t.Fatalf("library handle after Close = %#x, want 0", loader.lib)
+	}
+}
+
 // fakeLinker is a process in which loading the libraries in loadable succeeds,
 // and looking up vkGetInstanceProcAddr succeeds in those that exporting lists.
 type fakeLinker struct {
@@ -47,7 +61,7 @@ func (f *fakeLinker) linker() dynamicLinker {
 	return dynamicLinker{
 		open: func(path string, mode int) (uintptr, error) {
 			f.calls = append(f.calls, "open "+path)
-			if mode != purego.RTLD_NOW|purego.RTLD_GLOBAL {
+			if mode != openMode {
 				return 0, fmt.Errorf("mode = %#x", mode)
 			}
 			if handle, ok := f.loadable[path]; ok {
@@ -74,7 +88,7 @@ func TestFindVulkanOnIOSTriesEveryFormInOrder(t *testing.T) {
 		runPath    = "@rpath/MoltenVK.framework/MoltenVK"
 		executable = "@executable_path/Frameworks/MoltenVK.framework/MoltenVK"
 	)
-	inProcess := fmt.Sprintf("symbol vkGetInstanceProcAddr in %d", uintptr(purego.RTLD_DEFAULT))
+	inProcess := fmt.Sprintf("symbol vkGetInstanceProcAddr in %d", processHandle)
 	tests := []struct {
 		name      string
 		loadable  map[string]uintptr
@@ -87,7 +101,7 @@ func TestFindVulkanOnIOSTriesEveryFormInOrder(t *testing.T) {
 			name:     "already in the process",
 			loadable: map[string]uintptr{runPath: 11, executable: 12},
 			exporting: map[uintptr]uintptr{
-				purego.RTLD_DEFAULT: 100, 11: 111, 12: 112,
+				processHandle: 100, 11: 111, 12: 112,
 			},
 			wantSym:   100,
 			wantCalls: []string{inProcess},
