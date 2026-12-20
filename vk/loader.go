@@ -40,7 +40,8 @@ type dynamicLinker struct {
 // MoltenVK.framework through the run path, and last from the Frameworks
 // directory beside the executable. Everywhere else it loads the system's Vulkan
 // loader by its bare name. On Windows that is vulkan-1.dll, searched for in the
-// System32 directory only. An error names every place that was tried.
+// System32 directory only, and on Android it is libvulkan.so. An error names
+// every place that was tried.
 func Open() (*Loader, error) {
 	if strconv.IntSize != 64 {
 		return nil, fmt.Errorf("vk: only 64-bit targets are supported")
@@ -114,6 +115,9 @@ func vulkanLibraries(goos string) []string {
 		return []string{"vulkan-1.dll"}
 	case "darwin":
 		return []string{"libvulkan.1.dylib"}
+	case "android":
+		// Android's loader is a public NDK library without a versioned name.
+		return []string{"libvulkan.so"}
 	case "ios":
 		// The process comes first because a MoltenVK that the app links is
 		// loaded before Open runs, under whatever name the app gave it.

@@ -170,7 +170,7 @@ func TestFindVulkanErrorNamesEveryPlaceTried(t *testing.T) {
 func TestVulkanLibrariesOutsideIOSNameTheSystemLoader(t *testing.T) {
 	for goos, want := range map[string]string{
 		"linux":   "libvulkan.so.1",
-		"android": "libvulkan.so.1",
+		"android": "libvulkan.so",
 		"freebsd": "libvulkan.so.1",
 		"darwin":  "libvulkan.1.dylib",
 		"windows": "vulkan-1.dll",

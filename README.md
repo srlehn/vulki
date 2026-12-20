@@ -32,8 +32,15 @@ device, and includes both uploads and the 64-byte result readback in one Vulkan
 queue submission.
 
 The GPU path is tested on Linux and has run in an app on one iPhone.
-Android, macOS, browser support, and other platform work are backlog only and
-are not currently supported.
+macOS, browser support, and other platform work are backlog only and are not
+currently supported.
+
+Android support is new. `Open` loads the system's `libvulkan.so`. A build needs
+`CGO_ENABLED=1` and the NDK's C compiler as `CC`, because purego does not
+support Android without cgo. It has run only in the Android emulator, on its
+SwiftShader Vulkan, where the demo and the tests pass except `TestHighpass` in
+`registration`, whose tolerance is tighter than SwiftShader's cosine. It has not
+run on a phone.
 
 Windows support is new. On `windows/amd64` the test suite and the demo pass
 under Wine on Linux, whose Vulkan forwards to the host's driver; they have not
@@ -325,6 +332,12 @@ the default location. Cache files are device- and driver-specific opaque data;
 Vulki validates their standard header before use. Missing, corrupt, mismatched,
 unreadable, or unwritable files are ignored, so cache failures do not change
 the result of `Open` or `NewKernel`.
+
+On Android, `os.UserCacheDir()` reads `XDG_CACHE_HOME` and then `HOME`, and a
+process there need not have either pointing at a directory it may write. An
+Android app sets `VULKI_PIPELINE_CACHE_PATH` before `Open`, to a file in its
+cache directory from `Context.getCacheDir()`; without it, the cache lasts only
+as long as the device.
 
 ## Commands
 
